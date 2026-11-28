@@ -478,8 +478,11 @@ export class PolymarketAccountVenueStateSource implements IAccountVenueStateSour
    * Каждая заявка проверяется на принадлежность кошельку аккаунта
    * (`checkPolymarketOrderMaker`): `GET /data/orders` ограничен API-ключом, а
    * балансы — адресом, и заявка другого funder-кошелька завысила бы резервацию
-   * этого аккаунта. Повтор заявки (в том числе повтор страницы пагинатором) —
-   * отказ, а не вторая резервация.
+   * этого аккаунта. Повтор заявки (в том числе повтор страницы с заявками
+   * пагинатором) — отказ, а не вторая резервация. Повтор пустой страницы
+   * заявок не несёт: отказа он не даёт, резервации тоже. Закончится ли тогда
+   * цикл, решает пагинатор SDK — он останавливается только на курсоре
+   * `"LTE="`.
    */
   private async _readOpenOrders(): Promise<Result<readonly AuthoritativeOpenOrderState[], PolymarketAccountStateError>> {
     const orders: AuthoritativeOpenOrderState[] = [];

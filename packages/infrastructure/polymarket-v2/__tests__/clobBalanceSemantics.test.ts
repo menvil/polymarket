@@ -335,6 +335,17 @@ describe('1. источник проверяет: открытые заявки'
     client.openOrders = new FakePages([page, page]);
     expect(failure(await source.getAccountState(VENUE, ACCOUNT, SCOPE)).message).toContain('returned twice');
   });
+
+  it('повтор ПУСТОЙ страницы — ни Err, ни двойной резервации: повтор ищется по id заявки', async () => {
+    // Закончится ли такой цикл, решает пагинатор SDK (он останавливается
+    // только на курсоре "LTE="); здесь fake отдаёт конечный список страниц.
+    const { source, client } = buildSource();
+    client.openOrders = new FakePages([[openOrder({ id: '0xa' })], [], []]);
+
+    const state = unwrap(await source.getAccountState(VENUE, ACCOUNT, SCOPE));
+
+    expect(state.openOrders.map((order) => String(order.orderId))).toEqual(['0xa']);
+  });
 });
 
 describe('1. источник проверяет: сделки аккаунта привязаны к кошельку', () => {
