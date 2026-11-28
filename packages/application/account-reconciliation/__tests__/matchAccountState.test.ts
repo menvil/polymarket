@@ -1,0 +1,656 @@
+/**
+ * `matchAccountState` — детерминированное сравнение локального снимка аккаунта
+ * с authoritative состоянием площадки.
+ *
+ * @remarks
+ * Все суммы — настоящие value objects из десятичных строк (см.
+ * `helpers/matcherFixtures.ts`); ожидаемые значения сравниваются строками
+ * `Decimal`, без арифметики на `number`. Тесты проверяют только классификацию:
+ * matcher ничего не исправляет и ничего не запрашивает.
+ */
+import { describe, expect, it } from '@jest/globals';
+import { AssetIdHelpers, assetIdToString } from '@polymarket/ids';
+import type { TradeStatus } from '@polymarket/fill';
+import type { AccountFillStatus } from '@polymarket/account-state';
+import {
+  matchAccountState,
+  type AccountMismatch,
+  type AccountStateComparison,
+  type AccountStateMatchInput,
+  type AccountStateMatchErrorReason,
+} from '../src/index.js';
+import {
+  DOWN,
+  MARKET_B,
+  OTHER,
+  SCOPE,
+  UP,
+  fill,
+  input,
+  localOrder,
+  portfolio,
+  record,
+  snapshot,
+  venue,
+  venueFill,
+  venueOpenOrder,
+  venueOrder,
+} from './helpers/matcherFixtures.js';
+
+/** Сравнение, которое обязано состояться. */
+function compare(value: AccountStateMatchInput): AccountStateComparison {
+  const result = matchAccountState(value);
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
+/** Причина отказа, который обязан случиться. */
+function rejection(value: AccountStateMatchInput): AccountStateMatchErrorReason {
+  const result = matchAccountState(value);
+  if (result.ok) throw new Error('expected the matcher to reject its input');
+  return result.error.reason;
+}
+
+/** Расхождения одного subject. */
+function bySubject<S extends AccountMismatch['subject']>(
+  comparison: AccountStateComparison,
+  subject: S,
+): Extract<AccountMismatch, { subject: S }>[] {
+  return comparison.mismatches.filter((mismatch): mismatch is Extract<AccountMismatch, { subject: S }> => mismatch.subject === subject);
+}
+
+/** Краткая форма расхождений для сравнения таблиц. */
+function summary(comparison: AccountStateComparison): string[] {
+  return comparison.mismatches.map((mismatch) => {
+    switch (mismatch.subject) {
+      case 'COLLATERAL_TOTAL':
+      case 'COLLATERAL_RESERVED':
+        return `${mismatch.subject}:${mismatch.classification}`;
+      case 'ASSET_QUANTITY':
+      case 'ASSET_RESERVED':
+        return `${mismatch.subject}:${assetIdToString(mismatch.asset) === assetIdToString(UP) ? 'UP' : 'DOWN'}:${mismatch.classification}`;
+      case 'ORDER':
+        return `ORDER:${String(mismatch.orderId)}:${mismatch.kind}:${mismatch.classification}`;
+      case 'FILL':
+        return `FILL:${String(mismatch.fillId)}:${mismatch.kind}:${mismatch.classification}`;
+    }
+  });
+}
+
+describe('collateral: полный баланс площадки против available + reserved', () => {
+  it('1. полное совпадение → no-op: расхождений нет', () => {
+    const comparison = compare(input(snapshot({ portfolio: portfolio({ available: '100' }) }), venue({ collateral: '100' })));
+
+    expect(comparison.matches).toBe(true);
+    expect(comparison.mismatches).toEqual([]);
+    expect(comparison.ordersToLookUp).toEqual([]);
+    expect(comparison.localVersion).toBe(7);
+  });
+
+  it('2. collateral 100, BUY 30 + 20 → reserved 50, available 50 (а не 100 + 50)', () => {
+    const orders = [
+      { id: 'buy-a', price: '0.6', size: '50' },
+      { id: 'buy-b', price: '0.5', size: '40' },
+    ];
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '50', reserved: '50' }), orders: orders.map(localOrder) }),
+        venue({ collateral: '100', openOrders: orders.map(venueOpenOrder) }),
+      ),
+    );
+
+    expect(comparison.matches).toBe(true);
+    expect(comparison.expected.collateral.total.value().toString()).toBe('100');
+    expect(comparison.expected.collateral.reserved.value().toString()).toBe('50');
+    expect(comparison.expected.collateral.available?.value().toString()).toBe('50');
+  });
+
+  it('2. локальный резерв не совпадает с выведенным: CONFIRMED с expected 50 и observed 0; полный баланс совпал', () => {
+    const orders = [
+      { id: 'buy-a', price: '0.6', size: '50' },
+      { id: 'buy-b', price: '0.5', size: '40' },
+    ];
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '100' }), orders: orders.map(localOrder) }),
+        venue({ collateral: '100', openOrders: orders.map(venueOpenOrder) }),
+      ),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:CONFIRMED']);
+    const [reserved] = bySubject(comparison, 'COLLATERAL_RESERVED');
+    expect(reserved?.expected.value().toString()).toBe('50');
+    expect(reserved?.observed.value().toString()).toBe('0');
+  });
+
+  it('3. BUY на рынке вне scope резервирует общий collateral', () => {
+    const outside = { id: 'buy-other', asset: OTHER, price: '0.5', size: '20' };
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '90', reserved: '10' }), orders: [localOrder(outside)] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder(outside)] }),
+      ),
+    );
+
+    expect(comparison.matches).toBe(true);
+    expect(comparison.expected.collateral.reserved.value().toString()).toBe('10');
+    expect(comparison.unverifiedAssets).toEqual([]);
+  });
+
+  it('6. частично исполненная BUY резервирует только остаток: 50 @ 0.6, исполнено 20 → 18', () => {
+    const order = { id: 'buy-partial', price: '0.6', size: '50', filled: '20' };
+    const applied = fill({ id: 'fill-partial', orderId: 'buy-partial' });
+    const comparison = compare(
+      input(
+        snapshot({
+          portfolio: portfolio({ available: '70', reserved: '18', positions: [{ asset: UP, quantity: '20' }] }),
+          orders: [localOrder(order)],
+          fills: [record(applied, 'CONFIRMED')],
+        }),
+        venue({
+          collateral: '88',
+          balances: [[UP, '20'], [DOWN, '0']],
+          openOrders: [venueOpenOrder(order)],
+          fills: [venueFill(applied, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    expect(comparison.matches).toBe(true);
+    expect(comparison.expected.collateral.reserved.value().toString()).toBe('18');
+    expect(comparison.expected.collateral.available?.value().toString()).toBe('70');
+  });
+
+  it('7. разница полного баланса: expected — баланс площадки, observed — available + reserved; резерв к балансу не прибавлен', () => {
+    const order = { id: 'buy-a', price: '0.6', size: '50' };
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '60', reserved: '30' }), orders: [localOrder(order)] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder(order)] }),
+      ),
+    );
+
+    const [total] = bySubject(comparison, 'COLLATERAL_TOTAL');
+    expect(total?.expected.value().toString()).toBe('100');
+    expect(total?.observed.value().toString()).toBe('90');
+    expect(bySubject(comparison, 'COLLATERAL_RESERVED')).toEqual([]);
+  });
+
+  it('8. collateral площадки в USDC при портфеле в pUSD → отказ, без конвертации', () => {
+    expect(rejection(input(snapshot({ portfolio: portfolio({ available: '100' }) }), venue({ collateral: '100', currency: 'USDC' })))).toBe(
+      'CURRENCY_MISMATCH',
+    );
+  });
+
+  it('8. исполнение площадки в USDC при collateral pUSD → отказ', () => {
+    const usdc = fill({ id: 'fill-usdc', settlement: AssetIdHelpers.USDC });
+    expect(
+      rejection(input(snapshot({ portfolio: portfolio({ available: '100' }) }), venue({ collateral: '100', fills: [venueFill(usdc, 'CONFIRMED')] }))),
+    ).toBe('CURRENCY_MISMATCH');
+  });
+
+  it('резерв BUY не выражается в 6 знаках pUSD → UNDETERMINED: правило округления не угадывается', () => {
+    const order = { id: 'buy-odd', price: '0.123', size: '10.1234567' };
+    const local = (reserved: string, available: string) =>
+      snapshot({ portfolio: portfolio({ available, reserved }), orders: [localOrder(order)] });
+    const venueState = venue({ collateral: '100', openOrders: [venueOpenOrder(order)] });
+
+    const rounded = compare(input(local('1.245185', '98.754815'), venueState));
+    const [reserved] = bySubject(rounded, 'COLLATERAL_RESERVED');
+    expect(reserved?.classification).toBe('UNDETERMINED');
+    expect(reserved?.expected.value().toString()).toBe('1.2451851741');
+    expect(reserved?.ambiguousOrders.map(String)).toEqual(['buy-odd']);
+
+    // Если локальный резерв — точное произведение, расхождения нет.
+    expect(compare(input(local('1.2451851741', '98.7548148259'), venueState)).matches).toBe(true);
+  });
+});
+
+describe('outcome-активы scope', () => {
+  it('4. SELL внутри scope резервирует токены: UP 20, SELL 11 → reserved 11, available 9', () => {
+    const sell = { id: 'sell-up', side: 'SELL' as const, price: '0.7', size: '11' };
+    const comparison = compare(
+      input(
+        snapshot({
+          portfolio: portfolio({ available: '100', positions: [{ asset: UP, quantity: '20', reserved: '11' }] }),
+          orders: [localOrder(sell)],
+        }),
+        venue({ collateral: '100', balances: [[UP, '20'], [DOWN, '0']], openOrders: [venueOpenOrder(sell)] }),
+      ),
+    );
+
+    expect(comparison.matches).toBe(true);
+    const up = comparison.expected.assets.find((split) => assetIdToString(split.asset) === assetIdToString(UP));
+    expect(up?.reserved.value().toString()).toBe('11');
+    expect(up?.available?.value().toString()).toBe('9');
+  });
+
+  it('5. SELL вне scope не трогает токенный учёт: актив только в unverifiedAssets', () => {
+    const sell = { id: 'sell-other', asset: OTHER, side: 'SELL' as const, price: '0.7', size: '5' };
+    const comparison = compare(
+      input(
+        snapshot({
+          portfolio: portfolio({ available: '100', positions: [{ asset: OTHER, quantity: '5', reserved: '5' }] }),
+          orders: [localOrder(sell)],
+        }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder(sell)] }),
+      ),
+    );
+
+    expect(comparison.matches).toBe(true);
+    expect(comparison.unverifiedAssets.map(assetIdToString)).toEqual([assetIdToString(OTHER)]);
+    expect(comparison.expected.assets.map((split) => assetIdToString(split.asset))).toEqual(
+      [UP, DOWN].map(assetIdToString).sort(),
+    );
+  });
+
+  it('9. явный ноль площадки — нулевое владение: без позиции совпадает, с позицией 5 — расхождение', () => {
+    const empty = compare(input(snapshot({ portfolio: portfolio({ available: '100' }) }), venue({ collateral: '100' })));
+    expect(empty.matches).toBe(true);
+
+    const held = compare(
+      input(snapshot({ portfolio: portfolio({ available: '100', positions: [{ asset: UP, quantity: '5' }] }) }), venue({ collateral: '100' })),
+    );
+    const [quantity] = bySubject(held, 'ASSET_QUANTITY');
+    expect(quantity?.expected.value().toString()).toBe('0');
+    expect(quantity?.observed.value().toString()).toBe('5');
+  });
+
+  it.each<[string, Parameters<typeof venue>[0]['balances'], AccountStateMatchErrorReason]>([
+    ['нет баланса DOWN (отсутствие ≠ ноль)', [[UP, '0']], 'ASSET_BALANCE_MISSING'],
+    ['UP дважды', [[UP, '0'], [UP, '0'], [DOWN, '0']], 'ASSET_BALANCE_DUPLICATE'],
+    ['актив вне scope', [[UP, '0'], [DOWN, '0'], [OTHER, '0']], 'ASSET_BALANCE_OUTSIDE_SCOPE'],
+  ])('10. %s → отказ', (_label, balances, reason) => {
+    expect(rejection(input(snapshot({ portfolio: portfolio({ available: '100' }) }), venue({ collateral: '100', balances })))).toBe(reason);
+  });
+
+  it('10. актив в scope дважды → отказ', () => {
+    expect(
+      rejection(
+        input(snapshot({ portfolio: portfolio({ available: '100' }) }), venue({ collateral: '100' }), {
+          scope: { marketIds: SCOPE.marketIds, assets: [UP, UP, DOWN] },
+        }),
+      ),
+    ).toBe('INVALID_SCOPE');
+  });
+
+  it('19. позиция 10 против площадки 7 при неполном recentFills → свежий проход, provenance неизвестна', () => {
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '100', positions: [{ asset: UP, quantity: '10' }] }) }),
+        venue({ collateral: '100', balances: [[UP, '7'], [DOWN, '0']] }),
+      ),
+    );
+
+    const [quantity] = bySubject(comparison, 'ASSET_QUANTITY');
+    expect(quantity).toMatchObject({ classification: 'NEEDS_FRESH_PASS', provenance: 'UNKNOWN' });
+    expect(quantity?.explainedBy).toBeUndefined();
+    expect(quantity?.expected.value().toString()).toBe('7');
+    expect(quantity?.observed.value().toString()).toBe('10');
+  });
+
+  it('резерв SELL больше количества на площадке — гонка чтений, NEEDS_FRESH_PASS, available не выводится', () => {
+    const sell = { id: 'sell-up', side: 'SELL' as const, price: '0.7', size: '8' };
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '100', positions: [{ asset: UP, quantity: '5', reserved: '5' }] }), orders: [localOrder(sell)] }),
+        venue({ collateral: '100', balances: [[UP, '5'], [DOWN, '0']], openOrders: [venueOpenOrder(sell)] }),
+      ),
+    );
+
+    const [reserved] = bySubject(comparison, 'ASSET_RESERVED');
+    expect(reserved?.classification).toBe('NEEDS_FRESH_PASS');
+    const up = comparison.expected.assets.find((split) => assetIdToString(split.asset) === assetIdToString(UP));
+    expect(up?.available).toBeUndefined();
+  });
+});
+
+describe('заявки: по OrderId, только факты площадки', () => {
+  it('11. новая внешняя заявка → DISCOVERED (не ошибка) и её резерв', () => {
+    const external = { id: 'ext', price: '0.4', size: '25' };
+    const comparison = compare(
+      input(snapshot({ portfolio: portfolio({ available: '100' }) }), venue({ collateral: '100', openOrders: [venueOpenOrder(external)] })),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:CONFIRMED', 'ORDER:ext:DISCOVERED:CONFIRMED']);
+    expect(bySubject(comparison, 'COLLATERAL_RESERVED')[0]?.expected.value().toString()).toBe('10');
+  });
+
+  it('12. локально открытая заявка исчезла из openOrders → нужен getOrderState, а не отмена', () => {
+    const gone = { id: 'gone', price: '0.6', size: '50' };
+    const comparison = compare(
+      input(snapshot({ portfolio: portfolio({ available: '70', reserved: '30' }), orders: [localOrder(gone)] }), venue({ collateral: '100' })),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:NEEDS_ORDER_LOOKUP', 'ORDER:gone:NOT_LIVE_ON_VENUE:NEEDS_ORDER_LOOKUP']);
+    expect(comparison.ordersToLookUp.map(String)).toEqual(['gone']);
+    expect(bySubject(comparison, 'COLLATERAL_RESERVED')[0]?.unresolvedOrders.map(String)).toEqual(['gone']);
+    expect(comparison.mismatches.some((mismatch) => mismatch.classification === 'CONFIRMED')).toBe(false);
+  });
+
+  it('12. с переданным ответом getOrderState (CANCELED) — подтверждённое изменение статуса', () => {
+    const gone = { id: 'gone', price: '0.6', size: '50' };
+    const comparison = compare(
+      input(snapshot({ portfolio: portfolio({ available: '70', reserved: '30' }), orders: [localOrder(gone)] }), venue({ collateral: '100' }), {
+        resolvedOrders: [venueOrder({ ...gone, status: 'CANCELED' })],
+      }),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:CONFIRMED', 'ORDER:gone:STATE_DIFFERS:CONFIRMED']);
+    expect(bySubject(comparison, 'ORDER')[0]?.difference).toEqual({ field: 'status', left: 'OPEN', right: 'CANCELED' });
+    expect(comparison.ordersToLookUp).toEqual([]);
+  });
+
+  it('13. локальная PENDING-заявка без подтверждения площадки → нужен getOrderState, не отмена', () => {
+    const pending = { id: 'p1', price: '0.6', size: '50', status: 'PENDING' as const };
+    const comparison = compare(
+      input(snapshot({ portfolio: portfolio({ available: '70', reserved: '30' }), orders: [localOrder(pending)] }), venue({ collateral: '100' })),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:NEEDS_ORDER_LOOKUP', 'ORDER:p1:PENDING_NOT_ON_VENUE:NEEDS_ORDER_LOOKUP']);
+    expect(comparison.ordersToLookUp.map(String)).toEqual(['p1']);
+  });
+
+  it('13. PENDING, которую площадка уже приняла (OPEN), — подтверждённый переход статуса', () => {
+    const pending = { id: 'p1', price: '0.6', size: '50' };
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '70', reserved: '30' }), orders: [localOrder({ ...pending, status: 'PENDING' })] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder(pending)] }),
+      ),
+    );
+
+    expect(summary(comparison)).toEqual(['ORDER:p1:STATE_DIFFERS:CONFIRMED']);
+  });
+
+  it('конфликт неизменяемой идентичности (цена) → IDENTITY_CONFLICT', () => {
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '70', reserved: '30' }), orders: [localOrder({ id: 'o1', price: '0.6', size: '50' })] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o1', price: '0.55', size: '50' })] }),
+      ),
+    );
+
+    const order = bySubject(comparison, 'ORDER')[0];
+    expect(order).toMatchObject({ kind: 'IDENTITY_CONFLICT', classification: 'CONFLICT' });
+    expect(order?.difference).toEqual({ field: 'price', left: '0.6', right: '0.55' });
+  });
+
+  it('площадка исполнила больше локального — CONFIRMED; меньше — противоречие авторитету, свежий проход', () => {
+    const ahead = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '70', reserved: '30' }), orders: [localOrder({ id: 'o1' })] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o1', filled: '20' })] }),
+      ),
+    );
+    expect(bySubject(ahead, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'CONFIRMED' });
+
+    const behind = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '82', reserved: '18' }), orders: [localOrder({ id: 'o1', filled: '20' })] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o1', filled: '10' })] }),
+      ),
+    );
+    expect(bySubject(behind, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'NEEDS_FRESH_PASS' });
+  });
+
+  it('ответ getOrderState для заявки, которая и так среди открытых, → отказ входа', () => {
+    const order = { id: 'o1' };
+    expect(
+      rejection(
+        input(snapshot({ portfolio: portfolio({ available: '70', reserved: '30' }), orders: [localOrder(order)] }), venue({ collateral: '100', openOrders: [venueOpenOrder(order)] }), {
+          resolvedOrders: [venueOrder({ ...order, status: 'CANCELED' })],
+        }),
+      ),
+    ).toBe('INVALID_RESOLVED_ORDER');
+  });
+});
+
+describe('исполнения: по FillId, две оси статуса', () => {
+  it('14. новое исполнение без локальной заявки → DISCOVERED, а инвентарь и деньги объяснены им', () => {
+    const manual = fill({ id: 'fill-manual', orderId: 'manual-order' });
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '100' }) }),
+        venue({ collateral: '88', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(manual, 'CONFIRMED')] }),
+      ),
+    );
+
+    expect(summary(comparison)).toEqual([
+      'COLLATERAL_TOTAL:CONFIRMED',
+      'ASSET_QUANTITY:UP:CONFIRMED',
+      'FILL:fill-manual:DISCOVERED:CONFIRMED',
+    ]);
+    const [quantity] = bySubject(comparison, 'ASSET_QUANTITY');
+    expect(quantity?.provenance).toBe('EXPLAINED_BY_FILLS');
+    expect(quantity?.explainedBy?.confirmed.map(String)).toEqual(['fill-manual']);
+  });
+
+  it('15. один FillId с разными фактами → FACT_CONFLICT', () => {
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '88', positions: [{ asset: UP, quantity: '20' }] }), fills: [record(fill({ id: 'f1' }), 'APPLIED')] }),
+        venue({ collateral: '88', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(fill({ id: 'f1', size: '25' }), 'MATCHED')] }),
+      ),
+    );
+
+    const [mismatch] = bySubject(comparison, 'FILL');
+    expect(mismatch).toMatchObject({ kind: 'FACT_CONFLICT', classification: 'CONFLICT' });
+    expect(mismatch?.difference?.field).toBe('size');
+  });
+
+  /**
+   * Локально применено BUY 20 UP @ 0.6 (total 88, UP 20). Площадка либо уже
+   * отразила сделку (88 / 20), либо ещё нет (100 / 0).
+   */
+  it.each<[TradeStatus, string, string, string[]]>([
+    ['MATCHED', '100', '0', ['COLLATERAL_TOTAL:IN_FLIGHT', 'ASSET_QUANTITY:UP:IN_FLIGHT']],
+    ['MINED', '100', '0', ['COLLATERAL_TOTAL:IN_FLIGHT', 'ASSET_QUANTITY:UP:IN_FLIGHT']],
+    ['MINED', '88', '20', []],
+    ['RETRYING', '100', '0', ['COLLATERAL_TOTAL:IN_FLIGHT', 'ASSET_QUANTITY:UP:IN_FLIGHT']],
+    ['CONFIRMED', '88', '20', ['FILL:f1:VENUE_CONFIRMED:CONFIRMED']],
+    ['FAILED', '100', '0', ['COLLATERAL_TOTAL:CONFIRMED', 'ASSET_QUANTITY:UP:CONFIRMED', 'FILL:f1:VENUE_FAILED:CONFIRMED']],
+  ])('16. локально APPLIED, площадка %s (collateral %s, UP %s)', (tradeStatus, collateral, upBalance, expected) => {
+    const applied = fill({ id: 'f1' });
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '88', positions: [{ asset: UP, quantity: '20' }] }), fills: [record(applied, 'APPLIED')] }),
+        venue({ collateral, balances: [[UP, upBalance], [DOWN, '0']], fills: [venueFill(applied, tradeStatus)] }),
+      ),
+    );
+
+    expect(summary(comparison)).toEqual(expected);
+  });
+
+  it.each<[AccountFillStatus | 'ABSENT', TradeStatus, string[]]>([
+    ['ABSENT', 'MATCHED', ['FILL:f1:DISCOVERED:IN_FLIGHT']],
+    ['ABSENT', 'FAILED', []],
+    ['CONFIRMED', 'MATCHED', ['FILL:f1:FINALITY_CONFLICT:CONFLICT']],
+    ['CONFIRMED', 'FAILED', ['FILL:f1:FINALITY_CONFLICT:CONFLICT']],
+    ['REVERTED', 'CONFIRMED', ['FILL:f1:FINALITY_CONFLICT:CONFLICT']],
+    ['REVERTED', 'FAILED', []],
+  ])('16. локально %s, площадка %s — исполнения сравниваются по двум осям', (localStatus, tradeStatus, expected) => {
+    const same = fill({ id: 'f1' });
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '100' }), fills: localStatus === 'ABSENT' ? [] : [record(same, localStatus)] }),
+        venue({ collateral: '100', fills: [venueFill(same, tradeStatus)] }),
+      ),
+    );
+
+    expect(summary(comparison).filter((line) => line.startsWith('FILL'))).toEqual(expected);
+  });
+
+  it('исполнение, которого нет в recentFills, расхождением не считается: хвост ограничен', () => {
+    const old = fill({ id: 'old', market: MARKET_B, asset: OTHER });
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '88', positions: [{ asset: OTHER, quantity: '20' }] }), fills: [record(old, 'CONFIRMED')] }),
+        venue({ collateral: '88' }),
+      ),
+    );
+    expect(comparison.matches).toBe(true);
+  });
+
+  it('исполнение площадки на рынке вне scope → отказ входа', () => {
+    const outside = fill({ id: 'f-out', market: MARKET_B, asset: OTHER });
+    expect(
+      rejection(input(snapshot({ portfolio: portfolio({ available: '100' }) }), venue({ collateral: '100', fills: [venueFill(outside, 'CONFIRMED')] }))),
+    ).toBe('FILL_OUTSIDE_SCOPE');
+  });
+});
+
+describe('сделки в полёте', () => {
+  /**
+   * Пример из задачи: collateral 100, BUY 50 @ 0.60 (резерв 30); 20 шар
+   * MATCHED, ещё не MINED. Площадка: collateral 100, остаток 30 → резерв 18.
+   * Локально после FILL_APPLIED: total 88.
+   */
+  function inFlight(venueCollateral: string) {
+    const order = { id: 'buy-1', price: '0.6', size: '50', filled: '20' };
+    const applied = fill({ id: 'f1', orderId: 'buy-1' });
+    return input(
+      snapshot({
+        portfolio: portfolio({ available: '70', reserved: '18', positions: [{ asset: UP, quantity: '20' }] }),
+        orders: [localOrder(order)],
+        fills: [record(applied, 'APPLIED')],
+      }),
+      venue({ collateral: venueCollateral, openOrders: [venueOpenOrder(order)], fills: [venueFill(applied, 'MATCHED')] }),
+    );
+  }
+
+  it('17. разница 12 pUSD объяснена конкретной MATCHED-сделкой → IN_FLIGHT, не «поднять 88 до 100»', () => {
+    const comparison = compare(inFlight('100'));
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_TOTAL:IN_FLIGHT', 'ASSET_QUANTITY:UP:IN_FLIGHT']);
+    const [total] = bySubject(comparison, 'COLLATERAL_TOTAL');
+    expect(total?.expected.value().toString()).toBe('100');
+    expect(total?.observed.value().toString()).toBe('88');
+    expect(total?.explainedBy?.inFlight.map(String)).toEqual(['f1']);
+    expect(comparison.expected.collateral.reserved.value().toString()).toBe('18');
+    expect(comparison.mismatches.some((mismatch) => mismatch.classification === 'CONFIRMED')).toBe(false);
+  });
+
+  it('17. комиссия тейкера входит в эффект сделки, но не в резерв: total 87.9, разница 12.1 — объяснена', () => {
+    const order = { id: 'buy-1', price: '0.6', size: '50', filled: '20' };
+    const taker = fill({ id: 'f1', orderId: 'buy-1', fee: '0.1' });
+    const comparison = compare(
+      input(
+        snapshot({
+          portfolio: portfolio({ available: '69.9', reserved: '18', positions: [{ asset: UP, quantity: '20' }] }),
+          orders: [localOrder(order)],
+          fills: [record(taker, 'APPLIED')],
+        }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder(order)], fills: [venueFill(taker, 'MATCHED')] }),
+      ),
+    );
+
+    expect(bySubject(comparison, 'COLLATERAL_TOTAL')[0]).toMatchObject({ classification: 'IN_FLIGHT' });
+    expect(bySubject(comparison, 'COLLATERAL_RESERVED')).toEqual([]);
+  });
+
+  it('18. разница, которую сделки не объясняют точно (100 → 95), → свежий проход, а не коррекция', () => {
+    const comparison = compare(inFlight('95'));
+
+    const [total] = bySubject(comparison, 'COLLATERAL_TOTAL');
+    expect(total?.classification).toBe('NEEDS_FRESH_PASS');
+    expect(total?.explainedBy).toBeUndefined();
+  });
+
+  it('локально применённое исполнение, которого нет в хвосте, может объяснить разницу только как IN_FLIGHT', () => {
+    const unseen = fill({ id: 'f-unseen' });
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '88', positions: [{ asset: UP, quantity: '20' }] }), fills: [record(unseen, 'APPLIED')] }),
+        venue({ collateral: '100' }),
+      ),
+    );
+    expect(bySubject(comparison, 'COLLATERAL_TOTAL')[0]?.explainedBy?.inFlight.map(String)).toEqual(['f-unseen']);
+  });
+});
+
+describe('детерминизм', () => {
+  /** Вход с несколькими заявками, исполнениями и активами. */
+  function rich(reverse: boolean): AccountStateMatchInput {
+    const orders = [
+      { id: 'buy-a', price: '0.6', size: '50', filled: '20' },
+      { id: 'buy-b', price: '0.5', size: '40' },
+      { id: 'sell-up', side: 'SELL' as const, price: '0.7', size: '5' },
+    ];
+    const fills = [
+      fill({ id: 'f1', orderId: 'buy-a' }),
+      fill({ id: 'f2', orderId: 'manual', asset: DOWN, size: '3', price: '0.4' }),
+      fill({ id: 'f3', orderId: 'manual', asset: DOWN, size: '1', price: '0.4' }),
+    ];
+    const order = <T>(values: readonly T[]) => (reverse ? [...values].reverse() : [...values]);
+    const value = input(
+      snapshot({
+        portfolio: portfolio({ available: '50', reserved: '30', positions: [{ asset: UP, quantity: '25', reserved: '5' }] }),
+        orders: order([...orders.map(localOrder), localOrder({ id: 'gone-1' }), localOrder({ id: 'gone-2', status: 'PENDING' })]),
+        fills: order([record(fills[0]!, 'APPLIED')]),
+      }),
+      venue({
+        collateral: '99',
+        balances: order([[UP, '20'], [DOWN, '3']] as const),
+        openOrders: order([
+          ...orders.map(venueOpenOrder),
+          venueOpenOrder({ id: 'ext-1', asset: OTHER, side: 'SELL', size: '2' }),
+          venueOpenOrder({ id: 'ext-2', price: '0.3', size: '10' }),
+        ]),
+        fills: order([venueFill(fills[0]!, 'MATCHED'), venueFill(fills[1]!, 'CONFIRMED'), venueFill(fills[2]!, 'MATCHED')]),
+      }),
+    );
+    return reverse ? { ...value, scope: { marketIds: SCOPE.marketIds, assets: [DOWN, UP] } } : value;
+  }
+
+  it('20. повторное сравнение тех же данных даёт тот же результат', () => {
+    const value = rich(false);
+    expect(compare(value)).toEqual(compare(value));
+  });
+
+  it('21. перестановка входных массивов не меняет результат', () => {
+    const straight = compare(rich(false));
+    const reversed = compare(rich(true));
+    expect(reversed).toEqual(straight);
+    expect(bySubject(straight, 'ORDER').map((mismatch) => String(mismatch.orderId))).toEqual(['ext-1', 'ext-2', 'gone-1', 'gone-2']);
+    expect(straight.ordersToLookUp.map(String)).toEqual(['gone-1', 'gone-2']);
+    expect(bySubject(straight, 'FILL').map((mismatch) => `${String(mismatch.fillId)}:${mismatch.classification}`)).toEqual([
+      'f2:CONFIRMED',
+      'f3:IN_FLIGHT',
+    ]);
+  });
+
+  it('21. списки объяснения упорядочены по FillId независимо от порядка исполнений во входе', () => {
+    const fills = [fill({ id: 'f-b', size: '10', price: '0.5' }), fill({ id: 'f-a', size: '10', price: '0.5' })];
+    const build = (ordered: typeof fills) =>
+      input(
+        snapshot({
+          portfolio: portfolio({ available: '90', positions: [{ asset: UP, quantity: '20' }] }),
+          fills: ordered.map((value) => record(value, 'APPLIED')),
+        }),
+        venue({ collateral: '100', fills: ordered.map((value) => venueFill(value, 'MATCHED')) }),
+      );
+
+    const straight = compare(build(fills));
+    const reversed = compare(build([...fills].reverse()));
+
+    expect(bySubject(straight, 'COLLATERAL_TOTAL')[0]?.explainedBy?.inFlight.map(String)).toEqual(['f-a', 'f-b']);
+    expect(reversed).toEqual(straight);
+  });
+
+  it('вход не мутируется: замороженные массивы и снимок проходят без ошибок', () => {
+    const value = rich(false);
+    const frozen: AccountStateMatchInput = Object.freeze({
+      ...value,
+      local: Object.freeze({ ...value.local, orders: Object.freeze([...value.local.orders]), fills: Object.freeze([...value.local.fills]) }),
+      venue: Object.freeze({
+        ...value.venue,
+        assetBalances: Object.freeze([...value.venue.assetBalances]),
+        openOrders: Object.freeze([...value.venue.openOrders]),
+        recentFills: Object.freeze([...value.venue.recentFills]),
+      }),
+      scope: Object.freeze({ marketIds: Object.freeze([...value.scope.marketIds]), assets: Object.freeze([...value.scope.assets]) }),
+    });
+    expect(compare(frozen)).toEqual(compare(value));
+  });
+});

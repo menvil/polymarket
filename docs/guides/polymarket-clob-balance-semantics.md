@@ -1,7 +1,8 @@
 # Polymarket CLOB: семантика балансов и контракт сверки
 
 Что означают балансы, которые `PolymarketAccountVenueStateSource` получает
-от CLOB API, и какие выводы из них вправе делать будущий matcher сверки.
+от CLOB API, и какие выводы из них вправе делать matcher сверки
+(`matchAccountState`, см. `docs/guides/account-state-matcher.md`).
 
 **Архитектурное решение:** первичный источник состояния аккаунта — CLOB API
 Polymarket. Polygon RPC и независимой on-chain проверки баланса на этом этапе
@@ -79,7 +80,7 @@ flowchart LR
     BA -->|"полное владение токена"| A["assetBalances<br/>(активы scope)"]
     OO -->|"maker_address = кошелёк аккаунта"| O["openOrders<br/>(весь аккаунт)"]
     TR -->|"TAKER: maker_address = кошелёк аккаунта<br/>MAKER: наша запись в maker_orders"| F["recentFills<br/>(рынки scope)"]
-    C & A & O & F --> M["matcher (следующий MR):<br/>available / reserved, коррекция"]
+    C & A & O & F --> M["matchAccountState:<br/>available / reserved, классы расхождений"]
 ```
 
 | факт | что означает | с чем сравнивает matcher |
@@ -345,6 +346,11 @@ T3 все страницы сделок каждого рынка scope
 5. SELL вне scope: токенный учёт не трогать, пока актив не добавлен в scope.
 6. Резерв больше баланса актива: гонка или ошибка — решать по следующему
    проходу.
+
+Все шесть правил реализованы в `matchAccountState` (`IN_FLIGHT`,
+`NEEDS_FRESH_PASS`, `unverifiedAssets`); правило округления резерва BUY
+по-прежнему неизвестно, и такой резерв matcher помечает `UNDETERMINED`, а не
+угадывает. Подробно — `docs/guides/account-state-matcher.md`.
 
 ## Проверено и не решено
 

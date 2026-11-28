@@ -302,6 +302,90 @@ export class AccountReconciliationPublishError extends TradingError {
 }
 
 /**
+ * Почему вход matcher-а противоречит контракту.
+ *
+ * @remarks
+ * ```text
+ * INVALID_COLLATERAL_DECIMALS  точность collateral — не целое ≥ 0
+ * CURRENCY_MISMATCH            collateral площадки, портфель или исполнение —
+ *                              в разных валютах (USDC против pUSD): курса нет
+ * INVALID_SCOPE                повтор актива или рынка в scope; актив без инструмента
+ * ASSET_BALANCE_MISSING        у актива scope нет баланса — отсутствие ≠ ноль
+ * ASSET_BALANCE_DUPLICATE      у актива два баланса
+ * ASSET_BALANCE_OUTSIDE_SCOPE  баланс актива вне scope
+ * DUPLICATE_OPEN_ORDER         одна живая заявка дважды
+ * INVALID_RESOLVED_ORDER       ответ getOrderState не для локально живой заявки,
+ *                              которой нет среди открытых, либо повтор
+ * DUPLICATE_VENUE_FILL         одно исполнение площадки дважды
+ * FILL_ACCOUNT_MISMATCH        исполнение площадки чужого аккаунта или площадки
+ * FILL_OUTSIDE_SCOPE           исполнение площадки на рынке вне scope
+ * ARITHMETIC_FAILED            value object отверг операцию (дефект входа)
+ * ```
+ */
+export type AccountStateMatchErrorReason =
+  | 'INVALID_COLLATERAL_DECIMALS'
+  | 'CURRENCY_MISMATCH'
+  | 'INVALID_SCOPE'
+  | 'ASSET_BALANCE_MISSING'
+  | 'ASSET_BALANCE_DUPLICATE'
+  | 'ASSET_BALANCE_OUTSIDE_SCOPE'
+  | 'DUPLICATE_OPEN_ORDER'
+  | 'INVALID_RESOLVED_ORDER'
+  | 'DUPLICATE_VENUE_FILL'
+  | 'FILL_ACCOUNT_MISMATCH'
+  | 'FILL_OUTSIDE_SCOPE'
+  | 'ARITHMETIC_FAILED';
+
+/**
+ * Вход matcher-а противоречит контракту — сравнение не выполнено.
+ *
+ * @remarks
+ * Это не расхождение состояния, а дефект входа: matcher не сравнивает то, что
+ * нельзя сравнить однозначно, и не подставляет «разумных умолчаний» (ноль
+ * вместо отсутствующего баланса, курс между валютами). В
+ * {@link AccountReconciliationFailure} не входит: matcher пока не вызывается
+ * ни reconciler-ом, ни координатором.
+ *
+ * @example
+ * ```typescript
+ * const comparison = matchAccountState(input);
+ * if (!comparison.ok && comparison.error.reason === 'CURRENCY_MISMATCH') {
+ *   // площадка отдала collateral не в валюте портфеля — сравнивать нечего
+ * }
+ * ```
+ */
+export class AccountStateMatchError extends TradingError {
+  public readonly severity = 'critical' as const;
+
+  /**
+   * @param reason - Какое требование к входу нарушено
+   * @param venueId - Площадка аккаунта
+   * @param accountId - Аккаунт
+   * @param detail - Подробности для лога
+   * @param originalError - Исходная ошибка (для `ARITHMETIC_FAILED`)
+   */
+  constructor(
+    public readonly reason: AccountStateMatchErrorReason,
+    public readonly venueId: VenueId,
+    public readonly accountId: AccountId,
+    detail: string,
+    public readonly originalError?: unknown,
+  ) {
+    super(
+      `Account state match for ${describeAccount(venueId, accountId)} rejected its input (${reason}): ${detail}`,
+      {
+        context: {
+          ...accountContext(venueId, accountId),
+          reason,
+          detail,
+          ...(originalError === undefined ? {} : { originalError }),
+        },
+      },
+    );
+  }
+}
+
+/**
  * Отказ сверки, переводящий health в `UNHEALTHY`.
  *
  * @remarks

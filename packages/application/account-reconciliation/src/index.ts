@@ -91,6 +91,32 @@ export type {
 } from './health.js';
 export type { AccountReconciliationTrigger } from './trigger.js';
 export {
+  matchAccountState,
+  type AccountStateMatchInput,
+  type AccountStateMatchResult,
+} from './matchAccountState.js';
+export type {
+  AccountFillExplanation,
+  AccountFillMismatchKind,
+  AccountMismatch,
+  AccountMismatchClass,
+  AccountOrderFactField,
+  AccountOrderMismatchKind,
+  AccountStateComparison,
+  AssetQuantityMismatch,
+  AssetReservedMismatch,
+  CollateralReservedMismatch,
+  CollateralTotalMismatch,
+  ExpectedAssetSplit,
+  ExpectedCollateralSplit,
+  FillMismatch,
+  OrderMismatch,
+} from './accountStateComparison.js';
+export {
+  AccountStateMatchError,
+  type AccountStateMatchErrorReason,
+} from './errors.js';
+export {
   AccountReconciliationPublishError,
   AccountReconciliationSourceError,
   AccountReconciliationUnresolvedOrderError,
@@ -108,3 +134,9 @@ export {
  * по классу, не завися от пакета состояния напрямую.
  */
 export { AccountReconciliationVersionConflictError } from '@polymarket/account-state';
+/**
+ * Снимок аккаунта определён в `@polymarket/account-state` (неизменяемость его
+ * записей — свойство состояния) и реэкспортируется рядом с matcher-ом, чьим
+ * входом он является.
+ */
+export { captureAccountSnapshot, type AccountStateSnapshot } from '@polymarket/account-state';

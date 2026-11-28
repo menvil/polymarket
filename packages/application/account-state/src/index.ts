@@ -146,6 +146,7 @@ export type {
   AccountRuntimeStateView,
   TradingAccountIdentity,
 } from './views.js';
+export { captureAccountSnapshot, type AccountStateSnapshot } from './snapshot.js';
 export {
   buildMarketAccountView,
   type MarketAccountOutcomeView,

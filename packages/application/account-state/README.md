@@ -289,6 +289,26 @@ CEX/reference data
 `TradingContext` здесь **не** реализован. Подробности —
 [`docs/account-state.md`](./docs/account-state.md#market-centric-read-model).
 
+## Снимок для сверки: `captureAccountSnapshot`
+
+`AccountRuntimeStateView` — ссылка на живое состояние: пока сверка ждёт
+площадку, проектор применяет новые события. Запомнить версию до запросов, а
+заявки прочитать после — значит сравнивать с площадкой состояние, которого не
+было. Снимок фиксирует всё одним синхронным участком:
+
+```typescript
+const snapshot = captureAccountSnapshot(account); // ДО запросов к площадке
+snapshot.version;   // версия, на которой будет основана коррекция (CAS)
+snapshot.portfolio; // портфель той же версии
+snapshot.orders;    // заявки той же версии (замороженный массив)
+snapshot.fills;     // исполнения той же версии (замороженный массив)
+```
+
+Глубоких копий нет: `Portfolio`, `Order`, `Fill` неизменяемы, а `commit()`
+кладёт в коллекции НОВЫЕ записи, а не меняет старые. Копируются и
+замораживаются только массивы. Потребитель — `matchAccountState`
+(`@polymarket/account-reconciliation`, см. `docs/guides/account-state-matcher.md`).
+
 ## Хранение
 
 Пока — **на время жизни рантайма**: заявок и исполнений на порядки меньше, чем
