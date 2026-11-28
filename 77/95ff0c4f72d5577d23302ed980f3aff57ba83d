@@ -1,0 +1,26 @@
+packages/infrastructure/polymarket-v2/__tests__/clobBalanceSemantics.test.ts
+  s_229ddb4e5aa529::t_ea7aa9c9938e00 338-348
+packages/infrastructure/polymarket-v2/src/PolymarketAccountVenueStateSource.ts
+  s_229ddb4e5aa529::t_c954b8e15ebab6 481-485
+packages/infrastructure/polymarket-v2/docs/account-venue-state-source.md
+  s_229ddb4e5aa529::t_c954b8e15ebab6 543,551
+docs/guides/polymarket-clob-balance-semantics.md
+  s_229ddb4e5aa529::t_c954b8e15ebab6 311-316,366
+  s_229ddb4e5aa529::t_ea7aa9c9938e00 405
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "7795ff0c4f72d5577d23302ed980f3aff57ba83d",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "unknown"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
