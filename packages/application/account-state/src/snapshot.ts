@@ -80,6 +80,7 @@ export interface AccountStateSnapshot {
  * if (account === undefined) return Err(notInitialized);
  * const snapshot = captureAccountSnapshot(account);
  * const venue = await source.getAccountState(venueId, accountId, scope); // живое состояние может меняться
+ * if (!venue.ok) return venue;
  * matchAccountState({ local: snapshot, venue: venue.value, scope, collateralDecimals: 6 });
  * ```
  */

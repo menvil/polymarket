@@ -111,6 +111,7 @@ export type {
   ExpectedCollateralSplit,
   FillMismatch,
   OrderMismatch,
+  ReserveEvidence,
 } from './accountStateComparison.js';
 export {
   AccountStateMatchError,

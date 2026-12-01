@@ -71,11 +71,15 @@ export type AccountMismatchClass =
  *              эффект есть только на одной стороне ВРЕМЕННО
  * confirmed    площадка финальна и расходится с локальным: CONFIRMED-сделки
  *              нет локально, либо локально применённая сделка FAILED
- * conflicting  локальная финальность противоречит площадке либо факты
- *              исполнения с одним FillId расходятся
+ * conflicting  локальная финальность противоречит площадке (как
+ *              FINALITY_CONFLICT в FillMismatch) либо факты исполнения с одним
+ *              FillId расходятся
  * ```
  *
- * Списки отсортированы по строке `FillId`.
+ * Класс объяснённого расхождения — по худшей части: есть `conflicting` —
+ * `CONFLICT`; есть `inFlight` — `IN_FLIGHT`, даже рядом с `confirmed`
+ * (часть разницы временная, и подтверждать сумму нельзя); только
+ * `confirmed` — `CONFIRMED`. Списки отсортированы по строке `FillId`.
  */
 export interface AccountFillExplanation {
   /** Временные эффекты: сделка ещё не дошла до одной из сторон */
@@ -107,28 +111,56 @@ export interface CollateralTotalMismatch {
 }
 
 /**
+ * Свидетельства, мешающие подтвердить резерв по одному проходу.
+ *
+ * @remarks
+ * ```text
+ * unresolvedOrders  локально живые заявки, которых нет среди открытых и ответа
+ *                   getOrderState по которым нет — их судьба неизвестна
+ * lookedUpOrders    локально живые заявки, которых нет среди открытых, но
+ *                   ответ getOrderState по ним передан: этот ответ получен
+ *                   ПОСЛЕ прохода, в резерв не входит и подтвердить его не
+ *                   может — нужен свежий проход
+ * contestedOrders   заявки, чьё собственное расхождение не подтверждено
+ *                   (NEEDS_FRESH_PASS или CONFLICT): резерв, выведенный из них,
+ *                   не надёжнее самих заявок
+ * ```
+ *
+ * Все списки отсортированы по строке `OrderId`.
+ */
+export interface ReserveEvidence {
+  /** Локально живые заявки без ответа площадки */
+  readonly unresolvedOrders: readonly OrderId[];
+  /** Локально живые заявки, разрешённые поздним `getOrderState` */
+  readonly lookedUpOrders: readonly OrderId[];
+  /** Заявки с неподтверждённым собственным расхождением */
+  readonly contestedOrders: readonly OrderId[];
+}
+
+/**
  * Резерв collateral под живые BUY против локального `Balance.reserved`.
  *
  * @remarks
- * `expected = Σ (size − filledSize) × price` по живым BUY площадки (весь
- * аккаунт, включая рынки вне scope), без комиссии.
+ * `expected = Σ (size − filledSize) × price` по живым BUY из `openOrders`
+ * прохода (весь аккаунт, включая рынки вне scope), без комиссии. Ответы
+ * `getOrderState` в резерв не входят: они получены позже прохода (см.
+ * {@link ReserveEvidence}).
  *
- * ```text
- * unresolvedOrders  локально живые BUY, которых нет среди открытых и ответа
- *                   getOrderState по которым нет — их судьба неизвестна
- * ambiguousOrders   BUY, чей точный резерв требует больше знаков, чем есть у
- *                   collateral площадки: правило округления неизвестно
- * ```
+ * `ambiguousOrders` — BUY, чей точный резерв требует больше знаков, чем есть
+ * у collateral площадки: правило округления неизвестно, поэтому даже точное
+ * совпадение с локальным резервом — `UNDETERMINED`, а не согласие.
+ *
+ * Расхождение бывает и при РАВНЫХ резервах: если резерв больше полного
+ * collateral площадки (проход внутренне несогласован) или округление
+ * неоднозначно.
  */
-export interface CollateralReservedMismatch {
+export interface CollateralReservedMismatch extends ReserveEvidence {
   readonly subject: 'COLLATERAL_RESERVED';
   readonly classification: AccountMismatchClass;
   /** Резерв, выведенный из живых BUY площадки (точно, без округления) */
   readonly expected: Money;
   /** Локальный `Balance.reserved` */
   readonly observed: Money;
-  /** Локально живые BUY без ответа площадки */
-  readonly unresolvedOrders: readonly OrderId[];
   /** BUY, чей резерв нельзя выразить в единицах collateral без округления */
   readonly ambiguousOrders: readonly OrderId[];
 }
@@ -169,11 +201,13 @@ export interface AssetQuantityMismatch {
  * `TokenBalance.reserved`.
  *
  * @remarks
- * `expected = Σ (size − filledSize)` по живым SELL площадки на этом активе.
- * Резерв больше количества актива на площадке — `NEEDS_FRESH_PASS`: так
- * бывает при законной гонке чтений (баланс до покупки, заявка после).
+ * `expected = Σ (size − filledSize)` по живым SELL из `openOrders` прохода на
+ * этом активе. Резерв больше количества актива на площадке —
+ * `NEEDS_FRESH_PASS`, даже если локальный резерв с ним совпал: так бывает
+ * при законной гонке чтений (баланс до покупки, заявка после), и такой
+ * проход ничего не подтверждает.
  */
-export interface AssetReservedMismatch {
+export interface AssetReservedMismatch extends ReserveEvidence {
   readonly subject: 'ASSET_RESERVED';
   readonly asset: AuthoritativeOutcomeAssetId;
   readonly classification: AccountMismatchClass;
@@ -181,8 +215,6 @@ export interface AssetReservedMismatch {
   readonly expected: Quantity;
   /** Локальный `TokenBalance.reserved` (ноль без записи) */
   readonly observed: Quantity;
-  /** Локально живые SELL на активе без ответа площадки */
-  readonly unresolvedOrders: readonly OrderId[];
 }
 
 /**
@@ -207,7 +239,10 @@ export type AccountOrderFactField = 'asset' | 'side' | 'price' | 'size' | 'fille
  *                       ответа getOrderState нет — НЕ отмена
  * PENDING_NOT_ON_VENUE  локально PENDING, площадка её не подтвердила — НЕ отмена
  * IDENTITY_CONFLICT     asset / side / price / size расходятся при одном OrderId
- * STATE_DIFFERS         filledSize или status расходятся
+ * STATE_DIFFERS         filledSize или status расходятся; CONFIRMED только для
+ *                       движения вперёд (PENDING → OPEN, OPEN → CANCELED),
+ *                       откат локальной финальности (CANCELED → OPEN) —
+ *                       NEEDS_FRESH_PASS
  * ```
  */
 export type AccountOrderMismatchKind =
@@ -328,7 +363,9 @@ export interface ExpectedAssetSplit {
  *
  * @remarks
  * ```text
- * matches          true ⇔ mismatches пуст
+ * matches          true ⇔ mismatches пуст: ВЫПОЛНЕННЫЕ проверки расхождений
+ *                  не нашли. Это не «всё состояние совпадает»: активы вне
+ *                  scope, в том числе unverifiedAssets, не сравнивались
  * expected         разделение available / reserved, следующее из площадки
  * unverifiedAssets активы живых SELL вне scope: их баланса в состоянии нет, и
  *                  токенный учёт по ним этим проходом не подтверждается
@@ -352,14 +389,17 @@ export interface AccountStateComparison {
   readonly accountId: AccountId;
   /** Версия локального снимка, с которым шло сравнение */
   readonly localVersion: number;
-  /** Совпадает ли состояние целиком */
+  /**
+   * Выполненные проверки расхождений не нашли. Активы вне scope (и
+   * `unverifiedAssets`) не сравнивались — их согласие этим не утверждается.
+   */
   readonly matches: boolean;
   /** Разделение, которое следует из фактов площадки */
   readonly expected: {
     readonly collateral: ExpectedCollateralSplit;
     readonly assets: readonly ExpectedAssetSplit[];
   };
-  /** Активы живых SELL вне scope — токенный учёт по ним не подтверждён */
+  /** Активы живых SELL вне scope — не сравнивались, токенный учёт по ним не подтверждён */
   readonly unverifiedAssets: readonly AuthoritativeOutcomeAssetId[];
   /** Заявки, которым нужен адресный `getOrderState` */
   readonly ordersToLookUp: readonly OrderId[];

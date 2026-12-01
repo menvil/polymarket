@@ -201,8 +201,39 @@ describe('collateral: полный баланс площадки против av
     expect(reserved?.expected.value().toString()).toBe('1.2451851741');
     expect(reserved?.ambiguousOrders.map(String)).toEqual(['buy-odd']);
 
-    // Если локальный резерв — точное произведение, расхождения нет.
-    expect(compare(input(local('1.2451851741', '98.7548148259'), venueState)).matches).toBe(true);
+    // Даже точное произведение — не согласие: как округлила площадка, неизвестно.
+    const exact = compare(input(local('1.2451851741', '98.7548148259'), venueState));
+    expect(summary(exact)).toEqual(['COLLATERAL_RESERVED:UNDETERMINED']);
+    expect(bySubject(exact, 'COLLATERAL_RESERVED')[0]?.observed.value().toString()).toBe('1.2451851741');
+    expect(bySubject(exact, 'COLLATERAL_RESERVED')[0]?.ambiguousOrders.map(String)).toEqual(['buy-odd']);
+  });
+
+  it('резерв BUY больше полного collateral площадки → NEEDS_FRESH_PASS, даже если локальный резерв совпал', () => {
+    const order = { id: 'buy-1', price: '0.6', size: '50' };
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '0', reserved: '30' }), orders: [localOrder(order)] }),
+        venue({ collateral: '20', openOrders: [venueOpenOrder(order)] }),
+      ),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_TOTAL:NEEDS_FRESH_PASS', 'COLLATERAL_RESERVED:NEEDS_FRESH_PASS']);
+    const [reserved] = bySubject(comparison, 'COLLATERAL_RESERVED');
+    expect(reserved?.expected.value().toString()).toBe('30');
+    expect(reserved?.observed.value().toString()).toBe('30');
+    expect(comparison.expected.collateral.available).toBeUndefined();
+  });
+
+  it('резерв больше collateral и неоднозначное округление → приоритет у UNDETERMINED', () => {
+    const order = { id: 'buy-odd', price: '0.123', size: '10.1234567' };
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '0', reserved: '1.2451851741' }), orders: [localOrder(order)] }),
+        venue({ collateral: '1', openOrders: [venueOpenOrder(order)] }),
+      ),
+    );
+
+    expect(bySubject(comparison, 'COLLATERAL_RESERVED')[0]?.classification).toBe('UNDETERMINED');
   });
 });
 
@@ -303,6 +334,23 @@ describe('outcome-активы scope', () => {
     const up = comparison.expected.assets.find((split) => assetIdToString(split.asset) === assetIdToString(UP));
     expect(up?.available).toBeUndefined();
   });
+
+  it('резерв SELL больше количества — NEEDS_FRESH_PASS и при совпавшем локальном резерве; в пределах количества — совпадение', () => {
+    const sell = { id: 'sell-up', side: 'SELL' as const, price: '0.7', size: '8' };
+    const local = snapshot({
+      portfolio: portfolio({ available: '100', positions: [{ asset: UP, quantity: '8', reserved: '8' }] }),
+      orders: [localOrder(sell)],
+    });
+
+    const race = compare(input(local, venue({ collateral: '100', balances: [[UP, '5'], [DOWN, '0']], openOrders: [venueOpenOrder(sell)] })));
+    expect(summary(race)).toEqual(['ASSET_QUANTITY:UP:NEEDS_FRESH_PASS', 'ASSET_RESERVED:UP:NEEDS_FRESH_PASS']);
+    const [reserved] = bySubject(race, 'ASSET_RESERVED');
+    expect(reserved?.expected.value().toString()).toBe('8');
+    expect(reserved?.observed.value().toString()).toBe('8');
+
+    const fits = compare(input(local, venue({ collateral: '100', balances: [[UP, '8'], [DOWN, '0']], openOrders: [venueOpenOrder(sell)] })));
+    expect(fits.matches).toBe(true);
+  });
 });
 
 describe('заявки: по OrderId, только факты площадки', () => {
@@ -328,7 +376,7 @@ describe('заявки: по OrderId, только факты площадки',
     expect(comparison.mismatches.some((mismatch) => mismatch.classification === 'CONFIRMED')).toBe(false);
   });
 
-  it('12. с переданным ответом getOrderState (CANCELED) — подтверждённое изменение статуса', () => {
+  it('12. ответ getOrderState (CANCELED) подтверждает статус заявки, но резерв — только свежий проход', () => {
     const gone = { id: 'gone', price: '0.6', size: '50' };
     const comparison = compare(
       input(snapshot({ portfolio: portfolio({ available: '70', reserved: '30' }), orders: [localOrder(gone)] }), venue({ collateral: '100' }), {
@@ -336,9 +384,25 @@ describe('заявки: по OrderId, только факты площадки',
       }),
     );
 
-    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:CONFIRMED', 'ORDER:gone:STATE_DIFFERS:CONFIRMED']);
+    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:NEEDS_FRESH_PASS', 'ORDER:gone:STATE_DIFFERS:CONFIRMED']);
     expect(bySubject(comparison, 'ORDER')[0]?.difference).toEqual({ field: 'status', left: 'OPEN', right: 'CANCELED' });
+    const [reserved] = bySubject(comparison, 'COLLATERAL_RESERVED');
+    expect(reserved?.lookedUpOrders.map(String)).toEqual(['gone']);
+    expect(reserved?.unresolvedOrders).toEqual([]);
     expect(comparison.ordersToLookUp).toEqual([]);
+  });
+
+  it('12. живая по ответу getOrderState заявка не входит в резерв прохода: поздний ответ и openOrders не смешиваются', () => {
+    const gone = { id: 'gone', price: '0.6', size: '50' };
+    const comparison = compare(
+      input(snapshot({ portfolio: portfolio({ available: '70', reserved: '30' }), orders: [localOrder(gone)] }), venue({ collateral: '100' }), {
+        resolvedOrders: [venueOrder(gone)],
+      }),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:NEEDS_FRESH_PASS']);
+    expect(comparison.expected.collateral.reserved.value().toString()).toBe('0');
+    expect(bySubject(comparison, 'COLLATERAL_RESERVED')[0]?.lookedUpOrders.map(String)).toEqual(['gone']);
   });
 
   it('13. локальная PENDING-заявка без подтверждения площадки → нужен getOrderState, не отмена', () => {
@@ -363,6 +427,20 @@ describe('заявки: по OrderId, только факты площадки',
     expect(summary(comparison)).toEqual(['ORDER:p1:STATE_DIFFERS:CONFIRMED']);
   });
 
+  it('локально CANCELED, площадка называет заявку живой → NEEDS_FRESH_PASS; резерв из неё тоже не подтверждён', () => {
+    const order = { id: 'o1', price: '0.6', size: '50' };
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '100' }), orders: [localOrder({ ...order, status: 'CANCELED' })] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder(order)] }),
+      ),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:NEEDS_FRESH_PASS', 'ORDER:o1:STATE_DIFFERS:NEEDS_FRESH_PASS']);
+    expect(bySubject(comparison, 'ORDER')[0]?.difference).toEqual({ field: 'status', left: 'CANCELED', right: 'OPEN' });
+    expect(bySubject(comparison, 'COLLATERAL_RESERVED')[0]?.contestedOrders.map(String)).toEqual(['o1']);
+  });
+
   it('конфликт неизменяемой идентичности (цена) → IDENTITY_CONFLICT', () => {
     const comparison = compare(
       input(
@@ -374,6 +452,9 @@ describe('заявки: по OrderId, только факты площадки',
     const order = bySubject(comparison, 'ORDER')[0];
     expect(order).toMatchObject({ kind: 'IDENTITY_CONFLICT', classification: 'CONFLICT' });
     expect(order?.difference).toEqual({ field: 'price', left: '0.6', right: '0.55' });
+    // Резерв 27.5 выведен из спорной заявки — подтверждать его нельзя.
+    expect(bySubject(comparison, 'COLLATERAL_RESERVED')[0]).toMatchObject({ classification: 'NEEDS_FRESH_PASS' });
+    expect(bySubject(comparison, 'COLLATERAL_RESERVED')[0]?.contestedOrders.map(String)).toEqual(['o1']);
   });
 
   it('площадка исполнила больше локального — CONFIRMED; меньше — противоречие авторитету, свежий проход', () => {
@@ -392,6 +473,7 @@ describe('заявки: по OrderId, только факты площадки',
       ),
     );
     expect(bySubject(behind, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'NEEDS_FRESH_PASS' });
+    expect(bySubject(behind, 'COLLATERAL_RESERVED')[0]).toMatchObject({ classification: 'NEEDS_FRESH_PASS' });
   });
 
   it('ответ getOrderState для заявки, которая и так среди открытых, → отказ входа', () => {
@@ -566,6 +648,46 @@ describe('сделки в полёте', () => {
       ),
     );
     expect(bySubject(comparison, 'COLLATERAL_TOTAL')[0]?.explainedBy?.inFlight.map(String)).toEqual(['f-unseen']);
+  });
+
+  it('локально CONFIRMED, площадка MATCHED: разница объяснена этой сделкой, но как CONFLICT, а не IN_FLIGHT', () => {
+    const confirmed = fill({ id: 'f1' });
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '88', positions: [{ asset: UP, quantity: '20' }] }), fills: [record(confirmed, 'CONFIRMED')] }),
+        venue({ collateral: '100', fills: [venueFill(confirmed, 'MATCHED')] }),
+      ),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_TOTAL:CONFLICT', 'ASSET_QUANTITY:UP:CONFLICT', 'FILL:f1:FINALITY_CONFLICT:CONFLICT']);
+    const explanation = bySubject(comparison, 'COLLATERAL_TOTAL')[0]?.explainedBy;
+    expect(explanation?.conflicting.map(String)).toEqual(['f1']);
+    expect(explanation?.inFlight).toEqual([]);
+  });
+
+  /**
+   * f-a: CONFIRMED на площадке, локально нет (BUY 10 @ 0.6, −6 pUSD).
+   * f-b: локально APPLIED, площадка MATCHED (BUY 20 @ 0.6, −12 pUSD).
+   * Локально 88, площадка 94 = 100 − 6: разница +6 = −6 (f-a) + 12 (f-b).
+   */
+  it('разница из финальной и нефинальной сделок → IN_FLIGHT: сумму не подтвердить, все FillId в объяснении', () => {
+    const external = fill({ id: 'f-a', size: '10' });
+    const applied = fill({ id: 'f-b' });
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '88', positions: [{ asset: UP, quantity: '20' }] }), fills: [record(applied, 'APPLIED')] }),
+        venue({
+          collateral: '94',
+          balances: [[UP, '10'], [DOWN, '0']],
+          fills: [venueFill(external, 'CONFIRMED'), venueFill(applied, 'MATCHED')],
+        }),
+      ),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_TOTAL:IN_FLIGHT', 'ASSET_QUANTITY:UP:IN_FLIGHT', 'FILL:f-a:DISCOVERED:CONFIRMED']);
+    const explanation = bySubject(comparison, 'COLLATERAL_TOTAL')[0]?.explainedBy;
+    expect(explanation?.confirmed.map(String)).toEqual(['f-a']);
+    expect(explanation?.inFlight.map(String)).toEqual(['f-b']);
   });
 });
 

@@ -29,7 +29,7 @@ import {
   OPEN_ORDER_STATUSES,
   type Order,
 } from '@polymarket/order';
-import type { AccountFillRecord, AccountStateSnapshot } from '@polymarket/account-state';
+import type { AccountFillRecord, AccountFillStatus, AccountStateSnapshot } from '@polymarket/account-state';
 import { findFillFactDifference, type Fill, type TradeStatus } from '@polymarket/fill';
 import {
   AssetIdHelpers,
@@ -71,6 +71,7 @@ import type {
   ExpectedCollateralSplit,
   FillMismatch,
   OrderMismatch,
+  ReserveEvidence,
 } from './accountStateComparison.js';
 import { AccountStateMatchError, type AccountStateMatchErrorReason } from './errors.js';
 
@@ -85,7 +86,10 @@ import { AccountStateMatchError, type AccountStateMatchErrorReason } from './err
  *   scope, с которым он запрошен;
  * - `resolvedOrders` — уже полученные ответы `getOrderState` для локально
  *   живых заявок, которых нет среди `openOrders`. Matcher сам ничего не
- *   запрашивает: без ответа такая заявка получает `NEEDS_ORDER_LOOKUP`;
+ *   запрашивает: без ответа такая заявка получает `NEEDS_ORDER_LOOKUP`.
+ *   Ответ получен ПОСЛЕ прохода, поэтому он объясняет судьбу заявки
+ *   (расхождение `ORDER`), но в резерв не входит и подтвердить резерв не
+ *   может — для этого нужен свежий проход;
  * - `collateralDecimals` — число знаков базовой единицы collateral площадки
  *   (pUSD — 6). По нему видно, выражается ли резерв BUY в единицах collateral
  *   точно; если нет — правило округления площадки неизвестно, и резерв
@@ -125,8 +129,11 @@ export type AccountStateMatchResult = Result<AccountStateComparison, AccountStat
  * 2. Заявки — по `OrderId`, а не по позиции в массиве (см. `compareOrder`).
  * 3. Исполнения из `recentFills` — по `FillId` (см. `compareFill`).
  *    Исполнение, которого нет в хвосте, расхождением не считается.
- * 4. Резерв collateral: `Σ (size − filledSize) × price` по живым BUY площадки
- *    всего аккаунта, без комиссии; против `Balance.reserved`.
+ * 4. Резерв collateral: `Σ (size − filledSize) × price` по живым BUY из
+ *    `openOrders` прохода (весь аккаунт), без комиссии; против
+ *    `Balance.reserved`. Резерв не подтверждается, если он больше полного
+ *    collateral, неоднозначно округляется или опирается на заявки с
+ *    неподтверждённым состоянием (см. `classifyReserve`).
  * 5. Полный collateral площадки против `Balance.total()`; разница
  *    объясняется исполнениями (см. `explainDifference`) либо требует свежего
  *    прохода.
@@ -203,6 +210,11 @@ interface MatchContext {
   readonly localOrders: ReadonlyMap<string, Order>;
   /** Живые заявки площадки по строке `OrderId` */
   readonly venueOpenOrders: ReadonlyMap<string, AuthoritativeOrderState>;
+  /**
+   * Живые заявки прохода (`openOrders`) в порядке строки `OrderId` — один раз
+   * на сравнение. Источник резервов: ответы `getOrderState` сюда не входят.
+   */
+  readonly liveOrders: readonly AuthoritativeOrderState[];
   /** Ответы `getOrderState` по строке `OrderId` */
   readonly resolvedOrders: ReadonlyMap<string, AuthoritativeOrderState>;
   /** Локальные исполнения по строке `FillId` */
@@ -327,6 +339,7 @@ function prepareContext(input: AccountStateMatchInput): Result<MatchContext, Acc
     scopeAssets,
     localOrders,
     venueOpenOrders,
+    liveOrders: [...venueOpenOrders.values()].sort((left, right) => byString(String(left.orderId), String(right.orderId))),
     resolvedOrders,
     localFills,
     venueFills,
@@ -395,15 +408,19 @@ function compareOrders(ctx: MatchContext): OrderMismatch[] {
  * ```text
  * asset / side / price / size расходятся     IDENTITY_CONFLICT  CONFLICT
  * filledSize площадки МЕНЬШЕ локального      STATE_DIFFERS      NEEDS_FRESH_PASS
+ * локально терминальна, площадка — другой    STATE_DIFFERS      NEEDS_FRESH_PASS
+ *   статус (CANCELED против OPEN)
  * filledSize площадки больше                 STATE_DIFFERS      CONFIRMED
- * status расходится (PENDING против OPEN,    STATE_DIFFERS      CONFIRMED
- * OPEN против терминального ответа)
+ * status расходится вперёд (PENDING против   STATE_DIFFERS      CONFIRMED
+ *   OPEN, OPEN против терминального ответа)
  * ```
  *
- * `size_matched` площадки растёт в момент матчинга, вместе с приватным
- * событием, а снимок зафиксирован до чтений — поэтому «площадка исполнила
- * больше» означает событие после снимка (или пропущенное), а «локально
- * исполнено больше» — противоречие авторитету, которое один проход не
+ * Снимок зафиксирован до чтений, поэтому площадка может быть только
+ * «впереди». `size_matched` площадки растёт в момент матчинга, вместе с
+ * приватным событием: «площадка исполнила больше» — событие после снимка
+ * (или пропущенное). Обратное — «локально исполнено больше» или локально
+ * терминальная заявка, которую площадка называет живой, — противоречие
+ * авторитету: терминальная заявка не оживает, и один проход это не
  * разрешает. Локальные `strategyId`, `timestamp`, `reason` не сравниваются:
  * площадка их не знает.
  */
@@ -413,20 +430,21 @@ function compareOrder(local: Order, venue: AuthoritativeOrderState): OrderMismat
   if (identity !== undefined) {
     return { ...base, kind: 'IDENTITY_CONFLICT', classification: 'CONFLICT', difference: identity };
   }
+  const regresses = local.isTerminal && local.status !== venue.status;
   if (!local.filledSize.equals(venue.filledSize)) {
     const difference = {
       field: 'filledSize' as const,
       left: local.filledSize.value().toString(),
       right: venue.filledSize.value().toString(),
     };
-    const classification: AccountMismatchClass = venue.filledSize.isLessThan(local.filledSize) ? 'NEEDS_FRESH_PASS' : 'CONFIRMED';
-    return { ...base, kind: 'STATE_DIFFERS', classification, difference };
+    const behind = regresses || venue.filledSize.isLessThan(local.filledSize);
+    return { ...base, kind: 'STATE_DIFFERS', classification: behind ? 'NEEDS_FRESH_PASS' : 'CONFIRMED', difference };
   }
   if (local.status !== venue.status) {
     return {
       ...base,
       kind: 'STATE_DIFFERS',
-      classification: 'CONFIRMED',
+      classification: regresses ? 'NEEDS_FRESH_PASS' : 'CONFIRMED',
       difference: { field: 'status', left: local.status, right: venue.status },
     };
   }
@@ -525,17 +543,41 @@ function compareFill(local: AccountFillRecord | undefined, venue: VenueFill): Fi
   if (difference !== undefined) {
     return { ...withLocal, kind: 'FACT_CONFLICT', classification: 'CONFLICT', difference };
   }
-
-  switch (local.status) {
-    case 'APPLIED':
-      if (tradeStatus === 'CONFIRMED') return { ...withLocal, kind: 'VENUE_CONFIRMED', classification: 'CONFIRMED' };
-      if (tradeStatus === 'FAILED') return { ...withLocal, kind: 'VENUE_FAILED', classification: 'CONFIRMED' };
-      return undefined;
-    case 'CONFIRMED':
-      return tradeStatus === 'CONFIRMED' ? undefined : { ...withLocal, kind: 'FINALITY_CONFLICT', classification: 'CONFLICT' };
-    case 'REVERTED':
-      return tradeStatus === 'FAILED' ? undefined : { ...withLocal, kind: 'FINALITY_CONFLICT', classification: 'CONFLICT' };
+  if (isFinalityConflict(local.status, tradeStatus)) {
+    return { ...withLocal, kind: 'FINALITY_CONFLICT', classification: 'CONFLICT' };
   }
+  if (local.status !== 'APPLIED') return undefined;
+  if (tradeStatus === 'CONFIRMED') return { ...withLocal, kind: 'VENUE_CONFIRMED', classification: 'CONFIRMED' };
+  if (tradeStatus === 'FAILED') return { ...withLocal, kind: 'VENUE_FAILED', classification: 'CONFIRMED' };
+  return undefined;
+}
+
+/**
+ * Противоречит ли локальная финальность исполнения статусу площадки.
+ *
+ * @param localStatus - Runtime-статус локальной записи
+ * @param tradeStatus - Статус сделки на площадке
+ * @returns `true`, если локально финальная запись расходится с площадкой
+ *
+ * @remarks
+ * ```text
+ * локально CONFIRMED  площадка не CONFIRMED (MATCHED, MINED, RETRYING, FAILED)
+ * локально REVERTED   площадка не FAILED (MATCHED, MINED, RETRYING, CONFIRMED)
+ * ```
+ *
+ * Одно правило для `compareFill` (`FINALITY_CONFLICT`) и для объяснения
+ * разницы (`conflicting`): исполнение, которое по оси исполнений —
+ * конфликт, не может объяснить разницу баланса как «в полёте».
+ * `APPLIED` финальным не является — против `MATCHED` это обычный полёт.
+ *
+ * @example
+ * ```typescript
+ * isFinalityConflict('CONFIRMED', 'MATCHED'); // true
+ * isFinalityConflict('APPLIED', 'MATCHED');   // false
+ * ```
+ */
+function isFinalityConflict(localStatus: AccountFillStatus, tradeStatus: TradeStatus): boolean {
+  return (localStatus === 'CONFIRMED' && tradeStatus !== 'CONFIRMED') || (localStatus === 'REVERTED' && tradeStatus !== 'FAILED');
 }
 
 // ────────────────────────────────────────────────────────────
@@ -558,19 +600,16 @@ interface ReservedComparison {
  *
  * @remarks
  * ```text
- * reserved = Σ (size − filledSize) × price   по ВСЕМ живым BUY площадки,
- *                                            включая рынки вне scope; без комиссии
+ * reserved = Σ (size − filledSize) × price   по ВСЕМ живым BUY из openOrders
+ *                                            прохода, включая рынки вне scope;
+ *                                            без комиссии
  * ```
  *
- * Классы при расхождении, по приоритету:
- *
- * ```text
- * есть локально живая BUY без ответа площадки        NEEDS_ORDER_LOOKUP
- * точный резерв какой-то BUY не выражается в          UNDETERMINED
- *   единицах collateral (правило округления неизвестно)
- * резерв больше полного collateral площадки           NEEDS_FRESH_PASS
- * иначе                                               CONFIRMED
- * ```
+ * Расхождение есть, если резервы не равны, а также при РАВНЫХ резервах, когда
+ * равенство ничего не доказывает: резерв больше полного collateral площадки
+ * (проход внутренне несогласован) или резерв какой-то BUY не выражается в
+ * единицах collateral (совпадение с точным произведением не говорит, как
+ * округлила площадка). Класс — {@link classifyReserve}.
  */
 function compareCollateralReserved(
   ctx: MatchContext,
@@ -579,7 +618,7 @@ function compareCollateralReserved(
   const currency = ctx.local.portfolio.balance.currency();
   const amounts: Money[] = [];
   const ambiguous: OrderId[] = [];
-  for (const order of liveVenueOrders(ctx)) {
+  for (const order of ctx.liveOrders) {
     if (order.side !== 'BUY') continue;
     const reservation = buyReservation(ctx, order, currency);
     if (!reservation.ok) return reservation;
@@ -590,29 +629,54 @@ function compareCollateralReserved(
   if (!expected.ok) return expected;
 
   const observed = ctx.local.portfolio.balance.reserved();
-  if (sameMoney(expected.value, observed)) return Ok({ expected: expected.value });
-
-  const unresolvedOrders = unresolvedLocalOrders(orderMismatches, 'BUY');
   const exceedsTotal = ctx.venue.collateralBalance.value().lessThan(expected.value.value());
-  const classification: AccountMismatchClass =
-    unresolvedOrders.length > 0
-      ? 'NEEDS_ORDER_LOOKUP'
-      : ambiguous.length > 0
-        ? 'UNDETERMINED'
-        : exceedsTotal
-          ? 'NEEDS_FRESH_PASS'
-          : 'CONFIRMED';
+  if (sameMoney(expected.value, observed) && !exceedsTotal && ambiguous.length === 0) return Ok({ expected: expected.value });
+
+  const evidence = reserveEvidence(ctx, orderMismatches, 'BUY');
   return Ok({
     expected: expected.value,
     mismatch: {
       subject: 'COLLATERAL_RESERVED',
-      classification,
+      classification: classifyReserve(evidence, ambiguous.length > 0, exceedsTotal),
       expected: expected.value,
       observed,
-      unresolvedOrders,
-      ambiguousOrders: [...ambiguous].sort(byString),
+      ...evidence,
+      ambiguousOrders: ambiguous,
     },
   });
+}
+
+/**
+ * Класс расхождения резерва (collateral или актива), по приоритету.
+ *
+ * @param evidence - Заявки, мешающие подтвердить резерв
+ * @param ambiguous - Есть ли BUY с неоднозначным округлением резерва
+ * @param exceedsTotal - Больше ли резерв полного баланса площадки
+ * @returns Класс расхождения
+ *
+ * @remarks
+ * ```text
+ * есть локально живая заявка без ответа площадки   NEEDS_ORDER_LOOKUP
+ * резерв не выражается в единицах collateral       UNDETERMINED
+ * резерв больше полного баланса площадки,          NEEDS_FRESH_PASS
+ *   либо заявка разрешена поздним getOrderState,
+ *   либо расхождение заявки не подтверждено
+ * иначе                                            CONFIRMED
+ * ```
+ *
+ * `CONFIRMED` значит: резерв выведен только из наблюдений этого прохода, и
+ * каждая заявка, из которой он выведен, сама согласована или подтверждена.
+ *
+ * @example
+ * ```typescript
+ * classifyReserve({ unresolvedOrders: [], lookedUpOrders: [], contestedOrders: [] }, false, true); // 'NEEDS_FRESH_PASS'
+ * ```
+ */
+function classifyReserve(evidence: ReserveEvidence, ambiguous: boolean, exceedsTotal: boolean): AccountMismatchClass {
+  if (evidence.unresolvedOrders.length > 0) return 'NEEDS_ORDER_LOOKUP';
+  if (ambiguous) return 'UNDETERMINED';
+  if (exceedsTotal || evidence.lookedUpOrders.length > 0 || evidence.contestedOrders.length > 0) return 'NEEDS_FRESH_PASS';
+  return 'CONFIRMED';
 }
 
 /**
@@ -715,11 +779,29 @@ interface AssetsComparison {
  * Разницу количества объясняют только исполнения этого актива; без
  * объяснения — `NEEDS_FRESH_PASS` и `provenance: UNKNOWN`: текущий инвентарь
  * известен, а лоты и себестоимость из одной разницы не восстанавливаются.
+ *
+ * Резерв SELL больше количества на площадке — расхождение и при равных
+ * резервах: проход внутренне несогласован (гонка чтений), и совпадение с
+ * локальным резервом ничего не подтверждает. Класс — {@link classifyReserve}.
+ *
+ * Живые SELL группируются по активу один раз на сравнение, в порядке
+ * `OrderId`; SELL вне scope сюда не попадают (см. {@link unverifiedAssets}).
  */
 function compareAssets(
   ctx: MatchContext,
   orderMismatches: readonly OrderMismatch[],
 ): Result<AssetsComparison, AccountStateMatchError> {
+  const sellsByAsset = new Map<string, Quantity[]>();
+  for (const order of ctx.liveOrders) {
+    const key = assetIdToString(order.asset);
+    if (order.side !== 'SELL' || !ctx.scopeAssets.has(key)) continue;
+    const remaining = QuantityService.subtract(order.size, order.filledSize);
+    if (!remaining.ok) return arithmetic(ctx, `order ${order.orderId}: remaining size`, remaining.error);
+    const sells = sellsByAsset.get(key);
+    if (sells === undefined) sellsByAsset.set(key, [remaining.value]);
+    else sells.push(remaining.value);
+  }
+
   const expected: ExpectedAssetSplit[] = [];
   const mismatches: (AssetQuantityMismatch | AssetReservedMismatch)[] = [];
   for (const [key, scoped] of ctx.scopeAssets) {
@@ -727,22 +809,16 @@ function compareAssets(
     const observedQuantity = ctx.local.portfolio.getPosition(instrumentId)?.quantity ?? Quantity.ZERO;
     const observedReserved = ctx.local.portfolio.tokenBalances.get(instrumentId)?.reserved() ?? Quantity.ZERO;
 
-    const sells: Quantity[] = [];
-    for (const order of liveVenueOrders(ctx)) {
-      if (order.side !== 'SELL' || assetIdToString(order.asset) !== key) continue;
-      const remaining = QuantityService.subtract(order.size, order.filledSize);
-      if (!remaining.ok) return arithmetic(ctx, `order ${order.orderId}: remaining size`, remaining.error);
-      sells.push(remaining.value);
-    }
-    const reserved = sumQuantity(ctx, sells);
+    const reserved = sumQuantity(ctx, sellsByAsset.get(key) ?? []);
     if (!reserved.ok) return reserved;
+    const exceedsQuantity = reserved.value.isGreaterThan(venueQuantity);
 
     const available = QuantityService.subtract(venueQuantity, reserved.value);
     expected.push({
       asset,
       quantity: venueQuantity,
       reserved: reserved.value,
-      ...(available.ok && !reserved.value.isGreaterThan(venueQuantity) ? { available: available.value } : {}),
+      ...(available.ok && !exceedsQuantity ? { available: available.value } : {}),
     });
 
     if (!venueQuantity.equals(observedQuantity)) {
@@ -763,21 +839,15 @@ function compareAssets(
       });
     }
 
-    if (!reserved.value.equals(observedReserved)) {
-      const unresolvedOrders = unresolvedLocalOrders(orderMismatches, 'SELL', key);
-      const classification: AccountMismatchClass =
-        unresolvedOrders.length > 0
-          ? 'NEEDS_ORDER_LOOKUP'
-          : reserved.value.isGreaterThan(venueQuantity)
-            ? 'NEEDS_FRESH_PASS'
-            : 'CONFIRMED';
+    if (!reserved.value.equals(observedReserved) || exceedsQuantity) {
+      const evidence = reserveEvidence(ctx, orderMismatches, 'SELL', key);
       mismatches.push({
         subject: 'ASSET_RESERVED',
         asset,
-        classification,
+        classification: classifyReserve(evidence, false, exceedsQuantity),
         expected: reserved.value,
         observed: observedReserved,
-        unresolvedOrders,
+        ...evidence,
       });
     }
   }
@@ -794,10 +864,15 @@ function compareAssets(
  * Баланса такого актива в состоянии нет, поэтому его токенный учёт этим
  * проходом не подтверждается и не меняется. Чтобы учесть его, вызывающий
  * расширяет scope.
+ *
+ * Это диагностика, а не подтверждение, поэтому здесь учитываются и живые
+ * ответы `getOrderState`: заявка, живая по позднему ответу, тоже держит
+ * токены актива вне scope.
  */
 function unverifiedAssets(ctx: MatchContext): AuthoritativeOutcomeAssetId[] {
   const assets = new Map<string, AuthoritativeOutcomeAssetId>();
-  for (const order of liveVenueOrders(ctx)) {
+  const lookedUpLive = [...ctx.resolvedOrders.values()].filter((order) => order.status === 'OPEN' || order.status === 'PARTIALLY_FILLED');
+  for (const order of [...ctx.liveOrders, ...lookedUpLive]) {
     const key = assetIdToString(order.asset);
     if (order.side === 'SELL' && !ctx.scopeAssets.has(key)) assets.set(key, order.asset);
   }
@@ -962,11 +1037,15 @@ function reflectionOf(local: AccountFillRecord | undefined, venue: VenueFill | u
  * @returns Категория объяснения
  *
  * @remarks
+ * Порядок важен: противоречие финальности проверяется ДО неизвестного
+ * отражения, иначе локально `CONFIRMED` против `MATCHED` (`compareFill`:
+ * `FINALITY_CONFLICT`) объяснило бы разницу как «в полёте».
+ *
  * ```text
  * факты расходятся                         conflicting
- * отражение неизвестно                     inFlight
- * CONFIRMED на площадке, локально REVERTED conflicting
- * FAILED на площадке, локально CONFIRMED   conflicting
+ * финальность противоречит площадке        conflicting  (isFinalityConflict)
+ * отражение неизвестно                     inFlight     (APPLIED против MATCHED,
+ *                                                        MATCHED без локальной записи)
  * иначе (CONFIRMED нет локально; FAILED    confirmed
  *   при локальном APPLIED)
  * ```
@@ -978,9 +1057,8 @@ function categoryOf(
   conflicting: boolean,
 ): ExplanationCategory {
   if (conflicting) return 'conflicting';
+  if (local !== undefined && venue !== undefined && isFinalityConflict(local.status, venue.tradeStatus)) return 'conflicting';
   if (reflection !== 'REFLECTED' && reflection !== 'NOT_REFLECTED') return 'inFlight';
-  if (venue?.tradeStatus === 'CONFIRMED' && local?.status === 'REVERTED') return 'conflicting';
-  if (venue?.tradeStatus === 'FAILED' && local?.status === 'CONFIRMED') return 'conflicting';
   return 'confirmed';
 }
 
@@ -1014,15 +1092,21 @@ function contribution(
  * ```text
  * нет объяснения            NEEDS_FRESH_PASS   (неатомарный проход мог создать разницу)
  * есть conflicting          CONFLICT
- * есть confirmed            CONFIRMED          (исправляется на уровне исполнений)
- * только inFlight           IN_FLIGHT          (не исправлять)
+ * есть inFlight             IN_FLIGHT          (не исправлять, даже рядом с confirmed)
+ * только confirmed          CONFIRMED          (исправляется на уровне исполнений)
  * ```
+ *
+ * `CONFIRMED` — только если разница целиком состоит из финальных фактов.
+ * Если часть её даёт нефинальная сделка, подтвердить сумму нельзя: когда
+ * сделка дойдёт до площадки, «подтверждённая» разница изменится. Все
+ * `FillId` при этом остаются в объяснении, а финальные исполнения
+ * подтверждаются своими расхождениями `FILL`.
  */
 function classifyExplained(explanation: AccountFillExplanation | undefined): AccountMismatchClass {
   if (explanation === undefined) return 'NEEDS_FRESH_PASS';
   if (explanation.conflicting.length > 0) return 'CONFLICT';
-  if (explanation.confirmed.length > 0) return 'CONFIRMED';
-  return 'IN_FLIGHT';
+  if (explanation.inFlight.length > 0) return 'IN_FLIGHT';
+  return 'CONFIRMED';
 }
 
 // ────────────────────────────────────────────────────────────
@@ -1030,36 +1114,46 @@ function classifyExplained(explanation: AccountFillExplanation | undefined): Acc
 // ────────────────────────────────────────────────────────────
 
 /**
- * Живые заявки площадки: `openOrders` плюс ответы `getOrderState` в живом статусе.
+ * Заявки стороны (и актива), которые мешают подтвердить резерв.
  *
  * @param ctx - Контекст сравнения
- * @returns Заявки в порядке строки `OrderId`
- */
-function liveVenueOrders(ctx: MatchContext): AuthoritativeOrderState[] {
-  const live = [
-    ...ctx.venueOpenOrders.values(),
-    ...[...ctx.resolvedOrders.values()].filter((order) => order.status === 'OPEN' || order.status === 'PARTIALLY_FILLED'),
-  ];
-  return live.sort((left, right) => byString(String(left.orderId), String(right.orderId)));
-}
-
-/**
- * Локально живые заявки без ответа площадки на нужной стороне.
- *
- * @param orderMismatches - Расхождения заявок
- * @param side - Сторона заявок
+ * @param orderMismatches - Расхождения заявок (в порядке строки `OrderId`)
+ * @param side - Сторона резерва: `BUY` — collateral, `SELL` — токены актива
  * @param assetKey - Если задан — только заявки этого актива
- * @returns Идентификаторы в порядке строки
+ * @returns Свидетельства по {@link ReserveEvidence}, каждый список — по строке `OrderId`
+ *
+ * @remarks
+ * Заявка относится к резерву, если её локальная ИЛИ площадочная версия
+ * стоит на этой стороне (и активе): при конфликте идентичности стороны или
+ * актива она мешает обоим резервам.
+ *
+ * ```text
+ * unresolvedOrders  расхождение NEEDS_ORDER_LOOKUP
+ * lookedUpOrders    локально живая заявка, разрешённая ответом getOrderState
+ * contestedOrders   расхождение NEEDS_FRESH_PASS или CONFLICT
+ * ```
  */
-function unresolvedLocalOrders(
+function reserveEvidence(
+  ctx: MatchContext,
   orderMismatches: readonly OrderMismatch[],
   side: 'BUY' | 'SELL',
   assetKey?: string,
-): OrderId[] {
-  return orderMismatches
-    .filter((mismatch) => mismatch.classification === 'NEEDS_ORDER_LOOKUP' && mismatch.local?.side === side)
-    .filter((mismatch) => assetKey === undefined || (mismatch.local !== undefined && assetIdToString(mismatch.local.asset) === assetKey))
-    .map((mismatch) => mismatch.orderId);
+): ReserveEvidence {
+  const touches = (...orders: readonly (Order | AuthoritativeOrderState | undefined)[]) =>
+    orders.some((order) => order !== undefined && order.side === side && (assetKey === undefined || assetIdToString(order.asset) === assetKey));
+  const ofClass = (...classes: readonly AccountMismatchClass[]) =>
+    orderMismatches
+      .filter((mismatch) => classes.includes(mismatch.classification) && touches(mismatch.local, mismatch.venue))
+      .map((mismatch) => mismatch.orderId);
+  const lookedUpOrders = [...ctx.resolvedOrders.entries()]
+    .filter(([key, resolved]) => touches(ctx.localOrders.get(key), resolved))
+    .sort(([left], [right]) => byString(left, right))
+    .map(([, resolved]) => resolved.orderId);
+  return {
+    unresolvedOrders: ofClass('NEEDS_ORDER_LOOKUP'),
+    lookedUpOrders,
+    contestedOrders: ofClass('NEEDS_FRESH_PASS', 'CONFLICT'),
+  };
 }
 
 /**
