@@ -1,0 +1,68 @@
+packages/application/account-state/src/snapshot.ts
+  s_229ddb4e5aa529::t_fa4ea892bab15d 83
+packages/application/account-reconciliation/README.md
+  s_229ddb4e5aa529::t_636fd3371921b5 758-764
+docs/guides/polymarket-clob-balance-semantics.md
+  s_229ddb4e5aa529::t_d75f88d3fbfc03 347-350,353-359
+packages/application/account-reconciliation/__tests__/matchAccountState.test.ts
+  s_229ddb4e5aa529::t_2bbb5972db63db 379,387,389-391,395-405
+  s_229ddb4e5aa529::t_71616ee93e6f2c 476
+  s_229ddb4e5aa529::t_c560ecf4e74361 455-457
+  s_229ddb4e5aa529::t_2238e679b50be0 337-353
+  s_229ddb4e5aa529::t_aaf3b8c1c8b447 204-236
+  s_229ddb4e5aa529::t_3002d7099768c8 652-691
+  s_229ddb4e5aa529::t_7a4ddf7aaeccb1 430-443
+packages/application/account-reconciliation/src/matchAccountState.ts
+  s_229ddb4e5aa529::t_34d8e53021289a 132-136
+  s_229ddb4e5aa529::t_bb8cd1df34c2f9 213-217
+  s_229ddb4e5aa529::t_86a1cbf4b17bf4 603-605,608-612,621,633-635,640,643-644,649-679
+  s_229ddb4e5aa529::t_5d98441c9ebac0 782-788,794-799,803-804,812,814,821
+  s_229ddb4e5aa529::t_b5e1473232330a 867-870,874-875
+  s_229ddb4e5aa529::t_08ba0c586a6845 800-802
+  s_229ddb4e5aa529::t_16d942462cd7b5 1117,1120-1121,1123-1134,1136-1137,1141-1156
+  s_229ddb4e5aa529::t_d35afd621e2ef0 411-412,414-415,418-423,433,440-441,447
+  s_229ddb4e5aa529::t_fe822b820b37ad 1095-1096,1098-1103,1108-1109
+  s_229ddb4e5aa529::t_f92d9299633c05 74
+  s_229ddb4e5aa529::t_8202fedc66132c 342
+  s_229ddb4e5aa529::t_0587e2baaaa6b1 1040-1043,1046-1048,1060
+  s_229ddb4e5aa529::t_bc2daef4eb22e8 32
+  s_229ddb4e5aa529::t_9b3c184953d757 546-547,549-580
+  s_229ddb4e5aa529::t_2a22c35b962465 89-92
+  s_229ddb4e5aa529::t_55b6ca32213b64 842-843,847,850
+packages/application/account-reconciliation/src/index.ts
+  s_229ddb4e5aa529::t_69feb5d6b8ad60 114
+docs/guides/account-state-matcher.md
+  s_229ddb4e5aa529::t_9aba063ff6f9e4 90
+  s_229ddb4e5aa529::t_7e27f56e6af083 53-54
+  s_229ddb4e5aa529::t_bd5dc53c9d3ab4 262-273
+  s_229ddb4e5aa529::t_5432a8baba2452 174
+  s_229ddb4e5aa529::t_db44378d5dd50b 295-298
+  s_229ddb4e5aa529::t_71c613fcec5d7c 342
+  s_229ddb4e5aa529::t_8fae2459a58f9a 202-207
+  s_229ddb4e5aa529::t_6f836d2a5048dc 113,120-157,165-166
+  s_229ddb4e5aa529::t_b18d1e2a3a755c 349-353
+packages/application/account-reconciliation/src/accountStateComparison.ts
+  s_229ddb4e5aa529::t_a2e52dbc3d827c 392-395
+  s_229ddb4e5aa529::t_716cbc6261c136 74-76,79-82
+  s_229ddb4e5aa529::t_3ffb55369d319c 114,118,120-126,128-129,131-157
+  s_229ddb4e5aa529::t_34372bc7170c7c 204-208,210
+  s_229ddb4e5aa529::t_561ac36db389ea 242-245
+  s_229ddb4e5aa529::t_9dec4aded9714d 366-368
+  s_229ddb4e5aa529::t_16661e1133c6ef 402
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "8ba1e29e6fb3e0a252152d985af6aac79a58c656",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "unknown"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
