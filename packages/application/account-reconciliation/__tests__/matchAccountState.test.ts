@@ -488,6 +488,111 @@ describe('заявки: по OrderId, только факты площадки',
   });
 });
 
+describe('равные резервы не доказывают согласованность: свидетельства проверяются до «расхождения нет»', () => {
+  // Локальный резерв 20 из заявки A, резерв прохода 20 из заявки B: числа
+  // равны, но сравнивались разные наборы заявок из разных моментов времени.
+  const a = { id: 'a', price: '0.5', size: '40' };
+  const b = { id: 'b', price: '0.5', size: '40' };
+  const sellA = { id: 'a', side: 'SELL' as const, price: '0.7', size: '10' };
+  const sellB = { id: 'b', side: 'SELL' as const, price: '0.7', size: '10' };
+  const buyLocal = (...orders: Parameters<typeof localOrder>[0][]) =>
+    snapshot({ portfolio: portfolio({ available: '80', reserved: '20' }), orders: orders.map(localOrder) });
+  const sellLocal = (...orders: Parameters<typeof localOrder>[0][]) =>
+    snapshot({ portfolio: portfolio({ available: '100', positions: [{ asset: UP, quantity: '10', reserved: '10' }] }), orders: orders.map(localOrder) });
+  const sellVenue = (...orders: Parameters<typeof venueOpenOrder>[0][]) =>
+    venue({ collateral: '100', balances: [[UP, '10'], [DOWN, '0']], openOrders: orders.map(venueOpenOrder) });
+
+  it('BUY: A живая по позднему getOrderState, в openOrders только B → NEEDS_FRESH_PASS, а не «совпало»', () => {
+    const comparison = compare(
+      input(buyLocal(a), venue({ collateral: '100', openOrders: [venueOpenOrder(b)] }), { resolvedOrders: [venueOrder(a)] }),
+    );
+
+    expect(comparison.matches).toBe(false);
+    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:NEEDS_FRESH_PASS', 'ORDER:b:DISCOVERED:CONFIRMED']);
+    const [reserved] = bySubject(comparison, 'COLLATERAL_RESERVED');
+    expect(reserved?.expected.value().toString()).toBe('20');
+    expect(reserved?.observed.value().toString()).toBe('20');
+    expect(reserved?.lookedUpOrders.map(String)).toEqual(['a']);
+    expect(reserved?.unresolvedOrders).toEqual([]);
+    expect(reserved?.contestedOrders).toEqual([]);
+  });
+
+  it('BUY: A без ответа getOrderState, в openOrders только B → NEEDS_ORDER_LOOKUP', () => {
+    const comparison = compare(input(buyLocal(a), venue({ collateral: '100', openOrders: [venueOpenOrder(b)] })));
+
+    expect(summary(comparison)).toEqual([
+      'COLLATERAL_RESERVED:NEEDS_ORDER_LOOKUP',
+      'ORDER:a:NOT_LIVE_ON_VENUE:NEEDS_ORDER_LOOKUP',
+      'ORDER:b:DISCOVERED:CONFIRMED',
+    ]);
+    expect(bySubject(comparison, 'COLLATERAL_RESERVED')[0]?.unresolvedOrders.map(String)).toEqual(['a']);
+  });
+
+  it('BUY: резерв 20 = 20 выведен из заявки с конфликтом идентичности (40 @ 0.5 против 50 @ 0.4) → NEEDS_FRESH_PASS', () => {
+    const comparison = compare(
+      input(buyLocal(a), venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'a', price: '0.4', size: '50' })] })),
+    );
+
+    expect(summary(comparison)).toEqual(['COLLATERAL_RESERVED:NEEDS_FRESH_PASS', 'ORDER:a:IDENTITY_CONFLICT:CONFLICT']);
+    const [reserved] = bySubject(comparison, 'COLLATERAL_RESERVED');
+    expect(reserved?.expected.value().toString()).toBe('20');
+    expect(reserved?.observed.value().toString()).toBe('20');
+    expect(reserved?.contestedOrders.map(String)).toEqual(['a']);
+  });
+
+  it('BUY: приоритет сохранён — неразрешённая заявка важнее позднего ответа и при равных резервах', () => {
+    const c = { id: 'c', price: '0.5', size: '10' };
+    const comparison = compare(
+      input(
+        snapshot({ portfolio: portfolio({ available: '75', reserved: '25' }), orders: [localOrder(a), localOrder(c)] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'b', price: '0.5', size: '50' })] }),
+        { resolvedOrders: [venueOrder(a)] },
+      ),
+    );
+
+    const [reserved] = bySubject(comparison, 'COLLATERAL_RESERVED');
+    expect(reserved?.classification).toBe('NEEDS_ORDER_LOOKUP');
+    expect(reserved?.expected.value().toString()).toBe('25');
+    expect(reserved?.observed.value().toString()).toBe('25');
+    expect(reserved?.unresolvedOrders.map(String)).toEqual(['c']);
+    expect(reserved?.lookedUpOrders.map(String)).toEqual(['a']);
+  });
+
+  it('SELL: A живая по позднему getOrderState, в openOrders только B → NEEDS_FRESH_PASS; collateral не задет', () => {
+    const comparison = compare(input(sellLocal(sellA), sellVenue(sellB), { resolvedOrders: [venueOrder(sellA)] }));
+
+    expect(comparison.matches).toBe(false);
+    expect(summary(comparison)).toEqual(['ASSET_RESERVED:UP:NEEDS_FRESH_PASS', 'ORDER:b:DISCOVERED:CONFIRMED']);
+    const [reserved] = bySubject(comparison, 'ASSET_RESERVED');
+    expect(reserved?.expected.value().toString()).toBe('10');
+    expect(reserved?.observed.value().toString()).toBe('10');
+    expect(reserved?.lookedUpOrders.map(String)).toEqual(['a']);
+  });
+
+  it('SELL: A без ответа getOrderState, в openOrders только B → NEEDS_ORDER_LOOKUP', () => {
+    const comparison = compare(input(sellLocal(sellA), sellVenue(sellB)));
+
+    expect(summary(comparison)).toEqual([
+      'ASSET_RESERVED:UP:NEEDS_ORDER_LOOKUP',
+      'ORDER:a:NOT_LIVE_ON_VENUE:NEEDS_ORDER_LOOKUP',
+      'ORDER:b:DISCOVERED:CONFIRMED',
+    ]);
+    expect(bySubject(comparison, 'ASSET_RESERVED')[0]?.unresolvedOrders.map(String)).toEqual(['a']);
+  });
+
+  it('SELL: резерв 10 = 10 из заявки с конфликтом цены (цена резерв SELL не меняет) → NEEDS_FRESH_PASS', () => {
+    const comparison = compare(input(sellLocal(sellA), sellVenue({ ...sellA, price: '0.6' })));
+
+    expect(summary(comparison)).toEqual(['ASSET_RESERVED:UP:NEEDS_FRESH_PASS', 'ORDER:a:IDENTITY_CONFLICT:CONFLICT']);
+    expect(bySubject(comparison, 'ASSET_RESERVED')[0]?.contestedOrders.map(String)).toEqual(['a']);
+  });
+
+  it('без свидетельств равные резервы по-прежнему совпадение: BUY и SELL', () => {
+    expect(compare(input(buyLocal(a), venue({ collateral: '100', openOrders: [venueOpenOrder(a)] }))).matches).toBe(true);
+    expect(compare(input(sellLocal(sellA), sellVenue(sellA))).matches).toBe(true);
+  });
+});
+
 describe('исполнения: по FillId, две оси статуса', () => {
   it('14. новое исполнение без локальной заявки → DISCOVERED, а инвентарь и деньги объяснены им', () => {
     const manual = fill({ id: 'fill-manual', orderId: 'manual-order' });

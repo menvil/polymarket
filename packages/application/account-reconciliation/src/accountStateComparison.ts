@@ -151,8 +151,10 @@ export interface ReserveEvidence {
  * совпадение с локальным резервом — `UNDETERMINED`, а не согласие.
  *
  * Расхождение бывает и при РАВНЫХ резервах: если резерв больше полного
- * collateral площадки (проход внутренне несогласован) или округление
- * неоднозначно.
+ * collateral площадки (проход внутренне несогласован), округление
+ * неоднозначно или есть BUY из {@link ReserveEvidence}. Локальный резерв 20 из
+ * заявки A и резерв прохода 20 из заявки B совпадают случайно: сравнивались
+ * разные наборы заявок из разных моментов времени.
  */
 export interface CollateralReservedMismatch extends ReserveEvidence {
   readonly subject: 'COLLATERAL_RESERVED';
@@ -205,7 +207,9 @@ export interface AssetQuantityMismatch {
  * этом активе. Резерв больше количества актива на площадке —
  * `NEEDS_FRESH_PASS`, даже если локальный резерв с ним совпал: так бывает
  * при законной гонке чтений (баланс до покупки, заявка после), и такой
- * проход ничего не подтверждает.
+ * проход ничего не подтверждает. Так же и при равных резервах, если есть SELL
+ * этого актива из {@link ReserveEvidence}: равные числа собраны из разных
+ * наборов заявок.
  */
 export interface AssetReservedMismatch extends ReserveEvidence {
   readonly subject: 'ASSET_RESERVED';

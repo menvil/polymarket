@@ -761,6 +761,8 @@ const comparison = matchAccountState({ local, venue: venue.value, scope, collate
 `getOrderState` объясняют заявку, но в резерв не входят
 (`lookedUpOrders` → `NEEDS_FRESH_PASS`), а резерв больше полного баланса или
 со спорной заявкой (`contestedOrders`) не подтверждается и при совпадении.
+Равные числа — не согласие: если локальный резерв сложен из заявки A, а резерв
+прохода — из заявки B, расхождение резерва есть (BUY и SELL одинаково).
 
 `captureAccountSnapshot` (`@polymarket/account-state`, реэкспорт здесь)
 фиксирует версию, портфель, заявки и исполнения одним синхронным участком:

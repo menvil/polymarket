@@ -121,8 +121,12 @@ collateral 100; BUY A 50 @ 0.6 (30) + BUY B 40 @ 0.5 (20)
 
 Расхождение резерва (collateral или актива) бывает не только при неравных
 значениях. Равенство ничего не доказывает, если резерв больше полного
-баланса площадки (проход внутренне несогласован) или если у collateral
-неоднозначное округление. Класс — по приоритету:
+баланса площадки (проход внутренне несогласован), если у collateral
+неоднозначное округление или если есть хоть одно свидетельство из таблицы
+(`unresolvedOrders`, `lookedUpOrders`, `contestedOrders`): тогда сравнивались
+разные наборы заявок из разных моментов времени. Поэтому свидетельства
+собираются ДО решения «расхождения нет» — одинаково для BUY и SELL. Класс —
+по приоритету:
 
 | условие | класс | свидетельство |
 | --- | --- | --- |
@@ -153,6 +157,16 @@ collateral 20, BUY 50 @ 0.6 (резерв 30), локально reserved 30
 
 локальная BUY «gone» нет в openOrders, getOrderState → CANCELED
 → ORDER gone STATE_DIFFERS CONFIRMED; COLLATERAL_RESERVED NEEDS_FRESH_PASS, lookedUpOrders [gone]
+
+локально reserved 20 из BUY A (40 @ 0.5); в openOrders только BUY B (40 @ 0.5) → тоже 20;
+getOrderState(A) → OPEN
+→ COLLATERAL_RESERVED: NEEDS_FRESH_PASS (expected 20 = observed 20), lookedUpOrders [A];
+  ORDER B DISCOVERED CONFIRMED
+  без ответа getOrderState — NEEDS_ORDER_LOOKUP, unresolvedOrders [A]
+
+SELL A 10 UP @ 0.7 локально, на площадке та же заявка @ 0.6; reserved 10 = 10
+→ ASSET_RESERVED UP: NEEDS_FRESH_PASS, contestedOrders [A] (цена не меняет резерв SELL,
+  но заявка с конфликтом идентичности ничего не подтверждает)
 ```
 
 ### Округление резерва — неопределённость, а не угаданная точность
@@ -339,7 +353,7 @@ const actionable = comparison.value.mismatches.filter((m) => m.classification ==
 
 | файл | что покрывает |
 | --- | --- |
-| `account-reconciliation/__tests__/matchAccountState.test.ts` | совпадение → no-op; 100 / BUY 30 + 20 → reserved 50, available 50; BUY вне scope; SELL в scope и вне scope; частичное исполнение → 18; разница total; USDC против pUSD → отказ; явный ноль; отсутствующий, повторённый, лишний актив → отказ; внешняя заявка; исчезнувшая и `PENDING` заявки → `NEEDS_ORDER_LOOKUP`; ответ `getOrderState` (`CANCELED` и «живая») подтверждает заявку, но не резерв → `lookedUpOrders`; конфликт идентичности и исполнено меньше → резерв `contestedOrders`; локально `CANCELED` против живой → `NEEDS_FRESH_PASS`; исполнено больше / меньше; резерв больше баланса collateral и актива при совпавшем локальном → `NEEDS_FRESH_PASS`; новое исполнение без заявки; конфликт фактов `FillId`; все статусы сделки против `APPLIED`/`CONFIRMED`/`REVERTED`/отсутствия; объяснимый и необъяснимый «полёт», комиссия; локально `CONFIRMED` против `MATCHED` в объяснении → `CONFLICT`; финальная + нефинальная сделка → `IN_FLIGHT`; позиция при неполном хвосте → `provenance: UNKNOWN`; округление → `UNDETERMINED`, в том числе при точном совпадении; повтор, перестановка входа, замороженный вход |
+| `account-reconciliation/__tests__/matchAccountState.test.ts` | совпадение → no-op; 100 / BUY 30 + 20 → reserved 50, available 50; BUY вне scope; SELL в scope и вне scope; частичное исполнение → 18; разница total; USDC против pUSD → отказ; явный ноль; отсутствующий, повторённый, лишний актив → отказ; внешняя заявка; исчезнувшая и `PENDING` заявки → `NEEDS_ORDER_LOOKUP`; ответ `getOrderState` (`CANCELED` и «живая») подтверждает заявку, но не резерв → `lookedUpOrders`; конфликт идентичности и исполнено меньше → резерв `contestedOrders`; локально `CANCELED` против живой → `NEEDS_FRESH_PASS`; исполнено больше / меньше; резерв больше баланса collateral и актива при совпавшем локальном → `NEEDS_FRESH_PASS`; равные резервы BUY и SELL из разных заявок (поздний ответ, нет ответа, спорная заявка) → не совпадение, приоритет `NEEDS_ORDER_LOOKUP` сохранён; новое исполнение без заявки; конфликт фактов `FillId`; все статусы сделки против `APPLIED`/`CONFIRMED`/`REVERTED`/отсутствия; объяснимый и необъяснимый «полёт», комиссия; локально `CONFIRMED` против `MATCHED` в объяснении → `CONFLICT`; финальная + нефинальная сделка → `IN_FLIGHT`; позиция при неполном хвосте → `provenance: UNKNOWN`; округление → `UNDETERMINED`, в том числе при точном совпадении; повтор, перестановка входа, замороженный вход |
 | `account-state/__tests__/snapshot.test.ts` | снимок остаётся версией, на которой зафиксирован, пока живой контур применяет исполнение; снимок и его массивы заморожены |
 
 Мутации, пойманные тестами: `FAILED` как нефинальная сделка; отсутствие
@@ -347,7 +361,8 @@ const actionable = comparison.value.mismatches.filter((m) => m.classification ==
 полный баланс против `available`; правило «есть в ответе → `CONFIRMED`»;
 любая разница списывается на полёт; порядок заявок, исполнений и списков
 объяснения как во входе; равный резерв без проверки превышения баланса
-(collateral и актив) и неоднозначного округления; поздний ответ
+(collateral и актив) и неоднозначного округления; равный резерв без
+проверки свидетельств заявок (отдельно BUY и SELL); поздний ответ
 `getOrderState` в резерве или как подтверждение; спорная заявка не мешает
 резерву; откат локальной финальности заявки как `CONFIRMED`; локально
 `CONFIRMED` против `MATCHED` как полёт; `confirmed` важнее `inFlight`.

@@ -607,9 +607,12 @@ interface ReservedComparison {
  *
  * Расхождение есть, если резервы не равны, а также при РАВНЫХ резервах, когда
  * равенство ничего не доказывает: резерв больше полного collateral площадки
- * (проход внутренне несогласован) или резерв какой-то BUY не выражается в
+ * (проход внутренне несогласован), резерв какой-то BUY не выражается в
  * единицах collateral (совпадение с точным произведением не говорит, как
- * округлила площадка). Класс — {@link classifyReserve}.
+ * округлила площадка) или есть BUY, мешающие подтвердить резерв
+ * ({@link hasReserveEvidence}: сравнивались разные наборы заявок). Поэтому
+ * свидетельства собираются ДО решения «расхождения нет». Класс —
+ * {@link classifyReserve}.
  */
 function compareCollateralReserved(
   ctx: MatchContext,
@@ -630,9 +633,11 @@ function compareCollateralReserved(
 
   const observed = ctx.local.portfolio.balance.reserved();
   const exceedsTotal = ctx.venue.collateralBalance.value().lessThan(expected.value.value());
-  if (sameMoney(expected.value, observed) && !exceedsTotal && ambiguous.length === 0) return Ok({ expected: expected.value });
-
   const evidence = reserveEvidence(ctx, orderMismatches, 'BUY');
+  if (sameMoney(expected.value, observed) && !exceedsTotal && ambiguous.length === 0 && !hasReserveEvidence(evidence)) {
+    return Ok({ expected: expected.value });
+  }
+
   return Ok({
     expected: expected.value,
     mismatch: {
@@ -782,7 +787,9 @@ interface AssetsComparison {
  *
  * Резерв SELL больше количества на площадке — расхождение и при равных
  * резервах: проход внутренне несогласован (гонка чтений), и совпадение с
- * локальным резервом ничего не подтверждает. Класс — {@link classifyReserve}.
+ * локальным резервом ничего не подтверждает. То же, если есть SELL этого
+ * актива, мешающие подтвердить резерв ({@link hasReserveEvidence}): равные
+ * числа собраны из разных наборов заявок. Класс — {@link classifyReserve}.
  *
  * Живые SELL группируются по активу один раз на сравнение, в порядке
  * `OrderId`; SELL вне scope сюда не попадают (см. {@link unverifiedAssets}).
@@ -839,8 +846,8 @@ function compareAssets(
       });
     }
 
-    if (!reserved.value.equals(observedReserved) || exceedsQuantity) {
-      const evidence = reserveEvidence(ctx, orderMismatches, 'SELL', key);
+    const evidence = reserveEvidence(ctx, orderMismatches, 'SELL', key);
+    if (!reserved.value.equals(observedReserved) || exceedsQuantity || hasReserveEvidence(evidence)) {
       mismatches.push({
         subject: 'ASSET_RESERVED',
         asset,
@@ -1154,6 +1161,30 @@ function reserveEvidence(
     lookedUpOrders,
     contestedOrders: ofClass('NEEDS_FRESH_PASS', 'CONFLICT'),
   };
+}
+
+/**
+ * Есть ли заявки, мешающие подтвердить резерв.
+ *
+ * @param evidence - Свидетельства резерва из {@link reserveEvidence}
+ * @returns `true`, если хотя бы один список не пуст
+ *
+ * @remarks
+ * Проверяется ДО вывода «расхождения нет»: равенство чисел не доказывает
+ * согласованность, если резервы собраны из разных заявок или разных моментов
+ * времени. Локальный резерв 20 из заявки A и резерв прохода 20 из заявки B
+ * совпадают случайно; при этом A нет среди `openOrders`, и её судьба либо
+ * неизвестна (`unresolvedOrders`), либо известна только из позднего
+ * `getOrderState` (`lookedUpOrders`). Резерв, выведенный из заявки со
+ * спорным расхождением (`contestedOrders`), не надёжнее самой заявки.
+ *
+ * @example
+ * ```typescript
+ * hasReserveEvidence({ unresolvedOrders: [], lookedUpOrders: [orderId], contestedOrders: [] }); // true
+ * ```
+ */
+function hasReserveEvidence(evidence: ReserveEvidence): boolean {
+  return evidence.unresolvedOrders.length > 0 || evidence.lookedUpOrders.length > 0 || evidence.contestedOrders.length > 0;
 }
 
 /**
