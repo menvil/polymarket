@@ -9,14 +9,17 @@
 import { describe, expect, it } from '@jest/globals';
 import {
   AccountFillIdentityConflictError,
+  AccountFillNotFoundError,
   AccountFillTransitionError,
   AccountIdentityMismatchError,
   AccountInstrumentResolutionError,
+  AccountReconciliationDuplicateEntryError,
 } from '../src/index.js';
 import {
   OTHER_VENUE,
   UNRESOLVABLE_TOKEN,
   fill as makeFill,
+  must,
   portfolio,
   walletAccount,
   type FillOverrides,
@@ -230,5 +233,179 @@ describe('исполнения коррекции', () => {
     const account = accountOf(view, accountId);
     expect(account.getFill(fillA.id)).toBe(storedA);
     expect(account.fillsForOrder('order-b' as never).map((r) => r.fill.id)).toEqual(['fill-other']);
+  });
+});
+
+describe('откаты в коррекции: APPLIED → REVERTED одной мутацией', () => {
+  it('APPLIED → REVERTED: revertedAt и причина из коррекции, портфель коррекции принят, версия +1', async () => {
+    const { bus, view, events, accountId, fillA } = await seedAccount();
+    const versionBefore = accountOf(view, accountId).version;
+    const portfolioAfterRevert = portfolio({ accountId, available: 9_650, reserved: 740 });
+
+    events.observeAt(10_000);
+    await publishOk(
+      bus,
+      events.reconciled({
+        accountId,
+        expectedAccountVersion: 5,
+        portfolio: portfolioAfterRevert,
+        revertedFills: [{ fill: fillA, reason: 'venue reported FAILED' }],
+      }),
+    );
+
+    const account = accountOf(view, accountId);
+    const record = account.getFill(fillA.id);
+    expect(record?.status).toBe('REVERTED');
+    expect(record?.revertedAt?.toNumber()).toBe(10_000);
+    expect(record?.revertReason).toBe('venue reported FAILED');
+    expect(record?.appliedAt.toNumber()).toBe(3_000);
+    // Venue-ось коррекция не трогает.
+    expect(record?.venueStatus).toBe('MATCHED');
+    expect(account.portfolio).toBe(portfolioAfterRevert);
+    expect(account.version).toBe(versionBefore + 1);
+  });
+
+  it('подтверждение и откат в одной коррекции — одна мутация, одна версия', async () => {
+    const { bus, view, events, accountId, fillA, portfolioAfter } = await seedAccount();
+    const missed = makeFill({ id: 'fill-missed', orderId: 'order-b', accountId, size: 10 });
+
+    events.observeAt(10_000);
+    await publishOk(
+      bus,
+      events.reconciled({
+        accountId,
+        expectedAccountVersion: 5,
+        portfolio: portfolioAfter,
+        fills: [missed],
+        revertedFills: [{ fill: fillA, reason: 'venue reported FAILED' }],
+      }),
+    );
+
+    const account = accountOf(view, accountId);
+    expect(account.getFill(missed.id)?.status).toBe('CONFIRMED');
+    expect(account.getFill(fillA.id)?.status).toBe('REVERTED');
+    expect(account.version).toBe(6);
+  });
+
+  it('уже REVERTED → no-op: причина первого отката не переписывается', async () => {
+    const { bus, view, events, accountId, fillA } = await seedAccount();
+    const afterRevert = portfolio({ accountId, available: 9_000, reserved: 1_000 });
+    events.observeAt(6_000);
+    await publishOk(bus, events.fillReverted({ fill: fillA, portfolio: afterRevert, reason: 'first' }));
+    const before = fingerprint(view, accountId);
+
+    events.observeAt(10_000);
+    await publishOk(
+      bus,
+      events.reconciled({
+        accountId,
+        expectedAccountVersion: 6,
+        portfolio: afterRevert,
+        revertedFills: [{ fill: fillA, reason: 'second' }],
+      }),
+    );
+
+    expectUnchanged(view, accountId, before);
+    expect(accountOf(view, accountId).getFill(fillA.id)?.revertReason).toBe('first');
+  });
+
+  it('CONFIRMED → REVERTED → Err: финальность не откатывается, ничего не записано', async () => {
+    const { bus, view, events, accountId, fillA, portfolioAfter } = await seedAccount();
+    events.observeAt(6_000);
+    await publishOk(bus, events.fillConfirmed({ fill: fillA }));
+    const before = fingerprint(view, accountId);
+
+    const error = await publishErr(
+      bus,
+      events.reconciled({
+        accountId,
+        expectedAccountVersion: 6,
+        portfolio: portfolioAfter,
+        revertedFills: [{ fill: fillA, reason: 'venue reported FAILED' }],
+      }),
+    );
+
+    expect(error).toBeInstanceOf(AccountFillTransitionError);
+    expect((error as AccountFillTransitionError).current).toBe('CONFIRMED');
+    expect((error as AccountFillTransitionError).target).toBe('REVERTED');
+    expectUnchanged(view, accountId, before);
+  });
+
+  it('откат неизвестного исполнения → Err: откатывать нечего', async () => {
+    const { bus, view, events, accountId, portfolioAfter } = await seedAccount();
+    const before = fingerprint(view, accountId);
+
+    const error = await publishErr(
+      bus,
+      events.reconciled({
+        accountId,
+        expectedAccountVersion: 5,
+        portfolio: portfolioAfter,
+        revertedFills: [{ fill: makeFill({ id: 'fill-unknown', accountId }), reason: 'venue reported FAILED' }],
+      }),
+    );
+
+    expect(error).toBeInstanceOf(AccountFillNotFoundError);
+    expectUnchanged(view, accountId, before);
+  });
+
+  it('тот же FillId и в подтверждённых, и в откатываемых → Err', async () => {
+    const { bus, view, events, accountId, fillA, portfolioAfter } = await seedAccount();
+    const before = fingerprint(view, accountId);
+
+    const error = await publishErr(
+      bus,
+      events.reconciled({
+        accountId,
+        expectedAccountVersion: 5,
+        portfolio: portfolioAfter,
+        fills: [fillA],
+        revertedFills: [{ fill: fillA, reason: 'venue reported FAILED' }],
+      }),
+    );
+
+    expect(error).toBeInstanceOf(AccountReconciliationDuplicateEntryError);
+    expectUnchanged(view, accountId, before);
+  });
+
+  it('откат с другим фактом под тем же FillId → Err', async () => {
+    const { bus, view, events, accountId, portfolioAfter } = await seedAccount();
+    const before = fingerprint(view, accountId);
+
+    const error = await publishErr(
+      bus,
+      events.reconciled({
+        accountId,
+        expectedAccountVersion: 5,
+        portfolio: portfolioAfter,
+        revertedFills: [{ fill: makeFill({ id: 'fill-a', orderId: 'order-a', accountId, size: 41 }), reason: 'x' }],
+      }),
+    );
+
+    expect(error).toBeInstanceOf(AccountFillIdentityConflictError);
+    expectUnchanged(view, accountId, before);
+  });
+
+  it('ошибка в последнем откате → ни портфеля, ни заявок, ни подтверждений: частичной коррекции нет', async () => {
+    const { bus, view, events, accountId, fillA, orderB } = await seedAccount();
+    const before = fingerprint(view, accountId);
+
+    const error = await publishErr(
+      bus,
+      events.reconciled({
+        accountId,
+        expectedAccountVersion: 5,
+        portfolio: portfolio({ accountId, available: 1 }),
+        orders: [must(orderB.cancel())],
+        fills: [makeFill({ id: 'fill-new', orderId: 'order-b', accountId, size: 5 })],
+        revertedFills: [
+          { fill: fillA, reason: 'venue reported FAILED' },
+          { fill: makeFill({ id: 'fill-unknown', accountId }), reason: 'venue reported FAILED' },
+        ],
+      }),
+    );
+
+    expect(error).toBeInstanceOf(AccountFillNotFoundError);
+    expectUnchanged(view, accountId, before);
   });
 });

@@ -1,0 +1,1157 @@
+/**
+ * Планировщик коррекции аккаунта: из результата matcher-а — коррекция,
+ * которую можно безопасно применить одной мутацией.
+ *
+ * @remarks
+ * ```text
+ * AccountStateSnapshot + AuthoritativeAccountState
+ *         ↓ matchAccountState            что расходится и насколько подтверждено
+ * AccountStateComparison
+ *         ↓ planAccountCorrection        что безопасно применить и как
+ * AccountCorrectionPlan.correction       = payload TRADING_ACCOUNT_RECONCILED
+ *         ↓ вызывающий публикует
+ * AccountStateProjector → AccountHotState (CAS + один commit)
+ * ```
+ *
+ * Чистая синхронная функция: ни сети, ни часов, ни ссылок на живое
+ * состояние — только снимок, факты площадки и сравнение.
+ *
+ * ### Три группы изменений
+ *
+ * ```text
+ * записи без денег       APPLIED → CONFIRMED; PENDING → OPEN; живая → CANCELED /
+ *                        EXPIRED (резерв не трогается)
+ * экономика исполнений   импорт подтверждённого исполнения, откат FAILED,
+ *                        заполнение заявок этими исполнениями — ВСЁ ИЛИ НИЧЕГО
+ * резервы                резерв стороны = выведенный из openOrders, если matcher
+ *                        его подтвердил и заявки кандидата совпали с площадкой;
+ *                        иначе — локальная бухгалтерия (исполнение заявки
+ *                        потребляет её резерв, отмена резерв не снимает)
+ * ```
+ *
+ * ### Экономика — доменными операциями, затем проверка
+ *
+ * Разница баланса никогда не «применяется» сама. Применяются только
+ * исполнения — `Portfolio.applyFill` / `Portfolio.revertFill`, — и кандидат
+ * ПОСЛЕ них обязан совпасть с площадкой:
+ *
+ * ```text
+ * кандидат: total == collateralBalance, количество каждого затронутого
+ *           актива == assetBalances, заполнение каждой затронутой заявки ==
+ *           её filledSize на площадке
+ * иначе — экономика откладывается целиком (CANDIDATE_DIVERGES / …)
+ * ```
+ *
+ * Поэтому эффект исполнения не применяется дважды: если разница баланса уже
+ * отражена локально, импорт исполнения сдвинет кандидата ОТ площадки, и
+ * проверка его отвергнет.
+ *
+ * ### Зависимости — консервативно
+ *
+ * Все исполнения меняют общий collateral, поэтому экономика — один пакет:
+ * отказ любой его части откладывает весь пакет. Живая заявка, импорт которой
+ * требует резерва, применяется только вместе с подтверждённым резервом своей
+ * стороны. Отложенное не мешает независимым изменениям без денег.
+ */
+import type { AccountFillRecord } from '@polymarket/account-state';
+import type { Fill } from '@polymarket/fill';
+import {
+  assetIdToInstrumentId,
+  assetIdToString,
+  asPositionId,
+  type InstrumentId,
+  type SupportedCurrency,
+} from '@polymarket/ids';
+import { OPEN_ORDER_STATUSES, Order } from '@polymarket/order';
+import { samePortfolioState, type Portfolio } from '@polymarket/portfolio';
+import { Err, Ok, type Result } from '@polymarket/result';
+import { MoneyService, Quantity, QuantityService, type Money, type OutcomePrice } from '@polymarket/value-objects';
+import type {
+  AccountCorrection,
+  AccountCorrectionDeferral,
+  AccountCorrectionDeferralReason,
+  AccountCorrectionPlan,
+} from './accountCorrectionPlan.js';
+import type {
+  AccountMismatch,
+  AccountStateComparison,
+  AssetQuantityMismatch,
+  AssetReservedMismatch,
+  CollateralReservedMismatch,
+  CollateralTotalMismatch,
+  FillMismatch,
+  OrderMismatch,
+} from './accountStateComparison.js';
+import type { AuthoritativeOrderState, AuthoritativeOrderStatus } from './AuthoritativeAccountState.js';
+import { AccountStateMatchError } from './errors.js';
+import { matchAccountState, type AccountStateMatchInput } from './matchAccountState.js';
+
+/** Исход планирования. */
+export type AccountCorrectionPlanResult = Result<AccountCorrectionPlan, AccountStateMatchError>;
+
+/** Причина отката, записываемая в `revertReason` исполнения. */
+const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
+
+/**
+ * Строит план коррекции аккаунта.
+ *
+ * @param input - Тот же вход, что у {@link matchAccountState}: снимок,
+ *   состояние площадки, scope, ответы `getOrderState`, точность collateral
+ * @returns План (`NO_OP` / `CORRECTION` / `DEFERRED`) либо отказ входа или
+ *   арифметики — тот же {@link AccountStateMatchError}, что у matcher-а
+ * @throws Не бросает: отказ входа и арифметики возвращается как `Err`, а
+ *   отказ доменной операции — как отложенное расхождение с причиной
+ *
+ * @remarks
+ * ### Алгоритм
+ *
+ * ```text
+ * 1. matchAccountState(input); расхождений нет → NO_OP
+ * 2. расхождение не CONFIRMED → отложено NOT_CONFIRMED (класс — решение
+ *    matcher-а, план его не пересматривает)
+ * 3. экономика исполнений (всё или ничего):
+ *    резервы портфеля сняты → откаты (revertFill, от последнего применённого)
+ *    → импорт подтверждённых (резерв ровно под исполнение + applyFill) →
+ *    заполнение локальных живых заявок (Order.applyFill) → проверка кандидата
+ * 4. заявки: импорт внешних (Order.rehydrate с фактами площадки),
+ *    переходы статуса без денег (accept / cancel / expire)
+ * 5. резервы сторон: подтверждённые → из openOrders; иначе — локальные минус
+ *    потреблённое исполнениями заявок
+ * 6. записи без денег: APPLIED → CONFIRMED
+ * 7. ничего не изменилось → DEFERRED; иначе CORRECTION
+ * ```
+ *
+ * Если собрать итоговый портфель не удалось (резерв не помещается в деньги
+ * кандидата), план строится заново без экономики и без изменения резервов:
+ * изменения без денег безопасны всегда.
+ *
+ * ### Чего план не делает
+ *
+ * - не выдумывает исполнения, лоты, цены входа, `strategyId`, причины;
+ * - не уменьшает и не увеличивает позицию без исполнения, которое это
+ *   объясняет (неизвестный провенанс — следующий этап);
+ * - не отменяет заявку, которой нет среди открытых (`NEEDS_ORDER_LOOKUP`);
+ * - не откатывает `CONFIRMED` и не переписывает конфликтующие факты.
+ *
+ * @example
+ * ```typescript
+ * const local = captureAccountSnapshot(view.getAccount(venueId, accountId)!);
+ * const venue = await source.getAccountState(venueId, accountId, scope);
+ * if (!venue.ok) return venue;
+ * const plan = planAccountCorrection({ local, venue: venue.value, scope, collateralDecimals: 6 });
+ * if (plan.ok && plan.value.kind === 'CORRECTION') {
+ *   await bus.publishConfirmed({ type: 'TRADING_ACCOUNT_RECONCILED', payload: plan.value.correction, metadata: meta.nextRoot() });
+ * }
+ * ```
+ */
+export function planAccountCorrection(input: AccountStateMatchInput): AccountCorrectionPlanResult {
+  const matched = matchAccountState(input);
+  if (!matched.ok) return matched;
+  const comparison = matched.value;
+  const header = {
+    venueId: comparison.venueId,
+    accountId: comparison.accountId,
+    expectedAccountVersion: comparison.localVersion,
+    comparison,
+  };
+  if (comparison.mismatches.length === 0) return Ok({ ...header, kind: 'NO_OP', deferred: [] });
+
+  const ctx = planContext(input, comparison);
+  const full = draftPlan(ctx, {});
+  if (!full.ok) return full;
+  let draft = full.value;
+  if (draft.kind === 'UNBUILDABLE') {
+    // Изменения без денег от экономики и резервов не зависят: план без них
+    // собирается всегда (снять и вернуть те же резервы — тождество).
+    const safe = draftPlan(ctx, { frozen: draft.detail });
+    if (!safe.ok) return safe;
+    if (safe.value.kind === 'UNBUILDABLE') {
+      return Err(new AccountStateMatchError('ARITHMETIC_FAILED', ctx.local.venueId, ctx.local.accountId, safe.value.detail));
+    }
+    draft = safe.value;
+  }
+
+  const deferred = draft.decisions.deferrals(comparison.mismatches);
+  if (!draft.changed) return Ok({ ...header, kind: 'DEFERRED', deferred });
+  return Ok({ ...header, kind: 'CORRECTION', correction: draft.correction, deferred });
+}
+
+// ────────────────────────────────────────────────────────────
+// Контекст
+// ────────────────────────────────────────────────────────────
+
+/** Актив scope: инструмент, баланс площадки и выведенный резерв SELL. */
+interface ScopeAsset {
+  readonly instrumentId: InstrumentId;
+  readonly venueQuantity: Quantity;
+  readonly expectedReserved: Quantity;
+}
+
+/** Локальная запись исполнения и её порядок применения. */
+interface LocalFill {
+  readonly record: AccountFillRecord;
+  /** Позиция в `snapshot.fills` — порядок первого принятия */
+  readonly order: number;
+}
+
+/** Вход планирования, разложенный по ключам. */
+interface PlanContext {
+  readonly input: AccountStateMatchInput;
+  readonly local: AccountStateMatchInput['local'];
+  readonly comparison: AccountStateComparison;
+  readonly currency: SupportedCurrency;
+  readonly localOrders: ReadonlyMap<string, Order>;
+  /** Состояние заявки на площадке: `openOrders` и ответы `getOrderState` */
+  readonly venueOrders: ReadonlyMap<string, AuthoritativeOrderState>;
+  readonly venueFills: ReadonlyMap<string, Fill>;
+  readonly localFills: ReadonlyMap<string, LocalFill>;
+  readonly scopeAssets: ReadonlyMap<string, ScopeAsset>;
+  readonly collateralTotal?: CollateralTotalMismatch;
+  readonly collateralReserved?: CollateralReservedMismatch;
+  readonly assetQuantity: ReadonlyMap<string, AssetQuantityMismatch>;
+  readonly assetReserved: ReadonlyMap<string, AssetReservedMismatch>;
+  readonly orderMismatches: readonly OrderMismatch[];
+  readonly fillMismatches: readonly FillMismatch[];
+}
+
+/**
+ * Раскладывает вход и сравнение по ключам.
+ *
+ * @param input - Вход планирования (уже проверен matcher-ом)
+ * @param comparison - Результат matcher-а
+ * @returns Контекст
+ *
+ * @remarks
+ * Вход уже прошёл проверки `matchAccountState` (дубликаты, scope, валюта,
+ * принадлежность исполнений), поэтому здесь ничего не отвергается.
+ */
+function planContext(input: AccountStateMatchInput, comparison: AccountStateComparison): PlanContext {
+  const venueOrders = new Map<string, AuthoritativeOrderState>();
+  for (const order of [...input.venue.openOrders, ...(input.resolvedOrders ?? [])]) {
+    venueOrders.set(String(order.orderId), order);
+  }
+
+  const scopeAssets = new Map<string, ScopeAsset>();
+  for (const split of comparison.expected.assets) {
+    const instrumentId = assetIdToInstrumentId(split.asset);
+    if (instrumentId === undefined) continue; // matcher уже отверг бы такой scope
+    scopeAssets.set(assetIdToString(split.asset), {
+      instrumentId,
+      venueQuantity: split.quantity,
+      expectedReserved: split.reserved,
+    });
+  }
+
+  let collateralTotal: CollateralTotalMismatch | undefined;
+  let collateralReserved: CollateralReservedMismatch | undefined;
+  const assetQuantity = new Map<string, AssetQuantityMismatch>();
+  const assetReserved = new Map<string, AssetReservedMismatch>();
+  const orderMismatches: OrderMismatch[] = [];
+  const fillMismatches: FillMismatch[] = [];
+  for (const mismatch of comparison.mismatches) {
+    switch (mismatch.subject) {
+      case 'COLLATERAL_TOTAL':
+        collateralTotal = mismatch;
+        break;
+      case 'COLLATERAL_RESERVED':
+        collateralReserved = mismatch;
+        break;
+      case 'ASSET_QUANTITY':
+        assetQuantity.set(assetIdToString(mismatch.asset), mismatch);
+        break;
+      case 'ASSET_RESERVED':
+        assetReserved.set(assetIdToString(mismatch.asset), mismatch);
+        break;
+      case 'ORDER':
+        orderMismatches.push(mismatch);
+        break;
+      case 'FILL':
+        fillMismatches.push(mismatch);
+        break;
+    }
+  }
+
+  return {
+    input,
+    local: input.local,
+    comparison,
+    currency: input.local.portfolio.balance.currency(),
+    localOrders: new Map(input.local.orders.map((record) => [String(record.order.id), record.order])),
+    venueOrders,
+    venueFills: new Map(input.venue.recentFills.map(({ fill }) => [String(fill.id), fill])),
+    localFills: new Map(input.local.fills.map((record, index) => [String(record.fill.id), { record, order: index }])),
+    scopeAssets,
+    ...(collateralTotal === undefined ? {} : { collateralTotal }),
+    ...(collateralReserved === undefined ? {} : { collateralReserved }),
+    assetQuantity,
+    assetReserved,
+    orderMismatches,
+    fillMismatches,
+  };
+}
+
+// ────────────────────────────────────────────────────────────
+// Решения по расхождениям
+// ────────────────────────────────────────────────────────────
+
+/**
+ * Учёт решений: каждое расхождение либо исправлено, либо отложено — ровно
+ * один раз; первое решение окончательно.
+ */
+class Decisions {
+  private readonly _deferred = new Map<AccountMismatch, AccountCorrectionDeferral>();
+  private readonly _resolved = new Set<AccountMismatch>();
+
+  /** Решение по расхождению уже принято. */
+  public isDecided(mismatch: AccountMismatch): boolean {
+    return this._deferred.has(mismatch) || this._resolved.has(mismatch);
+  }
+
+  /** Отложить, если решения ещё нет. */
+  public defer(mismatch: AccountMismatch, reason: AccountCorrectionDeferralReason, detail: string): void {
+    if (!this.isDecided(mismatch)) this._deferred.set(mismatch, { mismatch, reason, detail });
+  }
+
+  /** Отметить исправленным, если решения ещё нет. */
+  public resolve(mismatch: AccountMismatch): void {
+    if (!this.isDecided(mismatch)) this._resolved.add(mismatch);
+  }
+
+  /**
+   * Отложенные — в порядке сравнения.
+   *
+   * @param mismatches - Все расхождения сравнения
+   * @returns Отложенные; расхождение без решения — `DEPENDS_ON_DEFERRED`
+   */
+  public deferrals(mismatches: readonly AccountMismatch[]): AccountCorrectionDeferral[] {
+    const result: AccountCorrectionDeferral[] = [];
+    for (const mismatch of mismatches) {
+      if (this._resolved.has(mismatch)) continue;
+      result.push(
+        this._deferred.get(mismatch) ?? {
+          mismatch,
+          reason: 'DEPENDS_ON_DEFERRED',
+          detail: 'the change it needs is deferred in this plan',
+        },
+      );
+    }
+    return result;
+  }
+}
+
+// ────────────────────────────────────────────────────────────
+// Черновик плана
+// ────────────────────────────────────────────────────────────
+
+/** Режим черновика. */
+interface DraftMode {
+  /**
+   * Не трогать ни экономику, ни резервы: предыдущая попытка не собрала
+   * портфель, и это — её причина.
+   */
+  readonly frozen?: string;
+}
+
+/** Собранный черновик. */
+type Draft =
+  | {
+      readonly kind: 'DRAFT';
+      readonly decisions: Decisions;
+      readonly changed: boolean;
+      readonly correction: AccountCorrection;
+    }
+  | { readonly kind: 'UNBUILDABLE'; readonly detail: string };
+
+/**
+ * Собирает черновик коррекции в заданном режиме.
+ *
+ * @param ctx - Контекст планирования
+ * @param mode - Ограничения попытки
+ * @returns Черновик, «не собирается» (резерв не поместился) либо отказ
+ *   арифметики
+ */
+function draftPlan(ctx: PlanContext, mode: DraftMode): Result<Draft, AccountStateMatchError> {
+  const decisions = new Decisions();
+  for (const mismatch of ctx.comparison.mismatches) {
+    if (mismatch.classification !== 'CONFIRMED') {
+      decisions.defer(mismatch, 'NOT_CONFIRMED', `matcher classified it ${mismatch.classification}`);
+    }
+  }
+
+  const released = releaseReservations(ctx.local.portfolio);
+  if (!released.ok) return arithmetic(ctx, 'release reservations', released.error);
+
+  // 1. Экономика исполнений — всё или ничего.
+  const economics = mode.frozen === undefined
+    ? planEconomics(ctx, released.value)
+    : Ok<Economics>(blockedEconomics(ctx, 'CANDIDATE_DIVERGES', mode.frozen));
+  if (!economics.ok) return economics;
+  const applied = economics.value.kind === 'APPLIED' ? economics.value : undefined;
+  if (economics.value.kind === 'BLOCKED') {
+    const { reason, detail } = economics.value;
+    for (const mismatch of economics.value.mismatches) decisions.defer(mismatch, reason, detail);
+  }
+  if (applied !== undefined) for (const mismatch of applied.mismatches) decisions.resolve(mismatch);
+
+  const working = new Map(ctx.localOrders);
+  for (const [key, order] of applied?.orders ?? new Map<string, Order>()) working.set(key, order);
+  const portfolio = applied?.portfolio ?? released.value;
+
+  // 2. Заявки: переходы без денег и кандидаты на импорт.
+  const imports = planOrders(ctx, decisions, working);
+
+  // 3. Резервы.
+  const reserves = planReserves(ctx, decisions, { portfolio, working, imports, applied, frozen: mode.frozen });
+  if (!reserves.ok) return reserves;
+  const built = reserveTargets(portfolio, reserves.value);
+  if (!built.ok) return Ok({ kind: 'UNBUILDABLE', detail: built.error });
+
+  // 4. Записи без денег: APPLIED → CONFIRMED.
+  const confirmed: Fill[] = [...(applied?.imported ?? [])];
+  for (const mismatch of ctx.fillMismatches) {
+    if (mismatch.kind !== 'VENUE_CONFIRMED' || decisions.isDecided(mismatch)) continue;
+    const local = ctx.localFills.get(String(mismatch.fillId));
+    if (local === undefined) continue;
+    confirmed.push(local.record.fill);
+    decisions.resolve(mismatch);
+  }
+
+  for (const order of reserves.value.acceptedImports) working.set(String(order.id), order);
+  const orders = [...working.entries()]
+    .filter(([key, order]) => ctx.localOrders.get(key) !== order)
+    .sort(([left], [right]) => byString(left, right))
+    .map(([, order]) => order);
+  const fills = confirmed.sort((left, right) => byString(String(left.id), String(right.id)));
+  const revertedFills = [...(applied?.reverted ?? [])]
+    .sort((left, right) => byString(String(left.fill.id), String(right.fill.id)))
+    .map((record) => ({ fill: record.fill, reason: VENUE_FAILED_REASON }));
+
+  const portfolioChanged = !samePortfolioState(ctx.local.portfolio, built.value);
+  const correction: AccountCorrection = {
+    venueId: ctx.local.venueId,
+    accountId: ctx.local.accountId,
+    expectedAccountVersion: ctx.local.version,
+    portfolio: portfolioChanged ? built.value : ctx.local.portfolio,
+    orders,
+    fills,
+    revertedFills,
+  };
+  const changed = portfolioChanged || orders.length > 0 || fills.length > 0 || revertedFills.length > 0;
+  return Ok({ kind: 'DRAFT', decisions, changed, correction });
+}
+
+// ────────────────────────────────────────────────────────────
+// Экономика исполнений
+// ────────────────────────────────────────────────────────────
+
+/** Итог экономики исполнений. */
+type Economics =
+  | { readonly kind: 'NONE' }
+  | {
+      readonly kind: 'BLOCKED';
+      readonly reason: AccountCorrectionDeferralReason;
+      readonly detail: string;
+      /** Расхождения пакета — откладываются вместе */
+      readonly mismatches: readonly AccountMismatch[];
+    }
+  | {
+      readonly kind: 'APPLIED';
+      /** Портфель без резервов, с применёнными откатами и импортом */
+      readonly portfolio: Portfolio;
+      readonly imported: readonly Fill[];
+      readonly reverted: readonly AccountFillRecord[];
+      /** Локальные заявки, заполненные импортированными исполнениями */
+      readonly orders: ReadonlyMap<string, Order>;
+      /** Резерв локальных живых BUY, потреблённый их исполнениями */
+      readonly collateralConsumed: Money;
+      /** Резерв токенов локальных живых SELL, потреблённый их исполнениями */
+      readonly tokensConsumed: ReadonlyMap<InstrumentId, Quantity>;
+      /** Расхождения пакета — исправлены */
+      readonly mismatches: readonly AccountMismatch[];
+    };
+
+/** Состав пакета экономики. */
+interface EconomicsPackage {
+  readonly imports: readonly { readonly mismatch: FillMismatch; readonly fill: Fill }[];
+  readonly reverts: readonly { readonly mismatch: FillMismatch; readonly local: LocalFill }[];
+  /** Все расхождения, которые пакет исправляет или откладывает вместе */
+  readonly mismatches: readonly AccountMismatch[];
+  /** Активы исполнений пакета, по строке актива */
+  readonly assets: ReadonlySet<string>;
+}
+
+/**
+ * Собирает состав пакета экономики.
+ *
+ * @param ctx - Контекст планирования
+ * @returns Импорт, откаты и расхождения, которые от них зависят
+ *
+ * @remarks
+ * В пакет входят: исполнения `DISCOVERED CONFIRMED` (импорт), `VENUE_FAILED`
+ * (откат), подтверждённые разницы полного collateral и количества активов
+ * этих исполнений, и подтверждённое заполнение локальных заявок, к которым
+ * относятся импортируемые исполнения.
+ */
+function economicsPackage(ctx: PlanContext): EconomicsPackage {
+  const imports: { mismatch: FillMismatch; fill: Fill }[] = [];
+  const reverts: { mismatch: FillMismatch; local: LocalFill }[] = [];
+  for (const mismatch of ctx.fillMismatches) {
+    if (mismatch.classification !== 'CONFIRMED') continue;
+    const key = String(mismatch.fillId);
+    if (mismatch.kind === 'DISCOVERED') {
+      const fill = ctx.venueFills.get(key);
+      if (fill !== undefined) imports.push({ mismatch, fill });
+    } else if (mismatch.kind === 'VENUE_FAILED') {
+      const local = ctx.localFills.get(key);
+      if (local !== undefined) reverts.push({ mismatch, local });
+    }
+  }
+
+  const assets = new Set<string>([
+    ...imports.map(({ fill }) => assetIdToString(fill.tokenId)),
+    ...reverts.map(({ local }) => assetIdToString(local.record.fill.tokenId)),
+  ]);
+  const orderIds = new Set(imports.map(({ fill }) => String(fill.orderId)));
+  const mismatches: AccountMismatch[] = [...imports.map(({ mismatch }) => mismatch), ...reverts.map(({ mismatch }) => mismatch)];
+  if (ctx.collateralTotal?.classification === 'CONFIRMED') mismatches.push(ctx.collateralTotal);
+  for (const key of assets) {
+    const quantity = ctx.assetQuantity.get(key);
+    if (quantity?.classification === 'CONFIRMED') mismatches.push(quantity);
+  }
+  for (const mismatch of ctx.orderMismatches) {
+    if (mismatch.kind === 'STATE_DIFFERS' && mismatch.classification === 'CONFIRMED' && orderIds.has(String(mismatch.orderId))) {
+      mismatches.push(mismatch);
+    }
+  }
+  return { imports, reverts, mismatches, assets };
+}
+
+/**
+ * Пакет экономики, отложенный целиком.
+ *
+ * @param ctx - Контекст планирования
+ * @param reason - Причина
+ * @param detail - Пояснение
+ * @returns `BLOCKED` со всеми расхождениями пакета либо `NONE`, если пакет пуст
+ */
+function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralReason, detail: string): Economics {
+  const pkg = economicsPackage(ctx);
+  if (pkg.imports.length === 0 && pkg.reverts.length === 0) return { kind: 'NONE' };
+  return { kind: 'BLOCKED', reason, detail, mismatches: pkg.mismatches };
+}
+
+/**
+ * Применяет экономику исполнений к портфелю без резервов и проверяет итог.
+ *
+ * @param ctx - Контекст планирования
+ * @param released - Снимок портфеля со снятыми резервами
+ * @returns Применённая экономика, отложенный пакет, `NONE` либо отказ арифметики
+ *
+ * @remarks
+ * ### Допуск
+ *
+ * ```text
+ * полный collateral       нет расхождения или CONFIRMED
+ * актив каждого           в scope; нет расхождения количества или CONFIRMED
+ * исполнения
+ * исполнение локальной    состояние заявки на площадке известно (openOrders
+ * живой заявки            или ответ getOrderState)
+ * ```
+ *
+ * ### Применение
+ *
+ * ```text
+ * откаты      от последнего применённого к первому: Portfolio.revertFill
+ *             (позиция до исполнения — из записи; доказывается повтором)
+ * импорт      по времени исполнения, затем FillId:
+ *             BUY  reserveForOrder(номинал) → applyFill(reservedNotional = номинал)
+ *             SELL reserveTokens(size)      → applyFill
+ *             локальная живая заявка: accept (если PENDING) → Order.applyFill;
+ *             её резерв потреблён: BUY size × цена заявки, SELL size
+ * ```
+ *
+ * Резерв «ровно под исполнение» — тот же нормальный путь `applyFill`, что у
+ * живого контура: деньги и токены исполнения проходят через одну экономику
+ * агрегата, а не через отдельную «бухгалтерию импорта». Итоговые резервы
+ * выставляются потом целиком.
+ *
+ * ### Проверка кандидата
+ *
+ * ```text
+ * total                       == collateralBalance площадки
+ * количество актива пакета    == assetBalances площадки
+ * заполнение заявки пакета    == filledSize площадки; статус — тот же или
+ *                                достижим cancel/expire
+ * локальный резерв стороны    ≥ потреблённого исполнениями её заявок
+ * ```
+ *
+ * Любое несовпадение — пакет откладывается целиком: частично применённая
+ * экономика оставила бы общий collateral неподтверждённым.
+ */
+function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics, AccountStateMatchError> {
+  const pkg = economicsPackage(ctx);
+  if (pkg.imports.length === 0 && pkg.reverts.length === 0) return Ok({ kind: 'NONE' });
+  const block = (reason: AccountCorrectionDeferralReason, detail: string): Result<Economics, AccountStateMatchError> =>
+    Ok({ kind: 'BLOCKED', reason, detail, mismatches: pkg.mismatches });
+
+  // Допуск.
+  const total = ctx.collateralTotal;
+  if (total !== undefined && total.classification !== 'CONFIRMED') {
+    return block('COLLATERAL_NOT_CONFIRMED', `collateral total is ${total.classification}`);
+  }
+  for (const key of [...pkg.assets].sort()) {
+    if (!ctx.scopeAssets.has(key)) return block('ASSET_NOT_CONFIRMED', `fill asset ${key} is outside scope`);
+    const quantity = ctx.assetQuantity.get(key);
+    if (quantity !== undefined && quantity.classification !== 'CONFIRMED') {
+      return block('ASSET_NOT_CONFIRMED', `quantity of ${key} is ${quantity.classification}`);
+    }
+  }
+  for (const { fill } of pkg.imports) {
+    const order = ctx.localOrders.get(String(fill.orderId));
+    if (order !== undefined && OPEN_ORDER_STATUSES.has(order.status) && !ctx.venueOrders.has(String(order.id))) {
+      return block('ORDER_STATE_UNKNOWN', `fill ${fill.id} belongs to live order ${order.id} the venue did not report`);
+    }
+  }
+
+  // Откаты: от последнего применённого — так позиция каждого следующего
+  // отката снова совпадает с той, что была сразу после его исполнения.
+  let portfolio = released;
+  const reverts = [...pkg.reverts].sort((left, right) => right.local.order - left.local.order);
+  for (const { local } of reverts) {
+    const reverted = portfolio.revertFill(local.record.fill, local.record.positionBefore);
+    if (!reverted.ok) return block('REVERT_NOT_PROVABLE', reverted.error.message);
+    portfolio = reverted.value;
+  }
+
+  // Импорт.
+  const orders = new Map<string, Order>();
+  let collateralConsumed = MoneyService.create(0, ctx.currency);
+  if (!collateralConsumed.ok) return arithmetic(ctx, 'zero collateral', collateralConsumed.error);
+  const tokensConsumed = new Map<InstrumentId, Quantity>();
+  const imports = [...pkg.imports].sort(
+    (left, right) => left.fill.timestamp.toNumber() - right.fill.timestamp.toNumber() || byString(String(left.fill.id), String(right.fill.id)),
+  );
+  for (const { fill } of imports) {
+    const applied = applyImportedFill(ctx, portfolio, fill);
+    if (!applied.ok) return block('DOMAIN_REJECTED', applied.error);
+    portfolio = applied.value;
+
+    const key = String(fill.orderId);
+    const order = orders.get(key) ?? ctx.localOrders.get(key);
+    if (order === undefined || !OPEN_ORDER_STATUSES.has(order.status)) continue;
+    const filled = fillOrder(order, fill);
+    if (!filled.ok) return block('DOMAIN_REJECTED', filled.error);
+    orders.set(key, filled.value);
+
+    if (fill.side === 'BUY') {
+      const consumed = buyReservation(ctx, order.price, fill.size);
+      if (!consumed.ok) return consumed;
+      const sum = MoneyService.add(collateralConsumed.value, consumed.value);
+      if (!sum.ok) return arithmetic(ctx, `fill ${fill.id}: consumed reservation`, sum.error);
+      collateralConsumed = sum;
+    } else {
+      const instrumentId = assetIdToInstrumentId(fill.tokenId);
+      if (instrumentId === undefined) return block('ASSET_NOT_CONFIRMED', `fill ${fill.id} token has no instrument`);
+      const sum = QuantityService.add(tokensConsumed.get(instrumentId) ?? Quantity.ZERO, fill.size);
+      if (!sum.ok) return arithmetic(ctx, `fill ${fill.id}: consumed tokens`, sum.error);
+      tokensConsumed.set(instrumentId, sum.value);
+    }
+  }
+
+  // Проверка кандидата против площадки.
+  const venueTotal = ctx.input.venue.collateralBalance;
+  const candidateTotal = portfolio.balance.total();
+  if (!candidateTotal.value().equals(venueTotal.value())) {
+    return block(
+      'CANDIDATE_DIVERGES',
+      `collateral after fills is ${candidateTotal.value().toString()}, venue reports ${venueTotal.value().toString()}`,
+    );
+  }
+  for (const key of [...pkg.assets].sort()) {
+    const scoped = ctx.scopeAssets.get(key);
+    if (scoped === undefined) continue;
+    const quantity = portfolio.getPosition(scoped.instrumentId)?.quantity ?? Quantity.ZERO;
+    if (!quantity.equals(scoped.venueQuantity)) {
+      return block(
+        'CANDIDATE_DIVERGES',
+        `quantity of ${key} after fills is ${quantity.value().toString()}, venue reports ${scoped.venueQuantity.value().toString()}`,
+      );
+    }
+  }
+  for (const [key, order] of [...orders.entries()].sort(([left], [right]) => byString(left, right))) {
+    const venue = ctx.venueOrders.get(key);
+    if (venue === undefined) continue;
+    if (!order.filledSize.equals(venue.filledSize)) {
+      return block(
+        'ORDER_PROGRESS_UNEXPLAINED',
+        `order ${key} filled ${order.filledSize.value().toString()} after confirmed fills, venue reports ${venue.filledSize.value().toString()}`,
+      );
+    }
+    const moved = transitionTo(order, venue.status);
+    if (!moved.ok) return block(moved.error.reason, `order ${key}: ${moved.error.detail}`);
+    orders.set(key, moved.value);
+  }
+  const localReserved = ctx.local.portfolio.balance.reserved();
+  if (collateralConsumed.value.value().greaterThan(localReserved.value())) {
+    return block(
+      'CANDIDATE_DIVERGES',
+      `fills consume ${collateralConsumed.value.value().toString()} of BUY reservations, only ${localReserved.value().toString()} is reserved`,
+    );
+  }
+  for (const [instrumentId, consumed] of tokensConsumed) {
+    const reserved = ctx.local.portfolio.reservedTokens(instrumentId);
+    if (consumed.isGreaterThan(reserved)) {
+      return block(
+        'CANDIDATE_DIVERGES',
+        `fills consume ${consumed.value().toString()} reserved tokens of ${String(instrumentId)}, only ${reserved.value().toString()} is reserved`,
+      );
+    }
+  }
+
+  return Ok({
+    kind: 'APPLIED',
+    portfolio,
+    imported: imports.map(({ fill }) => fill),
+    reverted: reverts.map(({ local }) => local.record),
+    orders,
+    collateralConsumed: collateralConsumed.value,
+    tokensConsumed,
+    mismatches: pkg.mismatches,
+  });
+}
+
+/**
+ * Применяет импортируемое исполнение нормальным путём агрегата.
+ *
+ * @param ctx - Контекст планирования
+ * @param portfolio - Портфель кандидата
+ * @param fill - Подтверждённое исполнение площадки
+ * @returns Портфель после исполнения либо текст отказа домена
+ *
+ * @remarks
+ * Позиция, которую открывает исполнение, получает идентификатор
+ * `position:<FillId>`: локальный суррогатный ключ, которого площадка не
+ * знает, выводится детерминированно из открывшего её факта, а не
+ * придумывается.
+ */
+function applyImportedFill(ctx: PlanContext, portfolio: Portfolio, fill: Fill): Result<Portfolio, string> {
+  const instrumentId = assetIdToInstrumentId(fill.tokenId);
+  if (instrumentId === undefined) return Err(`fill ${fill.id}: token has no instrument`);
+  const positionId = portfolio.getPosition(instrumentId)?.id ?? asPositionId(`position:${String(fill.id)}`);
+  if (positionId === undefined) return Err(`fill ${fill.id}: cannot derive a position id`);
+
+  if (fill.side === 'BUY') {
+    const notional = MoneyService.create(fill.getNotional().amount().value(), ctx.currency);
+    if (!notional.ok) return Err(`fill ${fill.id}: ${notional.error.message}`);
+    const reserved = portfolio.reserveForOrder(notional.value);
+    if (!reserved.ok) return Err(`fill ${fill.id}: ${reserved.error.message}`);
+    const applied = reserved.value.applyFill(fill, { positionId, reservedNotional: notional.value });
+    return applied.ok ? applied : Err(applied.error.message);
+  }
+
+  const reserved = portfolio.reserveTokens(instrumentId, fill.size);
+  if (!reserved.ok) return Err(`fill ${fill.id}: ${reserved.error.message}`);
+  const applied = reserved.value.applyFill(fill, { positionId });
+  return applied.ok ? applied : Err(applied.error.message);
+}
+
+/**
+ * Заполняет локальную живую заявку её подтверждённым исполнением.
+ *
+ * @param order - Локальная заявка (`OPEN_ORDER_STATUSES`)
+ * @param fill - Исполнение этой заявки
+ * @returns Заявка после исполнения либо текст отказа домена
+ *
+ * @remarks
+ * `PENDING`, у которой есть исполнение, площадка приняла: сначала
+ * `accept()`, затем `Order.applyFill` — те же доменные переходы, что у
+ * живого контура.
+ */
+function fillOrder(order: Order, fill: Fill): Result<Order, string> {
+  let current = order;
+  if (current.status === 'PENDING') {
+    const accepted = current.accept();
+    if (!accepted.ok) return Err(accepted.error.message);
+    current = accepted.value;
+  }
+  const filled = current.applyFill({
+    id: fill.id,
+    orderId: fill.orderId,
+    asset: fill.tokenId,
+    side: fill.side,
+    size: fill.size,
+    price: fill.price,
+  });
+  return filled.ok ? filled : Err(filled.error.message);
+}
+
+// ────────────────────────────────────────────────────────────
+// Заявки
+// ────────────────────────────────────────────────────────────
+
+/** Кандидат на импорт внешней живой заявки. */
+interface OrderImport {
+  readonly mismatch: OrderMismatch;
+  readonly order: Order;
+}
+
+/**
+ * Решает заявки, не заполненные экономикой: импорт внешних и переходы
+ * статуса без денег.
+ *
+ * @param ctx - Контекст планирования
+ * @param decisions - Учёт решений
+ * @param working - Заявки кандидата (меняются на месте)
+ * @returns Кандидаты на импорт — их примут резервы
+ *
+ * @remarks
+ * ```text
+ * DISCOVERED       Order.rehydrate(факты площадки, timestamp = createdAt,
+ *                  accountId аккаунта; strategyId, reason — нет; средняя
+ *                  цена и fillIds прошлых исполнений — неизвестны)
+ * STATE_DIFFERS    filledSize равен: accept / cancel / expire;
+ *                  filledSize площадки больше без подтверждённых исполнений
+ *                  → ORDER_PROGRESS_UNEXPLAINED
+ * ```
+ *
+ * Переход в терминальный статус резерв заявки не снимает: снять его
+ * разрешено только подтверждённому резерву стороны (см. {@link planReserves}).
+ * До тех пор `available` занижен — ошибка в безопасную сторону.
+ */
+function planOrders(ctx: PlanContext, decisions: Decisions, working: Map<string, Order>): OrderImport[] {
+  const imports: OrderImport[] = [];
+  for (const mismatch of ctx.orderMismatches) {
+    if (decisions.isDecided(mismatch) || mismatch.classification !== 'CONFIRMED') continue;
+    const venue = mismatch.venue;
+    if (venue === undefined) continue;
+    const key = String(mismatch.orderId);
+
+    if (mismatch.kind === 'DISCOVERED') {
+      const imported = Order.rehydrate({
+        id: venue.orderId,
+        asset: venue.asset,
+        side: venue.side,
+        price: venue.price,
+        size: venue.size,
+        status: venue.status,
+        timestamp: venue.createdAt,
+        fill: { filledSize: venue.filledSize, averagePrice: undefined, fillIds: [] },
+        accountId: ctx.local.accountId,
+      });
+      if (!imported.ok) decisions.defer(mismatch, 'DOMAIN_REJECTED', imported.error.message);
+      else imports.push({ mismatch, order: imported.value });
+      continue;
+    }
+
+    if (mismatch.kind !== 'STATE_DIFFERS') continue;
+    const current = working.get(key);
+    if (current === undefined) continue;
+    if (!current.filledSize.equals(venue.filledSize)) {
+      decisions.defer(
+        mismatch,
+        'ORDER_PROGRESS_UNEXPLAINED',
+        `venue filled ${venue.filledSize.value().toString()}, confirmed fills give ${current.filledSize.value().toString()}`,
+      );
+      continue;
+    }
+    const moved = transitionTo(current, venue.status);
+    if (!moved.ok) {
+      decisions.defer(mismatch, moved.error.reason, moved.error.detail);
+      continue;
+    }
+    working.set(key, moved.value);
+    decisions.resolve(mismatch);
+  }
+  return imports;
+}
+
+/**
+ * Переводит заявку в статус площадки доменными переходами.
+ *
+ * @param order - Заявка с уже совпавшим `filledSize`
+ * @param target - Статус площадки
+ * @returns Заявка в этом статусе либо причина, почему перехода нет
+ *
+ * @remarks
+ * ```text
+ * PENDING → *          accept() — площадка знает заявку, значит приняла её
+ * → CANCELED           cancel() без причины: причины площадка не сообщает
+ * → EXPIRED            expire()
+ * → REJECTED           нет: reject() требует причины, а она неизвестна
+ * → OPEN/PARTIALLY/
+ *   FILLED             только исполнениями, не переходом
+ * ```
+ */
+function transitionTo(
+  order: Order,
+  target: AuthoritativeOrderStatus,
+): Result<Order, { readonly reason: AccountCorrectionDeferralReason; readonly detail: string }> {
+  if (order.status === target) return Ok(order);
+  if (target === 'REJECTED') {
+    return Err({ reason: 'ORDER_TRANSITION_UNSUPPORTED', detail: 'REJECTED needs a reason the venue does not report' });
+  }
+  let current = order;
+  if (current.status === 'PENDING') {
+    const accepted = current.accept();
+    if (!accepted.ok) return Err({ reason: 'DOMAIN_REJECTED', detail: accepted.error.message });
+    current = accepted.value;
+    if (current.status === target) return Ok(current);
+  }
+  const moved = target === 'CANCELED' ? current.cancel() : target === 'EXPIRED' ? current.expire() : undefined;
+  if (moved === undefined) {
+    return Err({ reason: 'ORDER_TRANSITION_UNSUPPORTED', detail: `${current.status} → ${target} happens only through fills` });
+  }
+  return moved.ok ? Ok(moved.value) : Err({ reason: 'DOMAIN_REJECTED', detail: moved.error.message });
+}
+
+// ────────────────────────────────────────────────────────────
+// Резервы
+// ────────────────────────────────────────────────────────────
+
+/** Итоговые резервы и принятые импорты заявок. */
+interface ReserveTargets {
+  readonly collateral: Money;
+  readonly tokens: ReadonlyMap<InstrumentId, Quantity>;
+  readonly acceptedImports: readonly Order[];
+}
+
+/** Что нужно резервам от остальных шагов. */
+interface ReserveInputs {
+  readonly portfolio: Portfolio;
+  readonly working: ReadonlyMap<string, Order>;
+  readonly imports: readonly OrderImport[];
+  readonly applied: Extract<Economics, { kind: 'APPLIED' }> | undefined;
+  readonly frozen: string | undefined;
+}
+
+/**
+ * Решает резервы сторон и импорт внешних живых заявок.
+ *
+ * @param ctx - Контекст планирования
+ * @param decisions - Учёт решений
+ * @param inputs - Портфель кандидата, его заявки, кандидаты на импорт,
+ *   экономика и режим
+ * @returns Целевые резервы и принятые импорты либо отказ арифметики
+ *
+ * @remarks
+ * ```text
+ * сторона подтверждена  matcher: нет расхождения резерва или CONFIRMED,
+ *                       и живые заявки кандидата этой стороны (с импортом)
+ *                       == openOrders площадки (id, цена, объём, исполнено),
+ *                       а для актива ещё и количество кандидата == площадке
+ *   → резерв = выведенный из openOrders; импорт этой стороны принят
+ * иначе
+ *   → резерв = локальный − потреблённый исполнениями заявок (экономика);
+ *     импорт этой стороны отложен RESERVE_NOT_CONFIRMED
+ * ```
+ *
+ * SELL на активе вне scope не импортируется (`ASSET_OUT_OF_SCOPE`): его
+ * токенный учёт этим проходом не проверен. Резерв инструментов вне scope не
+ * меняется.
+ */
+function planReserves(
+  ctx: PlanContext,
+  decisions: Decisions,
+  inputs: ReserveInputs,
+): Result<ReserveTargets, AccountStateMatchError> {
+  const { portfolio, working, imports, applied, frozen } = inputs;
+  const accepted: Order[] = [];
+  const live = [...working.values()].filter((order) => OPEN_ORDER_STATUSES.has(order.status));
+  const venueLive = ctx.input.venue.openOrders;
+
+  // Collateral: все BUY аккаунта, включая рынки вне scope.
+  const buyImports = imports.filter(({ order }) => order.side === 'BUY');
+  const reserved = ctx.collateralReserved;
+  const collateralConfirmed =
+    frozen === undefined &&
+    (reserved === undefined || reserved.classification === 'CONFIRMED') &&
+    sameLiveOrders(
+      [...live.filter((order) => order.side === 'BUY'), ...buyImports.map(({ order }) => order)],
+      venueLive.filter((order) => order.side === 'BUY'),
+    );
+  let collateral: Money;
+  if (collateralConfirmed) {
+    collateral = ctx.comparison.expected.collateral.reserved;
+    for (const item of buyImports) {
+      accepted.push(item.order);
+      decisions.resolve(item.mismatch);
+    }
+    if (reserved !== undefined) decisions.resolve(reserved);
+  } else {
+    const local = ctx.local.portfolio.balance.reserved();
+    const left = applied === undefined ? Ok(local) : MoneyService.subtract(local, applied.collateralConsumed);
+    if (!left.ok) return arithmetic(ctx, 'collateral reservation left after fills', left.error);
+    collateral = left.value;
+    const why = frozen ?? 'collateral reservation is not confirmed against the venue open orders';
+    for (const item of buyImports) decisions.defer(item.mismatch, frozen === undefined ? 'RESERVE_NOT_CONFIRMED' : 'CANDIDATE_DIVERGES', why);
+    if (reserved !== undefined) decisions.defer(reserved, frozen === undefined ? 'DEPENDS_ON_DEFERRED' : 'CANDIDATE_DIVERGES', why);
+  }
+
+  // Токены: по активу scope.
+  const tokens = new Map<InstrumentId, Quantity>();
+  for (const [instrumentId, balance] of ctx.local.portfolio.tokenBalances) {
+    tokens.set(instrumentId, balance.reserved());
+  }
+  for (const [key, scoped] of ctx.scopeAssets) {
+    const sellImports = imports.filter(({ order }) => order.side === 'SELL' && assetIdToString(order.asset) === key);
+    const assetReserved = ctx.assetReserved.get(key);
+    const quantity = portfolio.getPosition(scoped.instrumentId)?.quantity ?? Quantity.ZERO;
+    const confirmed =
+      frozen === undefined &&
+      quantity.equals(scoped.venueQuantity) &&
+      (assetReserved === undefined || assetReserved.classification === 'CONFIRMED') &&
+      sameLiveOrders(
+        [
+          ...live.filter((order) => order.side === 'SELL' && assetIdToString(order.asset) === key),
+          ...sellImports.map(({ order }) => order),
+        ],
+        venueLive.filter((order) => order.side === 'SELL' && assetIdToString(order.asset) === key),
+      );
+    if (confirmed) {
+      tokens.set(scoped.instrumentId, scoped.expectedReserved);
+      for (const item of sellImports) {
+        accepted.push(item.order);
+        decisions.resolve(item.mismatch);
+      }
+      if (assetReserved !== undefined) decisions.resolve(assetReserved);
+      continue;
+    }
+    const local = ctx.local.portfolio.reservedTokens(scoped.instrumentId);
+    const consumed = applied?.tokensConsumed.get(scoped.instrumentId);
+    const left = consumed === undefined ? Ok(local) : QuantityService.subtract(local, consumed);
+    if (!left.ok) return arithmetic(ctx, `reserved tokens of ${key} left after fills`, left.error);
+    tokens.set(scoped.instrumentId, left.value);
+    const why = frozen ?? `token reservation of ${key} is not confirmed against the venue`;
+    for (const item of sellImports) decisions.defer(item.mismatch, frozen === undefined ? 'RESERVE_NOT_CONFIRMED' : 'CANDIDATE_DIVERGES', why);
+    if (assetReserved !== undefined) decisions.defer(assetReserved, frozen === undefined ? 'DEPENDS_ON_DEFERRED' : 'CANDIDATE_DIVERGES', why);
+  }
+
+  for (const { mismatch, order } of imports) {
+    if (order.side === 'SELL' && !ctx.scopeAssets.has(assetIdToString(order.asset))) {
+      decisions.defer(mismatch, 'ASSET_OUT_OF_SCOPE', `asset ${assetIdToString(order.asset)} is outside scope; its token accounting is not verified`);
+    }
+  }
+
+  return Ok({ collateral, tokens, acceptedImports: accepted });
+}
+
+/**
+ * Совпадают ли живые заявки кандидата с живыми заявками площадки.
+ *
+ * @param candidate - Живые заявки кандидата одной стороны (и актива)
+ * @param venue - `openOrders` площадки той же стороны (и актива)
+ * @returns `true`, если наборы совпали по `OrderId`, цене, объёму и исполнению
+ *
+ * @remarks
+ * Это и есть условие, при котором резерв, выведенный из `openOrders`,
+ * описывает ЛОКАЛЬНЫЕ заявки: иначе резерв встал бы под заявки, которых
+ * локально нет (или наоборот).
+ */
+function sameLiveOrders(candidate: readonly Order[], venue: readonly AuthoritativeOrderState[]): boolean {
+  if (candidate.length !== venue.length) return false;
+  const byId = new Map(venue.map((order) => [String(order.orderId), order]));
+  return candidate.every((order) => {
+    const facts = byId.get(String(order.id));
+    return (
+      facts !== undefined &&
+      order.price.equals(facts.price) &&
+      order.size.equals(facts.size) &&
+      order.filledSize.equals(facts.filledSize)
+    );
+  });
+}
+
+/**
+ * Выставляет целевые резервы на портфель без резервов.
+ *
+ * @param portfolio - Портфель кандидата со снятыми резервами
+ * @param targets - Целевые резервы
+ * @returns Портфель с резервами либо текст, почему резерв не поместился
+ */
+function reserveTargets(portfolio: Portfolio, targets: ReserveTargets): Result<Portfolio, string> {
+  let current = portfolio;
+  if (!targets.collateral.isZero()) {
+    const reserved = current.reserveForOrder(targets.collateral);
+    if (!reserved.ok) return Err(`collateral reservation ${targets.collateral.value().toString()}: ${reserved.error.message}`);
+    current = reserved.value;
+  }
+  for (const [instrumentId, quantity] of [...targets.tokens.entries()].sort(([left], [right]) => byString(String(left), String(right)))) {
+    if (quantity.isZero()) continue;
+    const reserved = current.reserveTokens(instrumentId, quantity);
+    if (!reserved.ok) return Err(`token reservation of ${String(instrumentId)}: ${reserved.error.message}`);
+    current = reserved.value;
+  }
+  return Ok(current);
+}
+
+/**
+ * Снимает все резервы: деньги и токены целиком в `available`.
+ *
+ * @param portfolio - Портфель снимка
+ * @returns Портфель без резервов
+ *
+ * @remarks
+ * Кандидат строится от «всё свободно», а итоговые резервы выставляются
+ * одним шагом: так у экономики исполнений и у резервов нет порядка, от
+ * которого зависел бы результат.
+ */
+function releaseReservations(portfolio: Portfolio): Result<Portfolio, Error> {
+  let current = portfolio;
+  if (!current.balance.reserved().isZero()) {
+    const released = current.releaseReservation(current.balance.reserved());
+    if (!released.ok) return released;
+    current = released.value;
+  }
+  for (const [instrumentId, balance] of portfolio.tokenBalances) {
+    if (balance.reserved().isZero()) continue;
+    const released = current.releaseTokens(instrumentId, balance.reserved());
+    if (!released.ok) return released;
+    current = released.value;
+  }
+  return Ok(current);
+}
+
+// ────────────────────────────────────────────────────────────
+// Помощники
+// ────────────────────────────────────────────────────────────
+
+/**
+ * Резерв BUY под объём по цене заявки — та же формула, что у matcher-а.
+ *
+ * @param ctx - Контекст (валюта и текст отказа)
+ * @param price - Лимитная цена заявки
+ * @param size - Объём
+ * @returns `size × price` в валюте collateral либо отказ арифметики
+ */
+function buyReservation(ctx: PlanContext, price: OutcomePrice, size: Quantity): Result<Money, AccountStateMatchError> {
+  const unit = MoneyService.create(price.value(), ctx.currency);
+  if (!unit.ok) return arithmetic(ctx, 'order price', unit.error);
+  const reservation = MoneyService.multiply(unit.value, size.value());
+  if (!reservation.ok) return arithmetic(ctx, 'BUY reservation', reservation.error);
+  return Ok(reservation.value);
+}
+
+/**
+ * Отказ арифметики value objects.
+ *
+ * @param ctx - Контекст (идентичность аккаунта)
+ * @param what - Что считалось
+ * @param error - Исходная ошибка
+ * @returns `Err(AccountStateMatchError('ARITHMETIC_FAILED'))`
+ */
+function arithmetic(ctx: PlanContext, what: string, error: unknown): Result<never, AccountStateMatchError> {
+  return Err(
+    new AccountStateMatchError(
+      'ARITHMETIC_FAILED',
+      ctx.local.venueId,
+      ctx.local.accountId,
+      `${what}: ${error instanceof Error ? error.message : String(error)}`,
+      error,
+    ),
+  );
+}
+
+/** Сравнение строк для канонического порядка. */
+function byString(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}

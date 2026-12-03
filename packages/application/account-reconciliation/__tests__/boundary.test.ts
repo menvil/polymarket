@@ -60,9 +60,9 @@ const ALLOWED_IMPORTS = new Set([
  * Уже, чем общий закрытый список пакета: контракт фактов площадки не зависит ни
  * от `Portfolio`/`Position` (он НЕ локальное состояние), ни от шины и
  * состояния аккаунта (он не участвует в коррекции) — только от canonical
- * идентификаторов, value objects, заявки, исполнения и `Result`. Относительные
- * импорты — только соседние файлы `src`: путь наружу (`../…`) обошёл бы
- * закрытый список.
+ * идентификаторов, value objects, времени (`createdAt` заявки — момент приёма
+ * площадкой), заявки, исполнения и `Result`. Относительные импорты — только
+ * соседние файлы `src`: путь наружу (`../…`) обошёл бы закрытый список.
  */
 const VENUE_STATE_CONTRACT_FILES = ['AuthoritativeAccountState.ts', 'IAccountVenueStateSource.ts'];
 const VENUE_STATE_CONTRACT_IMPORTS = new Set([
@@ -70,6 +70,7 @@ const VENUE_STATE_CONTRACT_IMPORTS = new Set([
   '@polymarket/ids',
   '@polymarket/order',
   '@polymarket/result',
+  '@polymarket/timestamp',
   '@polymarket/value-objects',
 ]);
 
@@ -211,7 +212,7 @@ describe('граница пакета @polymarket/account-reconciliation', () =>
     expect(undeclared).toEqual([]);
   });
 
-  it('контракт состояния площадки импортирует только canonical ids/value-objects/order/fill/result', () => {
+  it('контракт состояния площадки импортирует только canonical ids/value-objects/timestamp/order/fill/result', () => {
     const violations: string[] = [];
     for (const name of VENUE_STATE_CONTRACT_FILES) {
       const file = join(SRC_ROOT, name);

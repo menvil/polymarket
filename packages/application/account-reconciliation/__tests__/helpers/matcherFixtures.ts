@@ -162,6 +162,8 @@ export interface OrderFixture {
   readonly size?: string;
   readonly filled?: string;
   readonly status?: 'PENDING' | 'OPEN' | 'CANCELED';
+  /** Момент приёма площадкой (только для заявки площадки) */
+  readonly createdAtMs?: number;
 }
 
 /**
@@ -217,6 +219,7 @@ export function venueOrder(
     size: qty(params.size ?? '50'),
     filledSize: qty(filled),
     status: params.status ?? (filled === '0' ? 'OPEN' : 'PARTIALLY_FILLED'),
+    createdAt: ts(params.createdAtMs ?? 1_700_000_000_000),
   };
 }
 
@@ -241,6 +244,8 @@ export interface FillFixture {
   readonly size?: string;
   readonly fee?: string;
   readonly settlement?: AssetId;
+  /** Момент исполнения, мс (по умолчанию 1_700_000_100_000) */
+  readonly at?: number;
 }
 
 /**
@@ -263,7 +268,7 @@ export function fill(params: FillFixture): Fill {
       price: must(OutcomePriceService.create(params.price ?? '0.6')),
       size: qty(params.size ?? '20'),
       side: params.side ?? 'BUY',
-      timestamp: ts(1_700_000_100_000),
+      timestamp: ts(params.at ?? 1_700_000_100_000),
       fee: must(FeeService.create(settlement, params.fee ?? '0')),
     }),
   );

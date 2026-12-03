@@ -85,6 +85,13 @@
  * releaseTokens(id, qty)  →  reserved -= qty, available += qty
  * ```
  *
+ * ### Исполнение и его откат
+ * ```
+ * applyFill(fill)                    →  деньги, позиция (лот / FIFO), токены
+ * revertFill(fill, positionBefore)   →  позиция = positionBefore (доказано повтором),
+ *                                       деньги = −нетто-поток исполнения
+ * ```
+ *
  * Резервация — перекладывание, а не расход: количество позиции при ней не
  * меняется, и инвариант сохраняется.
  *
@@ -127,7 +134,7 @@ import type { InstrumentId, AccountId, SupportedCurrency } from '@polymarket/ids
 import { InvalidBalanceError } from '@polymarket/errors';
 import { Balance, BalanceService, ValidateCurrencyMatch } from '@polymarket/value-objects/balance';
 import type { Fill } from '@polymarket/fill';
-import { Position, PositionLot } from '@polymarket/position';
+import { Position, PositionLot, samePositionState } from '@polymarket/position';
 import {
   accountIdEquals,
   accountIdToString,
@@ -486,7 +493,7 @@ export class Portfolio {
    * ПРИВАТНЫЙ. Раньше метод был публичным, и вызывающий строил позицию
    * снаружи, а потом отдельно двигал деньги — согласованность агрегата
    * держалась на том, что он не забудет второй шаг. Теперь единственные
-   * публичные мутаторы — {@link applyFill},
+   * публичные мутаторы позиций — {@link applyFill}, {@link revertFill},
    * {@link reserveTokens} и {@link releaseTokens}, и каждый собирает ПОЛНЫЙ
    * новый набор через {@link _rebalanced}.
    *
@@ -810,45 +817,9 @@ export class Portfolio {
     fill: Fill,
     params: ApplyFillParams,
   ): Result<Portfolio, PortfolioOperationError> {
-    // Владелец проверяется ДО любых вычислений: чужое исполнение не должно
-    // дойти до арифметики вовсе.
-    if (!accountIdEquals(fill.accountId, this.accountId)) {
-      return Err(new PortfolioOperationError(
-        'applyFill: fill belongs to a different account',
-        {
-          context: {
-            fillId: String(fill.id),
-            portfolioAccountId: accountIdToString(this.accountId),
-            fillAccountId: accountIdToString(fill.accountId),
-          },
-        },
-      ));
-    }
-    if (fill.venueId !== this.balance.venueId()) {
-      return Err(new PortfolioOperationError(
-        `applyFill: fill is from venue ${fill.venueId}, portfolio is on ${this.balance.venueId()}`,
-        {
-          context: {
-            fillId: String(fill.id),
-            portfolioVenueId: this.balance.venueId(),
-            fillVenueId: fill.venueId,
-          },
-        },
-      ));
-    }
-
-    // Валюта расчёта — тоже ДО арифметики: суммы Fill ниже переводятся в
-    // Money валюты портфеля, и без этой проверки перевод был бы подменой.
-    const currencyError = Portfolio._settlementCurrencyError(fill, this.balance.currency());
-    if (currencyError !== undefined) return Err(currencyError);
-
-    const instrumentId = assetIdToInstrumentId(fill.tokenId);
-    if (instrumentId === undefined) {
-      return Err(new PortfolioOperationError(
-        `applyFill: token ${assetIdToString(fill.tokenId)} does not resolve to an instrument`,
-        { context: { fillId: String(fill.id) } },
-      ));
-    }
+    const resolved = this._fillInstrument(fill, 'applyFill');
+    if (!resolved.ok) return resolved;
+    const instrumentId = resolved.value;
 
     const existing = this.positions.get(instrumentId);
 
@@ -890,30 +861,8 @@ export class Portfolio {
         ));
       }
 
-      const lot = PositionLot.create({
-        quantity: fill.size,
-        entryPrice: fill.price,
-        timestamp: fill.timestamp,
-        fee: fill.fee,
-      });
-
-      const grown = existing === undefined
-        ? Position.create({
-            id: params.positionId,
-            accountId: this.accountId,
-            instrumentId,
-            asset: fill.tokenId,
-            side: 'LONG',
-            openedAt: fill.timestamp,
-            lots: [lot],
-          })
-        : existing.addLots([lot], fill.timestamp);
-      if (!grown.ok) {
-        return Err(new PortfolioOperationError(
-          `applyFill: cannot grow position: ${grown.error.message}`,
-          { context: { fillId: String(fill.id), instrumentId: String(instrumentId) } },
-        ));
-      }
+      const grown = this._positionAfterFill(existing, fill, instrumentId, params.positionId, 'applyFill');
+      if (!grown.ok) return grown;
 
       const tokens = this.tokenBalances.get(instrumentId);
       const nextTokens = TokenBalance.of(
@@ -949,13 +898,8 @@ export class Portfolio {
       ));
     }
 
-    const closed = existing.close(fill.size, fill.price, 'FIFO', fill.timestamp);
-    if (!closed.ok) {
-      return Err(new PortfolioOperationError(
-        `applyFill: cannot close position lots: ${closed.error.message}`,
-        { context: { fillId: String(fill.id), instrumentId: String(instrumentId) } },
-      ));
-    }
+    const closed = this._positionAfterFill(existing, fill, instrumentId, existing.id, 'applyFill');
+    if (!closed.ok) return closed;
 
     // Деньги SELL — нетто-поток самого `Fill`: номинал за вычетом комиссии.
     // Пересчитывать нечего, домен уже умеет складывать поток с комиссией.
@@ -978,9 +922,267 @@ export class Portfolio {
 
     return this._rebalanced(
       money.value,
-      this._upsertPosition(closed.value.position),
+      this._upsertPosition(closed.value),
       this._withTokenBalance(instrumentId, nextTokens),
     );
+  }
+
+  /**
+   * Точно откатывает ранее применённое исполнение: позиция возвращается в
+   * состояние ДО него, деньги — на нетто-поток исполнения.
+   *
+   * @param fill - Тот же canonical факт, что был применён через {@link applyFill}
+   * @param positionBefore - Позиция инструмента непосредственно перед
+   *   применением; `undefined` — позиции не было (её открыло это исполнение)
+   * @returns Новый согласованный портфель либо отказ, если откат нельзя
+   *   доказать
+   * @throws Не бросает: любой отказ — `PortfolioOperationError` в `Err`,
+   *   исходный портфель не меняется
+   *
+   * @remarks
+   * ### Почему не встречная сделка
+   *
+   * Откат SELL встречной покупкой создал бы НОВЫЙ лот по цене продажи и
+   * оставил бы реализованный PnL продажи. Настоящее состояние до продажи —
+   * это лоты, которые FIFO тогда закрыл, со своими ценами входа и комиссиями.
+   * Их знает только позиция ДО исполнения, поэтому её передаёт вызывающий.
+   *
+   * ### Откат доказывается повтором
+   *
+   * Переданная позиция — утверждение вызывающего, и принимать её на веру
+   * нельзя: подставить можно любую. Поэтому исполнение применяется к ней ТЕМ
+   * ЖЕ шагом, что и в {@link applyFill} (`_positionAfterFill`), и результат
+   * обязан совпасть с текущей позицией по `samePositionState`:
+   *
+   * ```text
+   * applyFill-шаг(positionBefore, fill) == текущая позиция   → откат точен
+   * иначе                                                     → Err
+   * ```
+   *
+   * Несовпадение означает, что после исполнения позицию меняли — например,
+   * последующее исполнение того же инструмента. Тогда «позиция до» уже не
+   * описывает, что вернуть, и откат отказывает, а не выдумывает историю.
+   *
+   * ### Деньги и токены
+   *
+   * ```text
+   * BUY   available += номинал + комиссия     (−getNetCashFlow)
+   * SELL  available −= номинал − комиссия     (getNetCashFlow), fail-closed
+   * токены: количество = positionBefore.quantity, reserved не меняется,
+   *         available = количество − reserved (отрицательное → Err)
+   * ```
+   *
+   * Резервации не трогаются: какой резерв держать под живые заявки, решает
+   * вызывающий отдельной операцией. Валюта, владелец, площадка и инструмент
+   * проверяются так же, как в {@link applyFill}.
+   *
+   * @example
+   * ```typescript
+   * const applied = portfolio.applyFill(sell, { positionId });
+   * // площадка сообщила, что сделка FAILED
+   * const reverted = applied.value.revertFill(sell, portfolio.getPosition(instrumentId));
+   * // reverted.value.getPosition(instrumentId) — те же лоты, что до продажи
+   * ```
+   */
+  public revertFill(
+    fill: Fill,
+    positionBefore: Position | undefined,
+  ): Result<Portfolio, PortfolioOperationError> {
+    const resolved = this._fillInstrument(fill, 'revertFill');
+    if (!resolved.ok) return resolved;
+    const instrumentId = resolved.value;
+    const context = { fillId: String(fill.id), instrumentId: String(instrumentId) };
+
+    if (positionBefore !== undefined && positionBefore.instrumentId !== instrumentId) {
+      return Err(new PortfolioOperationError(
+        `revertFill: position before is on ${String(positionBefore.instrumentId)}, fill is on ${String(instrumentId)}`,
+        { context },
+      ));
+    }
+
+    const current = this.positions.get(instrumentId);
+    const positionId = current?.id ?? positionBefore?.id;
+    if (positionId === undefined) {
+      return Err(new PortfolioOperationError(
+        `revertFill: no position of ${String(instrumentId)} to revert`,
+        { context },
+      ));
+    }
+
+    const replayed = this._positionAfterFill(positionBefore, fill, instrumentId, positionId, 'revertFill');
+    if (!replayed.ok) return replayed;
+    const reproduced = replayed.value.isClosed()
+      ? current === undefined
+      : current !== undefined && samePositionState(replayed.value, current);
+    if (!reproduced) {
+      return Err(new PortfolioOperationError(
+        `revertFill: position of ${String(instrumentId)} changed after fill ${String(fill.id)}; ` +
+          'the state before the fill cannot be proven',
+        { context },
+      ));
+    }
+
+    const currency = this.balance.currency();
+    const netCashFlow = fill.getNetCashFlow().amount.value();
+    const money = fill.side === 'BUY'
+      ? BalanceService.credit(this.balance, Money.of(netCashFlow.negated(), currency))
+      : Portfolio._debitAvailable(this.balance, Money.of(netCashFlow, currency));
+    if (!money.ok) {
+      return Err(new PortfolioOperationError(
+        `revertFill: cannot return the cash flow of ${fill.side}: ${money.error.message}`,
+        { context },
+      ));
+    }
+
+    const tokens = this.tokenBalances.get(instrumentId);
+    const reserved = tokens?.reserved().value() ?? new Decimal(0);
+    const quantityBefore = positionBefore?.quantity.value() ?? new Decimal(0);
+    const available = quantityBefore.minus(reserved);
+    if (available.isNegative()) {
+      return Err(new PortfolioOperationError(
+        `revertFill: reserved tokens ${reserved.toString()} exceed quantity ${quantityBefore.toString()} ` +
+          `left after the revert of ${String(instrumentId)}`,
+        { context },
+      ));
+    }
+    const nextTokens = TokenBalance.of(
+      instrumentId,
+      Quantity.of(available),
+      Quantity.of(reserved),
+      this.accountId,
+      this.balance.venueId(),
+    );
+
+    const positions = new Map<InstrumentId, Position>(this.positions);
+    if (positionBefore === undefined) positions.delete(instrumentId);
+    else positions.set(instrumentId, positionBefore);
+
+    return this._rebalanced(money.value, positions, this._withTokenBalance(instrumentId, nextTokens));
+  }
+
+  // ────────────────────────────────────────────────────────────
+  // Внутреннее: шаг исполнения и проверки, общие для applyFill и revertFill
+  // ────────────────────────────────────────────────────────────
+
+  /**
+   * Проверяет, что исполнение может относиться к этому портфелю.
+   *
+   * @param fill - Исполнение
+   * @param operation - Имя операции для текста ошибки
+   * @returns Инструмент исполнения либо отказ
+   *
+   * @remarks
+   * Владелец и площадка проверяются ДО любых вычислений: чужое исполнение не
+   * должно дойти до арифметики вовсе. Валюта расчёта — тоже до арифметики:
+   * суммы `Fill` переводятся в `Money` валюты портфеля, и без этой проверки
+   * перевод был бы подменой.
+   */
+  private _fillInstrument(
+    fill: Fill,
+    operation: 'applyFill' | 'revertFill',
+  ): Result<InstrumentId, PortfolioOperationError> {
+    if (!accountIdEquals(fill.accountId, this.accountId)) {
+      return Err(new PortfolioOperationError(
+        `${operation}: fill belongs to a different account`,
+        {
+          context: {
+            fillId: String(fill.id),
+            portfolioAccountId: accountIdToString(this.accountId),
+            fillAccountId: accountIdToString(fill.accountId),
+          },
+        },
+      ));
+    }
+    if (fill.venueId !== this.balance.venueId()) {
+      return Err(new PortfolioOperationError(
+        `${operation}: fill is from venue ${fill.venueId}, portfolio is on ${this.balance.venueId()}`,
+        {
+          context: {
+            fillId: String(fill.id),
+            portfolioVenueId: this.balance.venueId(),
+            fillVenueId: fill.venueId,
+          },
+        },
+      ));
+    }
+
+    const currencyError = Portfolio._settlementCurrencyError(fill, this.balance.currency(), operation);
+    if (currencyError !== undefined) return Err(currencyError);
+
+    const instrumentId = assetIdToInstrumentId(fill.tokenId);
+    if (instrumentId === undefined) {
+      return Err(new PortfolioOperationError(
+        `${operation}: token ${assetIdToString(fill.tokenId)} does not resolve to an instrument`,
+        { context: { fillId: String(fill.id) } },
+      ));
+    }
+    return Ok(instrumentId);
+  }
+
+  /**
+   * Позиция после исполнения — единственный шаг FIFO-учёта портфеля.
+   *
+   * @param existing - Позиция до исполнения (`undefined` — её нет)
+   * @param fill - Исполнение
+   * @param instrumentId - Инструмент исполнения
+   * @param positionId - Идентификатор позиции, если её открывает BUY
+   * @param operation - Имя операции для текста ошибки
+   * @returns Позиция после исполнения (после SELL может быть закрытой) либо отказ
+   *
+   * @remarks
+   * ```text
+   * BUY   новый лот { size, price, timestamp, fee } → create / addLots
+   * SELL  close(size, price, FIFO, timestamp)
+   * ```
+   *
+   * Один шаг на два входа: {@link applyFill} применяет исполнение, а
+   * {@link revertFill} повтором этого же шага доказывает, что позиция до
+   * исполнения — та самая. Два независимых описания одного шага разошлись бы.
+   */
+  private _positionAfterFill(
+    existing: Position | undefined,
+    fill: Fill,
+    instrumentId: InstrumentId,
+    positionId: PositionId,
+    operation: 'applyFill' | 'revertFill',
+  ): Result<Position, PortfolioOperationError> {
+    const context = { fillId: String(fill.id), instrumentId: String(instrumentId) };
+
+    if (fill.side === 'BUY') {
+      const lot = PositionLot.create({
+        quantity: fill.size,
+        entryPrice: fill.price,
+        timestamp: fill.timestamp,
+        fee: fill.fee,
+      });
+      const grown = existing === undefined
+        ? Position.create({
+            id: positionId,
+            accountId: this.accountId,
+            instrumentId,
+            asset: fill.tokenId,
+            side: 'LONG',
+            openedAt: fill.timestamp,
+            lots: [lot],
+          })
+        : existing.addLots([lot], fill.timestamp);
+      if (!grown.ok) {
+        return Err(new PortfolioOperationError(`${operation}: cannot grow position: ${grown.error.message}`, { context }));
+      }
+      return Ok(grown.value);
+    }
+
+    if (existing === undefined) {
+      return Err(new PortfolioOperationError(
+        `${operation}: SELL without an open position for ${String(instrumentId)}`,
+        { context },
+      ));
+    }
+    const closed = existing.close(fill.size, fill.price, 'FIFO', fill.timestamp);
+    if (!closed.ok) {
+      return Err(new PortfolioOperationError(`${operation}: cannot close position lots: ${closed.error.message}`, { context }));
+    }
+    return Ok(closed.value.position);
   }
 
   // ────────────────────────────────────────────────────────────
@@ -1240,6 +1442,7 @@ export class Portfolio {
    *
    * @param fill - Применяемое исполнение
    * @param currency - Валюта баланса портфеля
+   * @param operation - Имя операции для текста ошибки
    * @returns `undefined`, если валюта та же, иначе ошибка операции
    *
    * @remarks
@@ -1249,18 +1452,19 @@ export class Portfolio {
    *
    * @example
    * ```typescript
-   * const error = Portfolio._settlementCurrencyError(fill, 'pUSD');
+   * const error = Portfolio._settlementCurrencyError(fill, 'pUSD', 'applyFill');
    * if (error !== undefined) return Err(error);
    * ```
    */
   private static _settlementCurrencyError(
     fill: Fill,
     currency: SupportedCurrency,
+    operation: 'applyFill' | 'revertFill',
   ): PortfolioOperationError | undefined {
     const asset = fill.settlementAssetId;
     if (asset.type === 'CURRENCY' && asset.currency === currency) return undefined;
     return new PortfolioOperationError(
-      `applyFill: fill settles in ${assetIdToString(asset)}, portfolio balance is in ${currency}`,
+      `${operation}: fill settles in ${assetIdToString(asset)}, portfolio balance is in ${currency}`,
       {
         context: {
           fillId: String(fill.id),

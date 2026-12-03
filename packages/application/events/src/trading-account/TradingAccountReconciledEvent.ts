@@ -8,11 +8,11 @@
  * исправляет локальное состояние там, где оно разошлось.
  *
  * ```text
- * authoritative account source
+ * снимок аккаунта + AuthoritativeAccountState
  *         ↓
- * AccountReconciler
+ * matchAccountState → planAccountCorrection
  *         ↓
- * TRADING_ACCOUNT_RECONCILED        ← это событие
+ * TRADING_ACCOUNT_RECONCILED        ← это событие (payload = план коррекции)
  *         ↓
  * IEventBus
  *         ↓
@@ -61,13 +61,18 @@
  *
  * ### Producer
  *
- * `AccountReconciler` (`@polymarket/account-reconciliation`).
+ * `planAccountCorrection` (`@polymarket/account-reconciliation`) строит
+ * payload из локального снимка, фактов площадки и результата
+ * `matchAccountState`: портфель — это локальный портфель, к которому
+ * доменными операциями применены подтверждённые изменения. Переходный
+ * `AccountReconciler` того же пакета пока публикует снимок старого источника
+ * (`IAccountReconciliationSource`) и будет удалён миграцией на новый путь.
  *
  * @example
  * ```typescript
  * const event = {
  *   type: 'TRADING_ACCOUNT_RECONCILED',
- *   payload: { venueId, accountId, expectedAccountVersion: 100, portfolio, orders, fills },
+ *   payload: { venueId, accountId, expectedAccountVersion: 100, portfolio, orders, fills, revertedFills: [] },
  *   metadata: metadataGenerator.nextRoot(),
  * } satisfies TradingAccountReconciledEvent;
  * ```
@@ -95,12 +100,14 @@ export type TradingAccountReconciledEvent = MessageEnvelope<
      */
     readonly expectedAccountVersion: number;
     /**
-     * Authoritative-портфель — экономическая истина аккаунта.
+     * Портфель после коррекции.
      *
      * @remarks
-     * Принимается ЦЕЛИКОМ и из заявок/исполнений НЕ пересчитывается. Все
-     * инварианты `Portfolio` (владение, `Position.quantity == available +
-     * reserved` токенов) уже выполнены его конструктором.
+     * Принимается ЦЕЛИКОМ и из заявок/исполнений НЕ пересчитывается: экономика
+     * считается producer-ом доменными операциями `Portfolio` (`applyFill`,
+     * `revertFill`, резервации) до публикации. Все инварианты `Portfolio`
+     * (владение, `Position.quantity == available + reserved` токенов) уже
+     * выполнены его конструктором.
      */
     readonly portfolio: Portfolio;
     /**
@@ -114,7 +121,7 @@ export type TradingAccountReconciledEvent = MessageEnvelope<
      */
     readonly orders: readonly Order[];
     /**
-     * Исполнения, существование которых подтвердила площадка.
+     * Исполнения, которые площадка подтвердила как финальные.
      *
      * @remarks
      * На оси рантайма они authoritative-подтверждены: новое записывается сразу
@@ -122,5 +129,20 @@ export type TradingAccountReconciledEvent = MessageEnvelope<
      * (`TradeStatus`) коррекцией не трогается.
      */
     readonly fills: readonly Fill[];
+    /**
+     * Применённые исполнения, которые площадка назвала `FAILED`.
+     *
+     * @remarks
+     * `APPLIED → REVERTED`; экономика отката уже внутри {@link portfolio}.
+     * `CONFIRMED` не откатывается (финальность), неизвестное исполнение —
+     * отказ. `reason` попадает в `revertReason` записи, как у live
+     * `TRADING_ACCOUNT_FILL_REVERTED`. Пустой список — откатов нет.
+     */
+    readonly revertedFills: readonly {
+      /** Тот же immutable факт исполнения, что был применён */
+      readonly fill: Fill;
+      /** Причина отката — свободный текст для диагностики */
+      readonly reason: string;
+    }[];
   }
 >;

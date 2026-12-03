@@ -1,0 +1,801 @@
+/**
+ * `planAccountCorrection` — что из найденного matcher-ом безопасно применить.
+ *
+ * @remarks
+ * Локальное состояние строится доменными операциями (`helpers/planFixtures.ts`):
+ * откат доказывает себя повтором исполнения, и подделанный портфель тест бы
+ * не проверял. Суммы — value objects из десятичных строк; сравнение —
+ * строками `Decimal`.
+ */
+import { describe, expect, it } from '@jest/globals';
+import { assetIdToString } from '@polymarket/ids';
+import { Portfolio } from '@polymarket/portfolio';
+import { samePositionState } from '@polymarket/position';
+import {
+  planAccountCorrection,
+  type AccountCorrection,
+  type AccountCorrectionPlan,
+  type AccountMismatch,
+  type AccountStateMatchInput,
+} from '../src/index.js';
+import {
+  ACCOUNT,
+  DOWN,
+  OTHER,
+  UP,
+  fill,
+  input,
+  instrumentOf,
+  localOrder,
+  portfolio,
+  record,
+  snapshot,
+  venue,
+  venueFill,
+  venueOpenOrder,
+  venueOrder,
+} from './helpers/matcherFixtures.js';
+import { afterFill, cash, history, reserved } from './helpers/planFixtures.js';
+
+/** План, который обязан построиться. */
+function plan(value: AccountStateMatchInput): AccountCorrectionPlan {
+  const result = planAccountCorrection(value);
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
+/** Коррекция плана; план обязан быть `CORRECTION`, портфель — валидным агрегатом. */
+function correctionOf(value: AccountCorrectionPlan): AccountCorrection {
+  if (value.kind !== 'CORRECTION') throw new Error(`expected CORRECTION, got ${value.kind}`);
+  expectValidPortfolio(value.correction.portfolio);
+  return value.correction;
+}
+
+/**
+ * Портфель коррекции проходит `Portfolio.create` заново — все инварианты
+ * агрегата, а не только те, что проверил путь его сборки.
+ */
+function expectValidPortfolio(candidate: Portfolio): void {
+  const rebuilt = Portfolio.create({
+    id: candidate.id,
+    accountId: candidate.accountId,
+    balance: candidate.balance,
+    positions: candidate.positions,
+    tokenBalances: candidate.tokenBalances,
+  });
+  expect(rebuilt.ok).toBe(true);
+  expect(candidate.balance.available().value().isNegative()).toBe(false);
+}
+
+/** Метка расхождения. */
+function label(mismatch: AccountMismatch): string {
+  switch (mismatch.subject) {
+    case 'COLLATERAL_TOTAL':
+    case 'COLLATERAL_RESERVED':
+      return mismatch.subject;
+    case 'ASSET_QUANTITY':
+    case 'ASSET_RESERVED':
+      return `${mismatch.subject}:${assetIdToString(mismatch.asset) === assetIdToString(UP) ? 'UP' : 'DOWN'}`;
+    case 'ORDER':
+      return `ORDER:${String(mismatch.orderId)}`;
+    case 'FILL':
+      return `FILL:${String(mismatch.fillId)}`;
+  }
+}
+
+/** Отложенные — `метка:причина`. */
+function deferred(value: AccountCorrectionPlan): string[] {
+  return value.deferred.map((item) => `${label(item.mismatch)}:${item.reason}`);
+}
+
+/** Деньги и позиция UP портфеля строками. */
+function money(candidate: Portfolio) {
+  const up = candidate.getPosition(instrumentOf(UP));
+  return {
+    available: candidate.balance.available().value().toString(),
+    reserved: candidate.balance.reserved().value().toString(),
+    up: up?.quantity.value().toString() ?? '0',
+    upReserved: candidate.reservedTokens(instrumentOf(UP)).value().toString(),
+  };
+}
+
+const T0 = 1_700_000_050_000;
+const T1 = 1_700_000_060_000;
+const T2 = 1_700_000_070_000;
+const T3 = 1_700_000_080_000;
+
+describe('исполнения: что сделать с пропущенным, подтверждённым и неудавшимся', () => {
+  it('1. полное совпадение → NO_OP: публиковать нечего', () => {
+    const result = plan(input(snapshot({ portfolio: cash('100') }), venue({ collateral: '100' })));
+
+    expect(result.kind).toBe('NO_OP');
+    expect(result.deferred).toEqual([]);
+    expect(result.expectedAccountVersion).toBe(7);
+  });
+
+  it('2. пропущенный BUY своей заявки: экономика применена один раз, заявка заполнена, её резерв потреблён', () => {
+    const o1 = { id: 'o1', price: '0.6', size: '20' };
+    const f1 = fill({ id: 'f1', orderId: 'o1' });
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '12'), orders: [localOrder(o1)] }),
+        venue({ collateral: '88', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(f1, 'CONFIRMED')] }),
+        { resolvedOrders: [venueOrder({ ...o1, filled: '20', status: 'FILLED' })] },
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(money(correction.portfolio)).toEqual({ available: '88', reserved: '0', up: '20', upReserved: '0' });
+    expect(correction.fills.map((item) => String(item.id))).toEqual(['f1']);
+    expect(correction.orders.map((order) => [String(order.id), order.status, order.filledSize.value().toString()])).toEqual([
+      ['o1', 'FILLED', '20'],
+    ]);
+    expect(correction.revertedFills).toEqual([]);
+    // Резерв подтверждён не был (поздний getOrderState) — но и не тронут:
+    // 12 − 12 потреблённых исполнением своей заявки = 0, как у площадки.
+    expect(deferred(result)).toEqual(['COLLATERAL_RESERVED:NOT_CONFIRMED']);
+  });
+
+  it('3. пропущенный SELL своей заявки: позиция закрыта по FIFO, токены резерва потреблены, выручка получена', () => {
+    const b0 = fill({ id: 'b0', price: '0.5', size: '20', at: T0 });
+    const base = history(cash('100'), [{ fill: b0, status: 'CONFIRMED' }]);
+    const o2 = { id: 'o2', side: 'SELL' as const, price: '0.7', size: '20' };
+    const f2 = fill({ id: 'f2', orderId: 'o2', side: 'SELL', price: '0.7', size: '20', at: T1 });
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(base.portfolio, '0', [[UP, '20']]), orders: [localOrder(o2)], fills: base.records }),
+        venue({ collateral: '104', fills: [venueFill(b0, 'CONFIRMED'), venueFill(f2, 'CONFIRMED')] }),
+        { resolvedOrders: [venueOrder({ ...o2, filled: '20', status: 'FILLED' })] },
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(money(correction.portfolio)).toEqual({ available: '104', reserved: '0', up: '0', upReserved: '0' });
+    expect(correction.portfolio.hasPosition(instrumentOf(UP))).toBe(false);
+    expect(correction.orders.map((order) => order.status)).toEqual(['FILLED']);
+    expect(deferred(result)).toEqual(['ASSET_RESERVED:UP:NOT_CONFIRMED']);
+  });
+
+  it('4. исполнение без локальной заявки (UI, другой процесс) импортируется: деньги — из свободных', () => {
+    const external = fill({ id: 'f3', orderId: 'manual-order' });
+    const result = plan(
+      input(snapshot({ portfolio: cash('100') }), venue({ collateral: '88', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(external, 'CONFIRMED')] })),
+    );
+
+    const correction = correctionOf(result);
+    expect(money(correction.portfolio)).toEqual({ available: '88', reserved: '0', up: '20', upReserved: '0' });
+    expect(correction.fills.map((item) => String(item.id))).toEqual(['f3']);
+    expect(correction.orders).toEqual([]);
+    expect(result.deferred).toEqual([]);
+  });
+
+  it('5. APPLIED → CONFIRMED: только запись, экономика повторно не применяется', () => {
+    const f1 = fill({ id: 'f1' });
+    const local = history(cash('100'), [{ fill: f1, status: 'APPLIED' }]);
+    const before = snapshot({ portfolio: local.portfolio, fills: local.records });
+    const result = plan(input(before, venue({ collateral: '88', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(f1, 'CONFIRMED')] })));
+
+    const correction = correctionOf(result);
+    expect(correction.fills.map((item) => String(item.id))).toEqual(['f1']);
+    expect(correction.portfolio).toBe(before.portfolio);
+    expect(correction.revertedFills).toEqual([]);
+  });
+
+  it('6. APPLIED → FAILED → REVERTED: позиция, открытая исполнением, исчезает, деньги возвращены', () => {
+    const f1 = fill({ id: 'f1' });
+    const local = history(cash('100'), [{ fill: f1, status: 'APPLIED' }]);
+    const result = plan(input(snapshot({ portfolio: local.portfolio, fills: local.records }), venue({ collateral: '100', fills: [venueFill(f1, 'FAILED')] })));
+
+    const correction = correctionOf(result);
+    expect(correction.revertedFills.map(({ fill: item, reason }) => [String(item.id), reason])).toEqual([
+      ['f1', 'venue reported the trade FAILED'],
+    ]);
+    expect(money(correction.portfolio)).toEqual({ available: '100', reserved: '0', up: '0', upReserved: '0' });
+    expect(correction.portfolio.hasPosition(instrumentOf(UP))).toBe(false);
+    expect(correction.fills).toEqual([]);
+  });
+
+  it('7. откат BUY с комиссией тейкера возвращает и номинал, и комиссию', () => {
+    const f1 = fill({ id: 'f1', fee: '0.5' });
+    const local = history(cash('100'), [{ fill: f1, status: 'APPLIED' }]);
+    expect(money(local.portfolio).available).toBe('87.5');
+
+    const result = plan(input(snapshot({ portfolio: local.portfolio, fills: local.records }), venue({ collateral: '100', fills: [venueFill(f1, 'FAILED')] })));
+
+    expect(money(correctionOf(result).portfolio)).toEqual({ available: '100', reserved: '0', up: '0', upReserved: '0' });
+  });
+
+  it('8. откат SELL восстанавливает закрытые FIFO-лоты с их ценами, комиссией и нулевым PnL — а не покупает заново', () => {
+    const b1 = fill({ id: 'b1', price: '0.4', size: '10', fee: '0.1', at: T0 });
+    const b2 = fill({ id: 'b2', price: '0.6', size: '10', at: T1 });
+    const s1 = fill({ id: 's1', side: 'SELL', price: '0.7', size: '15', fee: '0.2', at: T2 });
+    const local = history(cash('100'), [
+      { fill: b1, status: 'CONFIRMED' },
+      { fill: b2, status: 'CONFIRMED' },
+      { fill: s1, status: 'APPLIED' },
+    ]);
+    expect(money(local.portfolio)).toMatchObject({ available: '100.2', up: '5' });
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records }),
+        venue({
+          collateral: '89.9',
+          balances: [[UP, '20'], [DOWN, '0']],
+          fills: [venueFill(b1, 'CONFIRMED'), venueFill(b2, 'CONFIRMED'), venueFill(s1, 'FAILED')],
+        }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    const position = correction.portfolio.getPosition(instrumentOf(UP));
+    expect(position?.lots.map((lot) => `${lot.quantity.value().toString()}@${lot.entryPrice.value().toString()}`)).toEqual([
+      '10@0.4',
+      '10@0.6',
+    ]);
+    expect(position?.lots[0]?.fee?.quantity.amount().value().toString()).toBe('0.1');
+    expect(position?.realizedPnL.value().toString()).toBe('0');
+    const before = local.records[2]?.positionBefore;
+    expect(before !== undefined && position !== undefined && samePositionState(position, before)).toBe(true);
+    expect(money(correction.portfolio).available).toBe('89.9');
+  });
+
+  it('9. после неудавшегося исполнения позицию меняло следующее → явный отказ, а не выдуманная история', () => {
+    const b1 = fill({ id: 'b1', price: '0.4', size: '10', at: T0 });
+    const b2 = fill({ id: 'b2', price: '0.6', size: '5', at: T1 });
+    const local = history(cash('100'), [
+      { fill: b1, status: 'APPLIED' },
+      { fill: b2, status: 'CONFIRMED' },
+    ]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records }),
+        venue({ collateral: '97', balances: [[UP, '5'], [DOWN, '0']], fills: [venueFill(b1, 'FAILED'), venueFill(b2, 'CONFIRMED')] }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:REVERT_NOT_PROVABLE',
+      'ASSET_QUANTITY:UP:REVERT_NOT_PROVABLE',
+      'FILL:b1:REVERT_NOT_PROVABLE',
+    ]);
+    expect(result.deferred[0]?.detail).toContain('changed after fill b1');
+  });
+
+  it('10. сделка в полёте (MATCHED) не откатывается и не подтверждается', () => {
+    const f1 = fill({ id: 'f1' });
+    const local = history(cash('100'), [{ fill: f1, status: 'APPLIED' }]);
+    const result = plan(input(snapshot({ portfolio: local.portfolio, fills: local.records }), venue({ collateral: '100', fills: [venueFill(f1, 'MATCHED')] })));
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual(['COLLATERAL_TOTAL:NOT_CONFIRMED', 'ASSET_QUANTITY:UP:NOT_CONFIRMED']);
+  });
+
+  it('11. конфликт фактов исполнения не перезаписывается', () => {
+    const f1 = fill({ id: 'f1' });
+    const local = history(cash('100'), [{ fill: f1, status: 'APPLIED' }]);
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records }),
+        venue({ collateral: '88', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(fill({ id: 'f1', size: '21' }), 'CONFIRMED')] }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual(['FILL:f1:NOT_CONFIRMED']);
+  });
+
+  it('12. конфликт финальности: локально CONFIRMED, площадка FAILED → CONFIRMED не откатывается', () => {
+    const f1 = fill({ id: 'f1' });
+    const local = history(cash('100'), [{ fill: f1, status: 'CONFIRMED' }]);
+    const result = plan(input(snapshot({ portfolio: local.portfolio, fills: local.records }), venue({ collateral: '100', fills: [venueFill(f1, 'FAILED')] })));
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:NOT_CONFIRMED',
+      'ASSET_QUANTITY:UP:NOT_CONFIRMED',
+      'FILL:f1:NOT_CONFIRMED',
+    ]);
+  });
+});
+
+describe('заявки и резервы', () => {
+  it('13. внешняя BUY импортируется фактами площадки и вместе со своим резервом; локальные поля не выдумываются', () => {
+    const external = { id: 'ext', price: '0.4', size: '25', createdAtMs: 1_699_999_000_000 };
+    const result = plan(input(snapshot({ portfolio: cash('100') }), venue({ collateral: '100', openOrders: [venueOpenOrder(external)] })));
+
+    const correction = correctionOf(result);
+    const [order] = correction.orders;
+    expect(order?.status).toBe('OPEN');
+    expect(order?.timestamp.toNumber()).toBe(1_699_999_000_000);
+    expect(order?.accountId).toEqual(ACCOUNT);
+    expect(order?.strategyId).toBeUndefined();
+    expect(order?.reason).toBeUndefined();
+    expect(order?.averagePrice).toBeUndefined();
+    expect(order?.fillIds).toEqual([]);
+    expect(money(correction.portfolio)).toMatchObject({ available: '90', reserved: '10' });
+    expect(result.deferred).toEqual([]);
+  });
+
+  it('13. внешняя SELL на активе scope резервирует его токены', () => {
+    const b0 = fill({ id: 'b0', size: '20', at: T0 });
+    const base = history(cash('100'), [{ fill: b0, status: 'CONFIRMED' }]);
+    const result = plan(
+      input(
+        snapshot({ portfolio: base.portfolio, fills: base.records }),
+        venue({
+          collateral: '88',
+          balances: [[UP, '20'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'ext-sell', side: 'SELL', price: '0.7', size: '5' })],
+          fills: [venueFill(b0, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    expect(money(correctionOf(result).portfolio)).toEqual({ available: '88', reserved: '0', up: '20', upReserved: '5' });
+  });
+
+  it('14. отмена по ответу getOrderState применяется, резерв остаётся до подтверждения; следующий проход его снимает', () => {
+    const o1 = { id: 'o1', price: '0.6', size: '20' };
+    const local = snapshot({ portfolio: reserved(cash('100'), '12'), orders: [localOrder(o1)] });
+    const first = plan(input(local, venue({ collateral: '100' }), { resolvedOrders: [venueOrder({ ...o1, status: 'CANCELED' })] }));
+
+    const cancel = correctionOf(first);
+    expect(cancel.orders.map((order) => [order.status, order.reason])).toEqual([['CANCELED', undefined]]);
+    // Резерв не подтверждён (поздний ответ) и не снят: available занижен, а не завышен.
+    expect(cancel.portfolio).toBe(local.portfolio);
+    expect(deferred(first)).toEqual(['COLLATERAL_RESERVED:NOT_CONFIRMED']);
+
+    const [canceled] = cancel.orders;
+    if (canceled === undefined) throw new Error('expected the canceled order');
+    const second = plan(
+      input(
+        { ...local, version: 8, orders: [{ order: canceled, updatedAt: local.lastMutationAt }] },
+        venue({ collateral: '100' }),
+      ),
+    );
+    expect(money(correctionOf(second).portfolio)).toMatchObject({ available: '100', reserved: '0' });
+    expect(second.deferred).toEqual([]);
+  });
+
+  it('14. PENDING, которую площадка приняла, → OPEN; резерв уже стоит', () => {
+    const o1 = { id: 'o1', price: '0.6', size: '20' };
+    const local = snapshot({ portfolio: reserved(cash('100'), '12'), orders: [localOrder({ ...o1, status: 'PENDING' })] });
+    const result = plan(input(local, venue({ collateral: '100', openOrders: [venueOpenOrder(o1)] })));
+
+    const correction = correctionOf(result);
+    expect(correction.orders.map((order) => order.status)).toEqual(['OPEN']);
+    expect(correction.portfolio).toBe(local.portfolio);
+  });
+
+  it('15. частичное исполнение: заявка PARTIALLY_FILLED, резерв = остаток × цена (подтверждён площадкой)', () => {
+    const o1 = { id: 'o1', price: '0.6', size: '50' };
+    const f1 = fill({ id: 'f1', orderId: 'o1' });
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '30'), orders: [localOrder(o1)] }),
+        venue({
+          collateral: '88',
+          balances: [[UP, '20'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ ...o1, filled: '20' })],
+          fills: [venueFill(f1, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(money(correction.portfolio)).toEqual({ available: '70', reserved: '18', up: '20', upReserved: '0' });
+    const [order] = correction.orders;
+    expect([order?.status, order?.filledSize.value().toString(), order?.averagePrice?.value().toString()]).toEqual([
+      'PARTIALLY_FILLED',
+      '20',
+      '0.6',
+    ]);
+    expect(order?.fillIds.map(String)).toEqual(['f1']);
+    expect(result.deferred).toEqual([]);
+  });
+
+  it('16. BUY на рынке вне scope импортируется: резерв collateral общий для аккаунта', () => {
+    const result = plan(
+      input(snapshot({ portfolio: cash('100') }), venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'ext-other', asset: OTHER, price: '0.5', size: '20' })] })),
+    );
+
+    expect(money(correctionOf(result).portfolio)).toMatchObject({ available: '90', reserved: '10' });
+  });
+
+  it('17. SELL вне scope не меняет непроверенный токенный учёт', () => {
+    const local = snapshot({ portfolio: cash('100') });
+    const result = plan(
+      input(local, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'ext-sell', asset: OTHER, side: 'SELL', size: '5' })] })),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual(['ORDER:ext-sell:ASSET_OUT_OF_SCOPE']);
+    expect(result.comparison.unverifiedAssets.map(assetIdToString)).toEqual([assetIdToString(OTHER)]);
+  });
+
+  it('18. неоднозначное округление резерва BUY (UNDETERMINED) → заявка не импортируется, резерв не угадывается', () => {
+    const result = plan(
+      input(snapshot({ portfolio: cash('100') }), venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'odd', price: '0.123', size: '10.1234567' })] })),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual(['COLLATERAL_RESERVED:NOT_CONFIRMED', 'ORDER:odd:RESERVE_NOT_CONFIRMED']);
+  });
+
+  it('19. NEEDS_ORDER_LOOKUP: заявки нет среди открытых — не отмена, ничего не меняется', () => {
+    const result = plan(
+      input(snapshot({ portfolio: reserved(cash('100'), '12'), orders: [localOrder({ id: 'o1', price: '0.6', size: '20' })] }), venue({ collateral: '100' })),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual(['COLLATERAL_RESERVED:NOT_CONFIRMED', 'ORDER:o1:NOT_CONFIRMED']);
+  });
+
+  it('20. NEEDS_FRESH_PASS: необъяснённый collateral (депозит) — подтверждённое исполнение тоже ждёт', () => {
+    const external = fill({ id: 'f3', orderId: 'manual-order' });
+    const result = plan(
+      input(snapshot({ portfolio: cash('100') }), venue({ collateral: '138', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(external, 'CONFIRMED')] })),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:NOT_CONFIRMED',
+      'ASSET_QUANTITY:UP:COLLATERAL_NOT_CONFIRMED',
+      'FILL:f3:COLLATERAL_NOT_CONFIRMED',
+    ]);
+  });
+
+  it('21. равные резервы из разных заявок (поздний ответ) — резерв не подтверждён, внешняя заявка ждёт', () => {
+    const a = { id: 'a', price: '0.5', size: '40' };
+    const b = { id: 'b', price: '0.5', size: '40' };
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '20'), orders: [localOrder(a)] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder(b)] }),
+        { resolvedOrders: [venueOrder(a)] },
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual(['COLLATERAL_RESERVED:NOT_CONFIRMED', 'ORDER:b:RESERVE_NOT_CONFIRMED']);
+  });
+
+  it('21. спорная заявка (конфликт цены) — её резерв не трогается', () => {
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '20'), orders: [localOrder({ id: 'a', price: '0.5', size: '40' })] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'a', price: '0.4', size: '50' })] }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual(['COLLATERAL_RESERVED:NOT_CONFIRMED', 'ORDER:a:NOT_CONFIRMED']);
+  });
+});
+
+describe('учёт: провенанс, двойной эффект, зависимости', () => {
+  it('22. неполный провенанс инвентаря: позиция не трогается, синтетического лота нет; независимое изменение применяется', () => {
+    const b0 = fill({ id: 'b0', size: '8', at: T0 });
+    const base = history(cash('100'), [{ fill: b0, status: 'CONFIRMED' }]);
+    const local = snapshot({ portfolio: base.portfolio, fills: base.records });
+    const result = plan(
+      input(
+        local,
+        venue({
+          collateral: '95.2',
+          balances: [[UP, '10'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'ext', price: '0.4', size: '25' })],
+          fills: [venueFill(b0, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(correction.portfolio.getPosition(instrumentOf(UP))).toBe(local.portfolio.getPosition(instrumentOf(UP)));
+    expect(money(correction.portfolio)).toEqual({ available: '85.2', reserved: '10', up: '8', upReserved: '0' });
+    expect(deferred(result)).toEqual(['ASSET_QUANTITY:UP:NOT_CONFIRMED']);
+    const quantity = result.deferred[0]?.mismatch;
+    expect(quantity?.subject === 'ASSET_QUANTITY' && quantity.provenance).toBe('UNKNOWN');
+  });
+
+  it('23. эффект исполнения уже отражён локально без записи → импорт отвергнут проверкой: экономика не применяется дважды', () => {
+    const f1 = fill({ id: 'f1' });
+    const result = plan(
+      input(snapshot({ portfolio: afterFill(cash('100'), f1) }), venue({ collateral: '88', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(f1, 'CONFIRMED')] })),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual(['FILL:f1:CANDIDATE_DIVERGES']);
+    expect(result.deferred[0]?.detail).toContain('collateral after fills is 76, venue reports 88');
+  });
+
+  it('24. исполнение живой заявки, состояние которой площадка не сообщила, не применяется отдельно от заявки', () => {
+    const f1 = fill({ id: 'f1', orderId: 'o1' });
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '12'), orders: [localOrder({ id: 'o1', price: '0.6', size: '20' })] }),
+        venue({ collateral: '88', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(f1, 'CONFIRMED')] }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:ORDER_STATE_UNKNOWN',
+      'COLLATERAL_RESERVED:NOT_CONFIRMED',
+      'ASSET_QUANTITY:UP:ORDER_STATE_UNKNOWN',
+      'ORDER:o1:NOT_CONFIRMED',
+      'FILL:f1:ORDER_STATE_UNKNOWN',
+    ]);
+  });
+
+  it('24. подтверждённое исполнение применяется, а сделка в полёте на другом активе ждёт — кандидат согласован', () => {
+    const confirmed = fill({ id: 'f3', orderId: 'manual-a' });
+    const inFlight = fill({ id: 'f4', orderId: 'manual-b', asset: DOWN, size: '10' });
+    const result = plan(
+      input(
+        snapshot({ portfolio: cash('100') }),
+        venue({
+          collateral: '88',
+          balances: [[UP, '20'], [DOWN, '0']],
+          fills: [venueFill(confirmed, 'CONFIRMED'), venueFill(inFlight, 'MATCHED')],
+        }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(correction.fills.map((item) => String(item.id))).toEqual(['f3']);
+    expect(money(correction.portfolio)).toMatchObject({ available: '88', up: '20' });
+    expect(correction.portfolio.hasPosition(instrumentOf(DOWN))).toBe(false);
+    expect(deferred(result)).toEqual(['FILL:f4:NOT_CONFIRMED']);
+  });
+
+  it('24. подтверждённый резерв, зависящий от неподтверждённого заполнения заявки, не применяется: available не завышается', () => {
+    const o1 = { id: 'o1', price: '0.6', size: '50' };
+    // Площадка уже засчитала 20 (size_matched), а сделка ещё MATCHED.
+    const inFlight = fill({ id: 'f1', orderId: 'o1' });
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '30'), orders: [localOrder(o1)] }),
+        venue({ collateral: '100', openOrders: [venueOpenOrder({ ...o1, filled: '20' })], fills: [venueFill(inFlight, 'MATCHED')] }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_RESERVED:DEPENDS_ON_DEFERRED',
+      'ORDER:o1:ORDER_PROGRESS_UNEXPLAINED',
+      'FILL:f1:NOT_CONFIRMED',
+    ]);
+  });
+
+  it('24. подтверждённое исполнение объясняет лишь часть заполнения заявки (остаток в полёте) → пакет ждёт целиком', () => {
+    const o1 = { id: 'o1', price: '0.6', size: '50' };
+    const confirmed = fill({ id: 'f1', orderId: 'o1', size: '10', at: T0 });
+    const inFlight = fill({ id: 'f2', orderId: 'o1', size: '10', at: T1 });
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '30'), orders: [localOrder(o1)] }),
+        venue({
+          collateral: '94',
+          balances: [[UP, '10'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ ...o1, filled: '20' })],
+          fills: [venueFill(confirmed, 'CONFIRMED'), venueFill(inFlight, 'MATCHED')],
+        }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:ORDER_PROGRESS_UNEXPLAINED',
+      'COLLATERAL_RESERVED:DEPENDS_ON_DEFERRED',
+      'ASSET_QUANTITY:UP:ORDER_PROGRESS_UNEXPLAINED',
+      'ORDER:o1:ORDER_PROGRESS_UNEXPLAINED',
+      'FILL:f1:ORDER_PROGRESS_UNEXPLAINED',
+      'FILL:f2:NOT_CONFIRMED',
+    ]);
+  });
+
+  it('24. два неудавшихся исполнения одного инструмента откатываются от последнего применённого', () => {
+    const b1 = fill({ id: 'b1', price: '0.4', size: '10', at: T0 });
+    const b2 = fill({ id: 'b2', price: '0.6', size: '5', at: T1 });
+    const local = history(cash('100'), [
+      { fill: b1, status: 'APPLIED' },
+      { fill: b2, status: 'APPLIED' },
+    ]);
+    const result = plan(
+      input(snapshot({ portfolio: local.portfolio, fills: local.records }), venue({ collateral: '100', fills: [venueFill(b1, 'FAILED'), venueFill(b2, 'FAILED')] })),
+    );
+
+    const correction = correctionOf(result);
+    expect(correction.revertedFills.map(({ fill: item }) => String(item.id))).toEqual(['b1', 'b2']);
+    expect(money(correction.portfolio)).toEqual({ available: '100', reserved: '0', up: '0', upReserved: '0' });
+  });
+
+  it('резерв не помещается в деньги кандидата → план без экономики и резервов: изменения без денег безопасны всегда', () => {
+    // Локально 10, на площадке 100 (необъяснённый депозит) и внешняя BUY на 50.
+    const result = plan(
+      input(snapshot({ portfolio: cash('10') }), venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'ext', price: '0.5', size: '100' })] })),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:NOT_CONFIRMED',
+      'COLLATERAL_RESERVED:CANDIDATE_DIVERGES',
+      'ORDER:ext:CANDIDATE_DIVERGES',
+    ]);
+    expect(result.deferred[1]?.detail).toContain('collateral reservation 50');
+  });
+
+  it('локальная живая заявка без своего резерва: исполнение потребило бы резерв, которого нет → пакет ждёт', () => {
+    const o1 = { id: 'o1', price: '0.6', size: '20' };
+    const f1 = fill({ id: 'f1', orderId: 'o1' });
+    const result = plan(
+      input(
+        snapshot({ portfolio: cash('100'), orders: [localOrder(o1)] }),
+        venue({ collateral: '88', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(f1, 'CONFIRMED')] }),
+        { resolvedOrders: [venueOrder({ ...o1, filled: '20', status: 'FILLED' })] },
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:CANDIDATE_DIVERGES',
+      'COLLATERAL_RESERVED:NOT_CONFIRMED',
+      'ASSET_QUANTITY:UP:CANDIDATE_DIVERGES',
+      'ORDER:o1:CANDIDATE_DIVERGES',
+      'FILL:f1:CANDIDATE_DIVERGES',
+    ]);
+    expect(result.deferred[0]?.detail).toContain('only 0 is reserved');
+  });
+
+  it('SELL на активе с неподтверждённым количеством не импортируется: резерв токенов без подтверждённых токенов', () => {
+    const b0 = fill({ id: 'b0', size: '8', at: T0 });
+    const base = history(cash('100'), [{ fill: b0, status: 'CONFIRMED' }]);
+    const result = plan(
+      input(
+        snapshot({ portfolio: base.portfolio, fills: base.records }),
+        venue({
+          collateral: '95.2',
+          balances: [[UP, '10'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'ext-sell', side: 'SELL', price: '0.7', size: '5' })],
+          fills: [venueFill(b0, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'ASSET_QUANTITY:UP:NOT_CONFIRMED',
+      'ASSET_RESERVED:UP:DEPENDS_ON_DEFERRED',
+      'ORDER:ext-sell:RESERVE_NOT_CONFIRMED',
+    ]);
+  });
+
+  it('25. кандидат каждой коррекции — валидный агрегат: Portfolio.create заново, total = площадке', () => {
+    const o1 = { id: 'o1', price: '0.6', size: '50' };
+    const f1 = fill({ id: 'f1', orderId: 'o1' });
+    const correction = correctionOf(
+      plan(
+        input(
+          snapshot({ portfolio: reserved(cash('100'), '30'), orders: [localOrder(o1)] }),
+          venue({
+            collateral: '88',
+            balances: [[UP, '20'], [DOWN, '0']],
+            openOrders: [venueOpenOrder({ ...o1, filled: '20' })],
+            fills: [venueFill(f1, 'CONFIRMED')],
+          }),
+        ),
+      ),
+    );
+
+    expect(correction.portfolio.balance.total().value().toString()).toBe('88');
+    const up = correction.portfolio.getPosition(instrumentOf(UP));
+    const tokens = correction.portfolio.tokenBalances.get(instrumentOf(UP));
+    expect(up?.quantity.equals(tokens?.total() ?? up.quantity)).toBe(true);
+  });
+
+  it('26. продажа сверх известных лотов (неизвестная себестоимость) — не применяется: ни отрицательных, ни нулевых лотов, ни ложного PnL', () => {
+    const b0 = fill({ id: 'b0', size: '8', at: T0 });
+    const base = history(cash('100'), [{ fill: b0, status: 'CONFIRMED' }]);
+    const local = snapshot({ portfolio: base.portfolio, fills: base.records });
+    const sold = fill({ id: 's9', orderId: 'manual-sell', side: 'SELL', price: '0.7', size: '10', at: T3 });
+    const result = plan(
+      input(local, venue({ collateral: '102.2', fills: [venueFill(b0, 'CONFIRMED'), venueFill(sold, 'CONFIRMED')] })),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:ASSET_NOT_CONFIRMED',
+      'ASSET_QUANTITY:UP:NOT_CONFIRMED',
+      'FILL:s9:ASSET_NOT_CONFIRMED',
+    ]);
+    expect(local.portfolio.getPosition(instrumentOf(UP))?.realizedPnL.value().toString()).toBe('0');
+  });
+});
+
+describe('детерминизм и неизменность входа', () => {
+  /** Вход с исполнением, заявкой, внешней заявкой и откатом. */
+  function richInput(order: 'given' | 'reversed'): AccountStateMatchInput {
+    const b1 = fill({ id: 'b1', price: '0.4', size: '10', at: T0 });
+    const f2 = fill({ id: 'f2', asset: DOWN, price: '0.3', size: '10', at: T1 });
+    const local = history(cash('100'), [
+      { fill: b1, status: 'APPLIED' },
+      { fill: f2, status: 'APPLIED' },
+    ]);
+    const missed = fill({ id: 'f9', orderId: 'manual', price: '0.5', size: '4', at: T2 });
+    const fills = [venueFill(b1, 'FAILED'), venueFill(f2, 'CONFIRMED'), venueFill(missed, 'CONFIRMED')];
+    const openOrders = [venueOpenOrder({ id: 'ext-1', price: '0.2', size: '10' }), venueOpenOrder({ id: 'ext-2', price: '0.3', size: '10' })];
+    const flip = <T>(items: readonly T[]): T[] => (order === 'given' ? [...items] : [...items].reverse());
+    return input(
+      snapshot({ portfolio: local.portfolio, fills: local.records }),
+      venue({ collateral: '95', balances: flip([[UP, '4'], [DOWN, '10']] as const), openOrders: flip(openOrders), fills: flip(fills) }),
+    );
+  }
+
+  /** Наблюдаемое содержание плана. */
+  function shape(value: AccountCorrectionPlan) {
+    const correction = value.kind === 'CORRECTION' ? value.correction : undefined;
+    return {
+      kind: value.kind,
+      deferred: deferred(value),
+      orders: correction?.orders.map((order) => `${String(order.id)}:${order.status}`),
+      fills: correction?.fills.map((item) => String(item.id)),
+      reverted: correction?.revertedFills.map(({ fill: item }) => String(item.id)),
+      money: correction === undefined ? undefined : money(correction.portfolio),
+    };
+  }
+
+  it('31. одинаковый вход → одинаковый план; перестановка массивов входа ничего не меняет', () => {
+    const given = shape(plan(richInput('given')));
+
+    expect(given).toEqual({
+      kind: 'CORRECTION',
+      deferred: [],
+      orders: ['ext-1:OPEN', 'ext-2:OPEN'],
+      fills: ['f2', 'f9'],
+      reverted: ['b1'],
+      money: { available: '90', reserved: '5', up: '4', upReserved: '0' },
+    });
+    expect(shape(plan(richInput('given')))).toEqual(given);
+    expect(shape(plan(richInput('reversed')))).toEqual(given);
+  });
+
+  it('32. вход не мутируется: замороженные массивы и снимок проходят, портфель снимка прежний', () => {
+    const value = richInput('given');
+    const frozen: AccountStateMatchInput = Object.freeze({
+      ...value,
+      local: Object.freeze({ ...value.local, orders: Object.freeze([...value.local.orders]), fills: Object.freeze([...value.local.fills]) }),
+      venue: Object.freeze({
+        ...value.venue,
+        openOrders: Object.freeze([...value.venue.openOrders]),
+        recentFills: Object.freeze([...value.venue.recentFills]),
+        assetBalances: Object.freeze([...value.venue.assetBalances]),
+      }),
+    });
+    const portfolioBefore = money(frozen.local.portfolio);
+
+    expect(plan(frozen).kind).toBe('CORRECTION');
+    expect(money(frozen.local.portfolio)).toEqual(portfolioBefore);
+    expect(frozen.local.fills.map((item) => item.status)).toEqual(['APPLIED', 'APPLIED']);
+  });
+
+  it('расхождение из сравнения попадает в план ровно один раз: исправлено или отложено', () => {
+    const value = plan(richInput('given'));
+    const deferredSet = new Set(value.deferred.map((item) => item.mismatch));
+    expect(deferredSet.size).toBe(value.deferred.length);
+    for (const item of value.deferred) expect(value.comparison.mismatches).toContain(item.mismatch);
+  });
+
+  it('портфель снимка с позицией вне истории (фикстура) не мешает планированию денег', () => {
+    const local = snapshot({ portfolio: portfolio({ available: '100', positions: [{ asset: DOWN, quantity: '5' }] }) });
+    const result = plan(input(local, venue({ collateral: '100', balances: [[UP, '0'], [DOWN, '5']], openOrders: [venueOpenOrder({ id: 'ext', price: '0.5', size: '10' })] })));
+    expect(money(correctionOf(result).portfolio)).toMatchObject({ available: '95', reserved: '5' });
+  });
+
+  it('local record() без провенанса для подтверждённых исполнений — норма: им откат не нужен', () => {
+    expect(record(fill({ id: 'x' }), 'CONFIRMED').positionBefore).toBeUndefined();
+  });
+});

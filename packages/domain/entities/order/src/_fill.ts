@@ -135,15 +135,24 @@ export function isFull(state: FillState, orderSize: Quantity): boolean {
  * @remarks
  * Формула: (currentSize * currentAvg + newSize * newPrice) / (currentSize + newSize)
  * Если первое исполнение — возвращает newPrice напрямую.
+ *
+ * Неизвестная средняя остаётся неизвестной. Заявка, импортированная сверкой
+ * из состояния площадки, может прийти уже частично исполненной, а цены её
+ * прошлых исполнений площадка не сообщает: `filledSize > 0`, `averagePrice`
+ * — `undefined`. Здесь стояло «нет средней → цена нового исполнения», то есть
+ * VWAP одного последнего исполнения выдавался за VWAP всей заявки.
  */
 function _vwap(
   currentSize: Quantity,
   currentAvg: OutcomePrice | undefined,
   newSize: Quantity,
   newPrice: OutcomePrice,
-): OutcomePrice {
-  if (currentSize.isZero() || !currentAvg) {
+): OutcomePrice | undefined {
+  if (currentSize.isZero()) {
     return newPrice;
+  }
+  if (!currentAvg) {
+    return undefined;
   }
 
   const currentNotional = currentSize.value().times(currentAvg.value());

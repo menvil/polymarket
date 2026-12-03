@@ -167,7 +167,7 @@ Discovery и Planner о них не знают. Единственный под�
 | `TRADING_ACCOUNT_FILL_CONFIRMED` | `Fill` | исполнение достигло финальности |
 | `TRADING_ACCOUNT_FILL_REVERTED` | `Fill`, `Portfolio`, `Order?`, `reason` | применённое исполнение откачено |
 | `TRADING_ACCOUNT_FILL_VENUE_STATUS_OBSERVED` | `Fill`, `TradeStatus` | площадка сообщила статус; экономика не меняется |
-| `TRADING_ACCOUNT_RECONCILED` | `venueId`, `accountId`, `expectedAccountVersion`, `Portfolio`, `Order[]`, `Fill[]` | authoritative-коррекция по сверке; одна мутация под CAS версии |
+| `TRADING_ACCOUNT_RECONCILED` | `venueId`, `accountId`, `expectedAccountVersion`, `Portfolio`, `Order[]`, `Fill[]`, `revertedFills` | authoritative-коррекция по сверке; одна мутация под CAS версии |
 
 Первые пять — **POST-COMMIT**:
 
@@ -239,12 +239,16 @@ MR. Единственный подписчик — `AccountStateProjector` из
 ### Authoritative-коррекция: `TRADING_ACCOUNT_RECONCILED`
 
 Не live-событие и не замена живого контура, а batch-коррекция от сверки
-аккаунта с authoritative-источником. Producer — `AccountReconciler` из
-[`@polymarket/account-reconciliation`](../account-reconciliation/README.md).
+аккаунта с authoritative-источником. Payload строит `planAccountCorrection`
+из [`@polymarket/account-reconciliation`](../account-reconciliation/README.md);
+переходный `AccountReconciler` того же пакета пока публикует снимок старого
+источника.
 
 ```text
-authoritative source → AccountReconciler → TRADING_ACCOUNT_RECONCILED
-                                                   ↓
+снимок + состояние площадки → matchAccountState → planAccountCorrection
+                                                        ↓
+                                          TRADING_ACCOUNT_RECONCILED
+                                                        ↓
                                   IEventBus → AccountStateProjector → AccountHotState
 ```
 
@@ -254,5 +258,9 @@ authoritative source → AccountReconciler → TRADING_ACCOUNT_RECONCILED
   снимок. Если с тех пор аккаунт изменился, коррекция отвергается целиком:
   устаревший снимок откатил бы изменения, которых не видел.
 - **Upsert.** Заявки и исполнения, которых нет в payload, остаются историей.
+- **Два списка исполнений.** `fills` — подтверждённые площадкой (новое →
+  `CONFIRMED`, `APPLIED` → `CONFIRMED`); `revertedFills` — применённые, которые
+  площадка назвала `FAILED` (`APPLIED` → `REVERTED`, с причиной). Экономика
+  обоих уже внутри `portfolio`.
 - **Только canonical-сущности.** Никаких vendor-DTO и причины запуска
   сверки; момент применения — `metadata.createdAt`.

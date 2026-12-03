@@ -149,6 +149,8 @@ export interface OpenOrderOverrides {
   readonly conditionId?: string;
   /** Кошелёк, выставивший заявку (по умолчанию — наш) */
   readonly makerAddress?: string;
+  /** Время создания в форме SDK; `null` — поле отсутствует в ответе */
+  readonly createdAt?: string | null;
 }
 
 /**
@@ -172,7 +174,9 @@ export function openOrder(overrides: OpenOrderOverrides = {}): OpenOrder {
     orderType: 'GTC',
     status: overrides.status ?? 'LIVE',
     associateTrades: [],
-    createdAt: sdkString<IsoDateTimeString>('2026-10-01T12:00:00.000Z'),
+    createdAt: sdkString<IsoDateTimeString>(
+      overrides.createdAt === undefined ? '2026-10-01T12:00:00.000Z' : (overrides.createdAt as string),
+    ),
   };
 }
 

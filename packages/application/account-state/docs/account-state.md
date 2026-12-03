@@ -165,8 +165,18 @@ interface AccountFillRecord {
   readonly revertedAt?: Timestamp;
   readonly venueStatusAt?: Timestamp;
   readonly revertReason?: string;
+  readonly positionBefore?: Position;   // FIFO-провенанс: позиция до FILL_APPLIED
 }
 ```
+
+`positionBefore` записывает само состояние при принятии
+`TRADING_ACCOUNT_FILL_APPLIED` — позицию инструмента из текущего портфеля до
+мутации. Это собственное состояние, а не расчёт: экономику проектор
+по-прежнему не считает. Нужна она для точного отката: SELL закрыл FIFO-лоты,
+и из позиции ПОСЛЕ продажи полностью закрытых лотов уже не видно.
+`Portfolio.revertFill` принимает эту позицию и сам доказывает повтором, что
+исполнение из неё получается. Исполнения, впервые принятые сверкой, сразу
+финальны, и провенанс им не нужен.
 
 Два вида времени различаются и не взаимозаменяемы:
 
@@ -231,7 +241,7 @@ MINED           (не меняется)     VENUE_STATUS_OBSERVED
 CONFIRMED       CONFIRMED         FILL_CONFIRMED + VENUE_STATUS_OBSERVED
 RETRYING        (не меняется)     VENUE_STATUS_OBSERVED
 FAILED          REVERTED          FILL_REVERTED + VENUE_STATUS_OBSERVED
-—               REVERTED          FILL_REVERTED   (откат от сверки)
+FAILED          REVERTED          RECONCILED.revertedFills (откат по сверке)
 ```
 
 `MINED` и `RETRYING` не меняют ни портфель, ни заявку — экономических
@@ -555,15 +565,20 @@ account A fill    → global 4, A 3
 Коррекция — ещё одно canonical-событие на той же шине:
 
 ```text
-authoritative source
+снимок + AuthoritativeAccountState
         ↓
-AccountReconciler                   (@polymarket/account-reconciliation)
+matchAccountState → planAccountCorrection   (@polymarket/account-reconciliation)
         ↓
 TRADING_ACCOUNT_RECONCILED { venueId, accountId, expectedAccountVersion,
-                             portfolio, orders, fills }
+                             portfolio, orders, fills, revertedFills }
         ↓
 IEventBus → AccountStateProjector → AccountHotState.reconcileAccount()
 ```
+
+Портфель коррекции план строит доменными операциями поверх локального
+снимка — `docs/guides/account-correction-plan.md` в корне репозитория.
+Переходный `AccountReconciler` пока публикует то же событие со снимком
+старого источника (`IAccountReconciliationSource`).
 
 ```mermaid
 sequenceDiagram
@@ -593,7 +608,8 @@ sequenceDiagram
 3. портфель — этого аккаунта на этой площадке и в валюте аккаунта
 4. каждая заявка:   владелец, инструмент, неизменяемая идентичность, без повторов
 5. каждое исполнение: владелец, площадка, инструмент, валюта расчёта = валюта портфеля,
-                      факт, переход, без повторов
+                      факт, переход, без повторов (подтверждённые → CONFIRMED,
+                      revertedFills → REVERTED; один FillId — в одном списке)
         ↓   до этого места НИ ОДНОЙ записи в Map
 6. ничего не изменилось → Ok, версии и lastMutationAt не трогаются
 7. иначе ОДИН commit(PendingMutation) → account.version += 1, global += 1
@@ -623,7 +639,14 @@ Fill       нет локально → { CONFIRMED, appliedAt = confirmedAt = ev
            CONFIRMED    → no-op
            REVERTED     → Err (AccountFillTransitionError REVERTED → CONFIRMED)
            другой факт  → Err (findFillFactDifference)
+Revert     APPLIED      → REVERTED, revertedAt = event time, revertReason из коррекции
+           REVERTED     → no-op (причина первого отката сохраняется)
+           CONFIRMED    → Err (AccountFillTransitionError CONFIRMED → REVERTED)
+           нет локально → Err (AccountFillNotFoundError)
 ```
+
+Экономику отката, как и экономику исполнения, состояние не считает: она уже
+внутри портфеля коррекции (`Portfolio.revertFill`).
 
 Заявки и исполнения, которых нет в коррекции, остаются историей: это upsert,
 а не replace-history.
