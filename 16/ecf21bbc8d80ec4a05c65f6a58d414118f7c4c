@@ -1,0 +1,37 @@
+docs/guides/account-state-matcher.md
+  s_229ddb4e5aa529::t_68087261437022 124-129
+  s_229ddb4e5aa529::t_2b02e7c7fa7801 160-169
+  s_229ddb4e5aa529::t_3d802ee3476a37 356
+  s_229ddb4e5aa529::t_aed589056ef7b9 364-365
+docs/guides/polymarket-clob-balance-semantics.md
+  s_229ddb4e5aa529::t_837b78edc2f6b2 356-359
+packages/application/account-reconciliation/README.md
+  s_229ddb4e5aa529::t_c600f435f6e0b3 764-765
+packages/application/account-reconciliation/__tests__/matchAccountState.test.ts
+  s_229ddb4e5aa529::t_d25bfd543382a8 491-595
+packages/application/account-reconciliation/src/matchAccountState.ts
+  s_229ddb4e5aa529::t_71ab6e3cacfbf4 610,612-615
+  s_229ddb4e5aa529::t_3448b6c23fa590 849-850
+  s_229ddb4e5aa529::t_6995a233e5b186 637-640
+  s_229ddb4e5aa529::t_5360523e481635 1167-1189
+  s_229ddb4e5aa529::t_277acec57be649 790-792
+packages/application/account-reconciliation/src/accountStateComparison.ts
+  s_229ddb4e5aa529::t_39191920e75f46 210-212
+  s_229ddb4e5aa529::t_c5bdceedc489f7 154-157
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "16ecf21bbc8d80ec4a05c65f6a58d414118f7c4c",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "unknown"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
