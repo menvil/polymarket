@@ -1,0 +1,116 @@
+packages/domain/entities/portfolio/src/Portfolio.ts
+  s_229ddb4e5aa529::t_754f73112290c8 88-94,496
+  s_229ddb4e5aa529::t_58b4bcd368f38b 137,1445,1455,1462,1467
+  s_229ddb4e5aa529::t_78352243c1fde8 864-865
+  s_229ddb4e5aa529::t_99c3dfc126a663 901-902
+  s_229ddb4e5aa529::t_a219255abb4530 925,930-938,941-1185
+  s_229ddb4e5aa529::t_80c41902d95d4a 820-822
+  s_229ddb4e5aa529::t_86b257ab35a48c 939-940
+packages/application/account-reconciliation/__tests__/helpers/matcherFixtures.ts
+  s_229ddb4e5aa529::t_ab3dd14e718a7d 165-166
+  s_229ddb4e5aa529::t_29670ee22f4e48 222
+  s_229ddb4e5aa529::t_03183edc368ca9 247-248,271
+packages/application/account-state/__tests__/fillProvenance.test.ts
+  s_229ddb4e5aa529::t_e69781b2a80a97 1-76
+packages/domain/entities/order/__tests__/unit/Order.test.ts
+  s_229ddb4e5aa529::t_17e8028786fd21 747-771
+  s_229ddb4e5aa529::t_83a75b2b237c9f 670,676-677
+packages/application/account-reconciliation/src/accountCorrectionPlan.ts
+  s_229ddb4e5aa529::t_4fc4c79b0f6b85 1-135
+packages/application/account-reconciliation/src/AccountReconciler.ts
+  s_229ddb4e5aa529::t_2ce59db7710ae1 245-247
+docs/guides/account-correction-plan.md
+  s_229ddb4e5aa529::t_e4b96a6a101b46 1-341
+packages/domain/entities/portfolio/docs/portfolio-entity.md
+  s_229ddb4e5aa529::t_423e55b4274bf3 47-67,301
+packages/application/account-reconciliation/__tests__/planAccountCorrection.test.ts
+  s_229ddb4e5aa529::t_57ea97544bcc72 1-554,677-709,715-733,735-759,761-801
+  s_229ddb4e5aa529::t_e538fa27ade256 710-714,734,760
+  s_229ddb4e5aa529::t_53e107d2c45c11 632-676
+  s_229ddb4e5aa529::t_248ddd90248fb9 555-573,601-631
+  s_229ddb4e5aa529::t_898700a0b442a0 574-600
+packages/application/account-reconciliation/__tests__/correctionIntegration.test.ts
+  s_229ddb4e5aa529::t_a5456218c61df4 26,48,157-191
+  s_229ddb4e5aa529::t_54f100dfba3673 1-25,27-47,49-156,192-272
+packages/application/account-state/README.md
+  s_229ddb4e5aa529::t_4cbf0a253f08f8 166-169,173-177,192-193,197-203,352-355,360,362
+packages/application/account-reconciliation/__tests__/helpers/planFixtures.ts
+  s_229ddb4e5aa529::t_03183edc368ca9 1-11,13-15,17-80,82-84,86-88
+  s_229ddb4e5aa529::t_e44242b8d3b5a3 12,16,81,85
+packages/application/account-state/__tests__/reconciliationFills.test.ts
+  s_229ddb4e5aa529::t_e69781b2a80a97 22
+  s_229ddb4e5aa529::t_9a223193c87b29 12,16,238-409
+docs/guides/account-venue-state.md
+  s_229ddb4e5aa529::t_0a283f4e84f27b 20-23,113-114,118-122
+packages/infrastructure/polymarket-v2/docs/account-venue-state-source.md
+  s_229ddb4e5aa529::t_2c98ee22353e39 206-211,533-535
+packages/application/account-reconciliation/__tests__/boundary.test.ts
+  s_229ddb4e5aa529::t_90255f4b4eeaa5 63-65,73,215
+packages/infrastructure/polymarket-v2/__tests__/polymarketAccountMapping.test.ts
+  s_229ddb4e5aa529::t_35dfc099a0d272 166,171-172
+  s_229ddb4e5aa529::t_325c85d88df5d4 155-156
+packages/domain/entities/portfolio/__tests__/unit/Portfolio.revertFill.test.ts
+  s_229ddb4e5aa529::t_40692d7e044def 1-280
+packages/application/account-state/src/AccountHotState.ts
+  s_229ddb4e5aa529::t_36b519efd926ee 188-200,216,218,222-223,567-570,591-596,601,827,856-858,861-863,875,916-919,921,932,1158-1159,1165-1166,1176-1178,1196-1204,1206-1208,1210,1214-1224,1226,1228-1268,1272,1282,1287,1290,1298-1340
+packages/infrastructure/polymarket-v2/src/polymarketAccountMapping.ts
+  s_229ddb4e5aa529::t_f793a2f1c47b6a 461-467,475
+  s_229ddb4e5aa529::t_5e4e3772ed1213 427-431
+packages/domain/entities/order/__tests__/integration/OrderLifecycle.test.ts
+  s_229ddb4e5aa529::t_83a75b2b237c9f 190,194
+packages/application/account-reconciliation/src/planAccountCorrection.ts
+  s_229ddb4e5aa529::t_0ac86c755f4fec 68,647,655,673,998,1126-1127
+  s_229ddb4e5aa529::t_f6ca6b3c9157a6 1-67,69-84,86-101,104-646,648-654,656-672,674-997,999-1125,1128-1157
+  s_229ddb4e5aa529::t_e4f3467a7c2637 85
+  s_229ddb4e5aa529::t_86b257ab35a48c 102-103
+packages/application/account-reconciliation/README.md
+  s_229ddb4e5aa529::t_3ff4e7dc350119 434,437-439
+  s_229ddb4e5aa529::t_87827dc32b775c 248-253,756,777-813,975-977,997-999
+packages/application/events/src/trading-account/TradingAccountReconciledEvent.ts
+  s_229ddb4e5aa529::t_0525ed19c54594 11,13,15,64-69,75,103,106-110,124,132-146
+packages/domain/entities/order/src/Order.ts
+  s_229ddb4e5aa529::t_73e1e6300c1f0b 524-527
+  s_229ddb4e5aa529::t_83a75b2b237c9f 393,400-406,421
+packages/application/account-state/docs/account-state.md
+  s_229ddb4e5aa529::t_9df4d49bfc195e 168,172-180,244,568,570,573,578-582,611-612,642-645,648-649
+packages/application/account-reconciliation/__tests__/confirmedDelivery.test.ts
+  s_229ddb4e5aa529::t_29670ee22f4e48 88
+packages/infrastructure/polymarket-v2/__tests__/helpers/accountFixtures.ts
+  s_229ddb4e5aa529::t_325c85d88df5d4 152-153,177-179
+packages/application/account-reconciliation/src/AuthoritativeAccountState.ts
+  s_229ddb4e5aa529::t_314c1fafbe0e57 89,191-198,226,245-246
+packages/application/account-state/__tests__/helpers/fixtures.ts
+  s_229ddb4e5aa529::t_4ea2d4fba4c226 611,632
+packages/application/account-reconciliation/__tests__/venueState.types.test.ts
+  s_229ddb4e5aa529::t_29670ee22f4e48 66,160,479,482
+packages/application/account-state/src/records.ts
+  s_229ddb4e5aa529::t_561b5e6e323d15 16,41-43,46-50,54,228-248
+docs/guides/account-state-matcher.md
+  s_229ddb4e5aa529::t_a502502be194d8 8-9,41,62,100,148,342,344-354
+packages/domain/entities/order/docs/order.md
+  s_229ddb4e5aa529::t_83a75b2b237c9f 213
+  s_229ddb4e5aa529::t_423e55b4274bf3 261-266
+packages/application/events/README.md
+  s_229ddb4e5aa529::t_3e303f50ab1a3e 170,242-245,248-251,261-264
+packages/application/account-reconciliation/src/index.ts
+  s_229ddb4e5aa529::t_0ac86c755f4fec 128-136
+  s_229ddb4e5aa529::t_c0446510315e5c 39-50
+packages/domain/entities/order/src/_fill.ts
+  s_229ddb4e5aa529::t_73e1e6300c1f0b 138-143,150-151,154-155
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "19aff567d0c7eed7c2e453596706ae884a1ba4b8",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
