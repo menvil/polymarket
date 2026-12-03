@@ -65,7 +65,7 @@ function snapshot(view: AccountHotStateView, account: AccountRuntimeStateView): 
     const record = account.getFill(id as never);
     return record === undefined
       ? `${id}:<absent>`
-      : `${id}:${record.status}:${record.appliedAt.toISO()}:${record.revertReason ?? '-'}`;
+      : `${id}:${record.status}:${record.appliedAt.toISO()}:v${record.appliedVersion}:${record.revertReason ?? '-'}`;
   };
 
   return {

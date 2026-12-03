@@ -176,6 +176,7 @@ export function classifyFillTransition(
  * record?.status;        // → 'APPLIED'
  * record?.fill.price;    // canonical OutcomePrice исполнения
  * record?.appliedAt;     // metadata.createdAt события APPLIED
+ * record?.appliedVersion; // версия аккаунта, на которой исполнение применено
  * ```
  */
 export interface AccountFillRecord {
@@ -208,6 +209,29 @@ export interface AccountFillRecord {
    * authoritative-портфелем.
    */
   readonly appliedAt: Timestamp;
+  /**
+   * Версия аккаунта, которую произвела мутация, впервые внёсшая экономику
+   * исполнения в портфель, — достоверный порядок локального применения.
+   *
+   * @remarks
+   * Каждая принятая мутация увеличивает версию аккаунта ровно на единицу, а
+   * живое `TRADING_ACCOUNT_FILL_APPLIED` несёт ровно одно исполнение. Поэтому
+   * у записей `APPLIED` версии различны и упорядочены так, как рантайм их
+   * применял, — независимо от порядка массива, в котором записи кто-то
+   * передал, и от времени исполнений на площадке (порядок получения событий
+   * может от него отличаться).
+   *
+   * Ни `fill.timestamp` (время площадки), ни `appliedAt` (время события
+   * producer-а) этот порядок не задают: первое не описывает локальные
+   * мутации, второе не обязано расти монотонно.
+   *
+   * Исполнения, впервые принятые через `TRADING_ACCOUNT_RECONCILED`, получают
+   * версию этой коррекции — общую для всех её новых записей. Они сразу
+   * финальны и откату не подлежат, поэтому взаимный порядок им не нужен.
+   *
+   * Переходы статуса (`CONFIRMED`, `REVERTED`, venue-ось) значение не меняют.
+   */
+  readonly appliedVersion: number;
   /**
    * `metadata.createdAt` принятого `TRADING_ACCOUNT_FILL_CONFIRMED` либо
    * `TRADING_ACCOUNT_RECONCILED`, подтвердившего исполнение.

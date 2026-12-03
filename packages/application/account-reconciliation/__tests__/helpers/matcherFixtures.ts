@@ -274,12 +274,32 @@ export function fill(params: FillFixture): Fill {
   );
 }
 
-/** Локальная запись исполнения в заданном runtime-статусе. */
-export function record(value: Fill, status: AccountFillStatus): AccountFillRecord {
+/**
+ * Локальная запись исполнения в заданном runtime-статусе.
+ *
+ * @param value - Исполнение
+ * @param status - Статус на нашей оси
+ * @param appliedVersion - Версия аккаунта, на которой исполнение применено
+ * @returns Запись в форме `AccountHotState`
+ * @throws Не бросает
+ *
+ * @remarks
+ * Версия по умолчанию одна на все записи — matcher-у порядок применения не
+ * нужен. Несколько записей `APPLIED` одной версии `AccountHotState` не
+ * производит, и планировщик откажет их откатывать (`REVERT_NOT_PROVABLE`):
+ * для откатов историю строит `history()` из `planFixtures.ts`.
+ *
+ * @example
+ * ```typescript
+ * const local = record(fill({ id: 'f1' }), 'APPLIED', 3);
+ * ```
+ */
+export function record(value: Fill, status: AccountFillStatus, appliedVersion = 2): AccountFillRecord {
   return {
     fill: value,
     status,
     appliedAt: ts(1_700_000_200_000),
+    appliedVersion,
     ...(status === 'CONFIRMED' ? { confirmedAt: ts(1_700_000_300_000) } : {}),
     ...(status === 'REVERTED' ? { revertedAt: ts(1_700_000_300_000), revertReason: 'test' } : {}),
   };

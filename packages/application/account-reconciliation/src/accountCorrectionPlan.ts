@@ -33,12 +33,22 @@ import type { AccountMismatch, AccountStateComparison } from './accountStateComp
  *                               полный collateral, а он не подтверждён
  * ASSET_NOT_CONFIRMED           актив исполнения вне scope или его количество
  *                               не подтверждено
+ * ORDER_CONFLICT                исполнение относится к заявке, идентичность
+ *                               которой matcher назвал конфликтной
+ *                               (IDENTITY_CONFLICT): такую заявку план не
+ *                               меняет, а её цене не верит
  * ORDER_STATE_UNKNOWN           исполнение относится к локально живой заявке,
  *                               состояние которой площадка не сообщила
+ * FIFO_NOT_PROVABLE             пропущенное исполнение раньше уже применённых
+ *                               операций того же инструмента: FIFO-лоты и
+ *                               realized PnL после него без повтора истории
+ *                               не доказать
  * REVERT_NOT_PROVABLE           после исполнения позицию меняли — состояние
- *                               до него не доказать (Portfolio.revertFill)
+ *                               до него не доказать (Portfolio.revertFill);
+ *                               либо порядок применения откатываемых
+ *                               исполнений неизвестен
  * DOMAIN_REJECTED               доменная операция отказала (нехватка лотов,
- *                               время раньше открытия позиции, пыль, …)
+ *                               продажа без позиции, пыль, …)
  * CANDIDATE_DIVERGES            кандидат не совпал с фактами площадки — так
  *                               ловится и повторное применение экономики
  * ORDER_PROGRESS_UNEXPLAINED    исполненная часть заявки на площадке не
@@ -56,7 +66,9 @@ export type AccountCorrectionDeferralReason =
   | 'NOT_CONFIRMED'
   | 'COLLATERAL_NOT_CONFIRMED'
   | 'ASSET_NOT_CONFIRMED'
+  | 'ORDER_CONFLICT'
   | 'ORDER_STATE_UNKNOWN'
+  | 'FIFO_NOT_PROVABLE'
   | 'REVERT_NOT_PROVABLE'
   | 'DOMAIN_REJECTED'
   | 'CANDIDATE_DIVERGES'

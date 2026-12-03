@@ -161,6 +161,7 @@ interface AccountFillRecord {
   readonly status: 'APPLIED' | 'CONFIRMED' | 'REVERTED';   // ось: что сделали МЫ
   readonly venueStatus?: TradeStatus;                      // ось: что говорит ПЛОЩАДКА
   readonly appliedAt: Timestamp;
+  readonly appliedVersion: number;      // версия мутации, впервые применившей экономику
   readonly confirmedAt?: Timestamp;
   readonly revertedAt?: Timestamp;
   readonly venueStatusAt?: Timestamp;
@@ -177,6 +178,16 @@ interface AccountFillRecord {
 `Portfolio.revertFill` принимает эту позицию и сам доказывает повтором, что
 исполнение из неё получается. Исполнения, впервые принятые сверкой, сразу
 финальны, и провенанс им не нужен.
+
+`appliedVersion` — версия аккаунта, которую произвела мутация, впервые
+внёсшая экономику исполнения в портфель. Это достоверный порядок локального
+применения: каждая принятая мутация увеличивает версию ровно на единицу, а
+живое `FILL_APPLIED` несёт одно исполнение, поэтому у записей `APPLIED`
+версии различны. Порядок элементов `fills()` и снимка контрактом не
+является — несколько откатов сверка упорядочивает по `appliedVersion`.
+Ни `fill.timestamp` (время площадки), ни `appliedAt` (время события
+producer-а) этот порядок не задают. Новые исполнения коррекции получают
+версию этой коррекции. Переходы статуса значение не меняют.
 
 Два вида времени различаются и не взаимозаменяемы:
 
@@ -514,7 +525,8 @@ version += 1   (аккаунт и глобально)
 **Применение исполнения** — тоже одна:
 
 ```text
-fills[fill.id] = { fill, status: APPLIED, appliedAt }
+fills[fill.id] = { fill, status: APPLIED, appliedAt,
+                   appliedVersion = account.version + 1 (версия этой мутации), positionBefore }
 portfolio = post-commit portfolio
 если есть order:  orders[order.id] = { order, updatedAt }
 version += 1   (аккаунт и глобально)
@@ -634,8 +646,9 @@ Order      нет локально                         → вставить
            та же идентичность и состояние        → no-op   (sameOrderState)
            та же идентичность, другое состояние  → заменить (FSM не повторяется)
            другая неизменяемая идентичность      → Err     (findOrderIdentityDifference)
-Fill       нет локально → { CONFIRMED, appliedAt = confirmedAt = event time }
-           APPLIED      → CONFIRMED, appliedAt исходный
+Fill       нет локально → { CONFIRMED, appliedAt = confirmedAt = event time,
+                            appliedVersion = версия этой коррекции }
+           APPLIED      → CONFIRMED, appliedAt и appliedVersion исходные
            CONFIRMED    → no-op
            REVERTED     → Err (AccountFillTransitionError REVERTED → CONFIRMED)
            другой факт  → Err (findFillFactDifference)
@@ -683,7 +696,8 @@ fillsForOrder(orderId)   fills().filter(r => r.fill.orderId === orderId)
 ```
 
 Порядок — порядок принятия записей состоянием (`Map` сохраняет порядок
-вставки). Отдельной сортировки не вводится.
+вставки). Отдельной сортировки не вводится. Контрактом этот порядок не
+является: порядок применения исполнений несёт `appliedVersion` записи.
 
 ### Почему хранимых индексов нет
 

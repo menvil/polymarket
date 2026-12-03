@@ -110,9 +110,12 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  * 2. расхождение не CONFIRMED → отложено NOT_CONFIRMED (класс — решение
  *    matcher-а, план его не пересматривает)
  * 3. экономика исполнений (всё или ничего):
- *    резервы портфеля сняты → откаты (revertFill, от последнего применённого)
- *    → импорт подтверждённых (резерв ровно под исполнение + applyFill) →
- *    заполнение локальных живых заявок (Order.applyFill) → проверка кандидата
+ *    допуск (collateral и активы подтверждены, заявка исполнения не
+ *    конфликтна и известна) → резервы портфеля сняты → откаты (revertFill,
+ *    в обратном порядке appliedVersion) → импорт подтверждённых только в
+ *    конец истории инструмента (иначе FIFO_NOT_PROVABLE; резерв ровно под
+ *    исполнение + applyFill) → заполнение локальных живых заявок
+ *    (Order.applyFill) → проверка кандидата
  * 4. заявки: импорт внешних (Order.rehydrate с фактами площадки),
  *    переходы статуса без денег (accept / cancel / expire)
  * 5. резервы сторон: подтверждённые → из openOrders; иначе — локальные минус
@@ -131,7 +134,11 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  * - не уменьшает и не увеличивает позицию без исполнения, которое это
  *   объясняет (неизвестный провенанс — следующий этап);
  * - не отменяет заявку, которой нет среди открытых (`NEEDS_ORDER_LOOKUP`);
- * - не откатывает `CONFIRMED` и не переписывает конфликтующие факты.
+ * - не откатывает `CONFIRMED` и не переписывает конфликтующие факты;
+ * - не меняет заявку, идентичность которой конфликтует с площадкой;
+ * - не вставляет исполнение «задним числом» под уже применённую историю
+ *   инструмента — повтора истории (replay) план не строит;
+ * - не берёт порядок из позиции элемента во входном массиве.
  *
  * @example
  * ```typescript
@@ -187,13 +194,6 @@ interface ScopeAsset {
   readonly expectedReserved: Quantity;
 }
 
-/** Локальная запись исполнения и её порядок применения. */
-interface LocalFill {
-  readonly record: AccountFillRecord;
-  /** Позиция в `snapshot.fills` — порядок первого принятия */
-  readonly order: number;
-}
-
 /** Вход планирования, разложенный по ключам. */
 interface PlanContext {
   readonly input: AccountStateMatchInput;
@@ -204,7 +204,9 @@ interface PlanContext {
   /** Состояние заявки на площадке: `openOrders` и ответы `getOrderState` */
   readonly venueOrders: ReadonlyMap<string, AuthoritativeOrderState>;
   readonly venueFills: ReadonlyMap<string, Fill>;
-  readonly localFills: ReadonlyMap<string, LocalFill>;
+  readonly localFills: ReadonlyMap<string, AccountFillRecord>;
+  /** Заявки, идентичность которых matcher назвал конфликтной (`CONFLICT`) */
+  readonly conflictingOrders: ReadonlySet<string>;
   readonly scopeAssets: ReadonlyMap<string, ScopeAsset>;
   readonly collateralTotal?: CollateralTotalMismatch;
   readonly collateralReserved?: CollateralReservedMismatch;
@@ -279,7 +281,10 @@ function planContext(input: AccountStateMatchInput, comparison: AccountStateComp
     localOrders: new Map(input.local.orders.map((record) => [String(record.order.id), record.order])),
     venueOrders,
     venueFills: new Map(input.venue.recentFills.map(({ fill }) => [String(fill.id), fill])),
-    localFills: new Map(input.local.fills.map((record, index) => [String(record.fill.id), { record, order: index }])),
+    localFills: new Map(input.local.fills.map((record) => [String(record.fill.id), record])),
+    conflictingOrders: new Set(
+      orderMismatches.filter((mismatch) => mismatch.classification === 'CONFLICT').map((mismatch) => String(mismatch.orderId)),
+    ),
     scopeAssets,
     ...(collateralTotal === undefined ? {} : { collateralTotal }),
     ...(collateralReserved === undefined ? {} : { collateralReserved }),
@@ -412,7 +417,7 @@ function draftPlan(ctx: PlanContext, mode: DraftMode): Result<Draft, AccountStat
     if (mismatch.kind !== 'VENUE_CONFIRMED' || decisions.isDecided(mismatch)) continue;
     const local = ctx.localFills.get(String(mismatch.fillId));
     if (local === undefined) continue;
-    confirmed.push(local.record.fill);
+    confirmed.push(local.fill);
     decisions.resolve(mismatch);
   }
 
@@ -473,7 +478,7 @@ type Economics =
 /** Состав пакета экономики. */
 interface EconomicsPackage {
   readonly imports: readonly { readonly mismatch: FillMismatch; readonly fill: Fill }[];
-  readonly reverts: readonly { readonly mismatch: FillMismatch; readonly local: LocalFill }[];
+  readonly reverts: readonly { readonly mismatch: FillMismatch; readonly record: AccountFillRecord }[];
   /** Все расхождения, которые пакет исправляет или откладывает вместе */
   readonly mismatches: readonly AccountMismatch[];
   /** Активы исполнений пакета, по строке актива */
@@ -494,7 +499,7 @@ interface EconomicsPackage {
  */
 function economicsPackage(ctx: PlanContext): EconomicsPackage {
   const imports: { mismatch: FillMismatch; fill: Fill }[] = [];
-  const reverts: { mismatch: FillMismatch; local: LocalFill }[] = [];
+  const reverts: { mismatch: FillMismatch; record: AccountFillRecord }[] = [];
   for (const mismatch of ctx.fillMismatches) {
     if (mismatch.classification !== 'CONFIRMED') continue;
     const key = String(mismatch.fillId);
@@ -502,14 +507,14 @@ function economicsPackage(ctx: PlanContext): EconomicsPackage {
       const fill = ctx.venueFills.get(key);
       if (fill !== undefined) imports.push({ mismatch, fill });
     } else if (mismatch.kind === 'VENUE_FAILED') {
-      const local = ctx.localFills.get(key);
-      if (local !== undefined) reverts.push({ mismatch, local });
+      const record = ctx.localFills.get(key);
+      if (record !== undefined) reverts.push({ mismatch, record });
     }
   }
 
   const assets = new Set<string>([
     ...imports.map(({ fill }) => assetIdToString(fill.tokenId)),
-    ...reverts.map(({ local }) => assetIdToString(local.record.fill.tokenId)),
+    ...reverts.map(({ record }) => assetIdToString(record.fill.tokenId)),
   ]);
   const orderIds = new Set(imports.map(({ fill }) => String(fill.orderId)));
   const mismatches: AccountMismatch[] = [...imports.map(({ mismatch }) => mismatch), ...reverts.map(({ mismatch }) => mismatch)];
@@ -554,6 +559,9 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  * полный collateral       нет расхождения или CONFIRMED
  * актив каждого           в scope; нет расхождения количества или CONFIRMED
  * исполнения
+ * заявка исполнения      matcher не назвал её идентичность конфликтной
+ *                         (IDENTITY_CONFLICT): такую заявку план не меняет и
+ *                         её цене резерв не считает
  * исполнение локальной    состояние заявки на площадке известно (openOrders
  * живой заявки            или ответ getOrderState)
  * ```
@@ -561,9 +569,13 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  * ### Применение
  *
  * ```text
- * откаты      от последнего применённого к первому: Portfolio.revertFill
- *             (позиция до исполнения — из записи; доказывается повтором)
- * импорт      по времени исполнения, затем FillId:
+ * откаты      в обратном порядке применения (appliedVersion записи, по
+ *             убыванию): Portfolio.revertFill (позиция до исполнения — из
+ *             записи; доказывается повтором). Две записи одной версии —
+ *             порядок неизвестен → REVERT_NOT_PROVABLE
+ * импорт      по времени исполнения, одного момента — BUY раньше SELL,
+ *             затем FillId; только поверх истории, которая не позже
+ *             исполнения (см. «FIFO» ниже):
  *             BUY  reserveForOrder(номинал) → applyFill(reservedNotional = номинал)
  *             SELL reserveTokens(size)      → applyFill
  *             локальная живая заявка: accept (если PENDING) → Order.applyFill;
@@ -574,6 +586,34 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  * живого контура: деньги и токены исполнения проходят через одну экономику
  * агрегата, а не через отдельную «бухгалтерию импорта». Итоговые резервы
  * выставляются потом целиком.
+ *
+ * Порядок откатов берётся из записи, а не из индекса массива `snapshot.fills`:
+ * иначе перестановка тех же фактов меняла бы результат. Ни `FillId`, ни
+ * время площадки этот порядок не задают — события могли быть получены и
+ * применены не в порядке времени сделок.
+ *
+ * ### FIFO: импорт только в конец истории инструмента
+ *
+ * Импорт применяет исполнение к ТЕКУЩЕЙ позиции. Это верно, только если
+ * после исполнения по этому инструменту ничего не применялось: иначе более
+ * поздние продажи уже закрыли лоты по FIFO без него, и вставка «задним
+ * числом» даёт тот же баланс и то же количество, но другие лоты,
+ * себестоимость и realized PnL — проверка кандидата этого не видит.
+ *
+ * ```text
+ * T1 BUY 10 @ 0.80   есть        история:  5 @ 0.20 + 10 @ 0.60 = 7.00, PnL +4.50
+ * T2 BUY 10 @ 0.20   пропущено   импорт:  10 @ 0.20 +  5 @ 0.60 = 5.00, PnL +2.50
+ * T3 BUY 10 @ 0.60   есть
+ * T4 SELL 15 @ 0.90  есть
+ * ```
+ *
+ * Поэтому импорт допускается, только если ни одна применённая запись того же
+ * актива (кроме откатываемых этим пакетом и `REVERTED`) и ни одно изменение
+ * текущей позиции (`Position.updatedAt`, — история без записей) не лежит в
+ * истории после исполнения (правило сделок одного момента — в
+ * {@link laterHistory}); иначе пакет откладывается `FIFO_NOT_PROVABLE`.
+ * Повтора истории план не строит, поэтому и доказуемые частные случаи
+ * (после пропущенной покупки были только покупки) пока откладываются.
  *
  * ### Проверка кандидата
  *
@@ -607,31 +647,58 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
     }
   }
   for (const { fill } of pkg.imports) {
-    const order = ctx.localOrders.get(String(fill.orderId));
-    if (order !== undefined && OPEN_ORDER_STATUSES.has(order.status) && !ctx.venueOrders.has(String(order.id))) {
+    const key = String(fill.orderId);
+    // Класс заявки — решение matcher-а: конфликтную заявку не заполняем и её
+    // локальной цене резерв не считаем.
+    if (ctx.conflictingOrders.has(key)) {
+      return block('ORDER_CONFLICT', `fill ${fill.id} belongs to order ${key} whose identity conflicts with the venue`);
+    }
+    const order = ctx.localOrders.get(key);
+    if (order !== undefined && OPEN_ORDER_STATUSES.has(order.status) && !ctx.venueOrders.has(key)) {
       return block('ORDER_STATE_UNKNOWN', `fill ${fill.id} belongs to live order ${order.id} the venue did not report`);
     }
   }
 
-  // Откаты: от последнего применённого — так позиция каждого следующего
+  // Откаты: в обратном порядке применения — так позиция каждого следующего
   // отката снова совпадает с той, что была сразу после его исполнения.
+  // FillId — только чтобы текст отказа при равных версиях не зависел от входа.
   let portfolio = released;
-  const reverts = [...pkg.reverts].sort((left, right) => right.local.order - left.local.order);
-  for (const { local } of reverts) {
-    const reverted = portfolio.revertFill(local.record.fill, local.record.positionBefore);
+  const reverts = [...pkg.reverts].sort(
+    (left, right) =>
+      right.record.appliedVersion - left.record.appliedVersion || byString(String(left.record.fill.id), String(right.record.fill.id)),
+  );
+  for (const [index, { record }] of reverts.entries()) {
+    const previous = reverts[index - 1]?.record;
+    if (previous !== undefined && previous.appliedVersion === record.appliedVersion) {
+      return block(
+        'REVERT_NOT_PROVABLE',
+        `fills ${previous.fill.id} and ${record.fill.id} share applied version ${record.appliedVersion}: their application order is unknown`,
+      );
+    }
+  }
+  for (const { record } of reverts) {
+    const reverted = portfolio.revertFill(record.fill, record.positionBefore);
     if (!reverted.ok) return block('REVERT_NOT_PROVABLE', reverted.error.message);
     portfolio = reverted.value;
   }
+  const reverting = new Set(reverts.map(({ record }) => String(record.fill.id)));
 
   // Импорт.
   const orders = new Map<string, Order>();
   let collateralConsumed = MoneyService.create(0, ctx.currency);
   if (!collateralConsumed.ok) return arithmetic(ctx, 'zero collateral', collateralConsumed.error);
   const tokensConsumed = new Map<InstrumentId, Quantity>();
+  // Одного момента — сначала покупки: продажа берёт самые старые лоты, а лот
+  // того же момента могла взять, только если покупка была раньше неё.
   const imports = [...pkg.imports].sort(
-    (left, right) => left.fill.timestamp.toNumber() - right.fill.timestamp.toNumber() || byString(String(left.fill.id), String(right.fill.id)),
+    (left, right) =>
+      left.fill.timestamp.toNumber() - right.fill.timestamp.toNumber() ||
+      sideRank(left.fill) - sideRank(right.fill) ||
+      byString(String(left.fill.id), String(right.fill.id)),
   );
   for (const { fill } of imports) {
+    const preceded = laterHistory(ctx, portfolio, fill, reverting);
+    if (preceded !== undefined) return block('FIFO_NOT_PROVABLE', preceded);
     const applied = applyImportedFill(ctx, portfolio, fill);
     if (!applied.ok) return block('DOMAIN_REJECTED', applied.error);
     portfolio = applied.value;
@@ -712,12 +779,114 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
     kind: 'APPLIED',
     portfolio,
     imported: imports.map(({ fill }) => fill),
-    reverted: reverts.map(({ local }) => local.record),
+    reverted: reverts.map(({ record }) => record),
     orders,
     collateralConsumed: collateralConsumed.value,
     tokensConsumed,
     mismatches: pkg.mismatches,
   });
+}
+
+/**
+ * Есть ли у инструмента исполнения уже применённая история позже него.
+ *
+ * @param ctx - Контекст планирования
+ * @param portfolio - Портфель кандидата (после откатов и предыдущих импортов)
+ * @param fill - Импортируемое исполнение
+ * @param reverting - `FillId` исполнений, которые этот пакет откатывает
+ * @returns Пояснение, почему FIFO после импорта не доказать, либо
+ *   `undefined`, если исполнение ложится в конец истории инструмента
+ * @throws Не бросает
+ *
+ * @remarks
+ * Два источника истории:
+ *
+ * ```text
+ * записи снимка      применённые (APPLIED/CONFIRMED) исполнения того же
+ *                    актива, кроме откатываемых этим пакетом, позже
+ *                    импортируемого (правило времени — ниже)
+ * текущая позиция    Position.updatedAt строго позже — изменение, которого
+ *                    нет в записях (портфель инициализации или прежней
+ *                    коррекции)
+ * ```
+ *
+ * ### Сделки одного момента
+ *
+ * Время площадки — секунды (`match_time`), и порядок сделок одного момента
+ * фактами не задан. Решает, меняет ли он лоты:
+ *
+ * ```text
+ * импорт   запись того же момента   позже?
+ * BUY      SELL                     да: продажа могла закрыть лот этого
+ *                                   момента, и какой именно — FIFO
+ *                                   между лотами одного момента не скажет
+ * BUY      BUY                      нет: набор лотов тот же
+ * SELL     любая                    нет: продажа закрывает самые старые
+ *                                   лоты, а лот того же момента могла взять,
+ *                                   только если покупка была раньше неё
+ * ```
+ *
+ * Пример первой строки: локально A BUY 10 @ 0.5 и S SELL 5 @ 0.9 в момент T,
+ * пропущен B BUY 10 @ 0.2 в тот же T. Импорт дал бы лоты 5 @ 0.5 + 10 @ 0.2,
+ * а порядок B, A, S — 5 @ 0.2 + 10 @ 0.5; оба согласуются с фактами.
+ *
+ * Из нескольких поздних записей в пояснение попадает самая поздняя (при
+ * равном времени — меньший `FillId`), чтобы текст не зависел от порядка входа.
+ *
+ * @example
+ * ```typescript
+ * const preceded = laterHistory(ctx, portfolio, fill, reverting);
+ * if (preceded !== undefined) return block('FIFO_NOT_PROVABLE', preceded);
+ * ```
+ */
+function laterHistory(ctx: PlanContext, portfolio: Portfolio, fill: Fill, reverting: ReadonlySet<string>): string | undefined {
+  const asset = assetIdToString(fill.tokenId);
+  let latest: AccountFillRecord | undefined;
+  for (const record of ctx.local.fills) {
+    if (record.status === 'REVERTED' || reverting.has(String(record.fill.id))) continue;
+    if (assetIdToString(record.fill.tokenId) !== asset || !isLaterHistory(record.fill, fill)) continue;
+    const later =
+      latest === undefined ||
+      record.fill.timestamp.isAfter(latest.fill.timestamp) ||
+      (record.fill.timestamp.equals(latest.fill.timestamp) && byString(String(record.fill.id), String(latest.fill.id)) < 0);
+    if (later) latest = record;
+  }
+  if (latest !== undefined) {
+    return (
+      `fill ${fill.id} at ${fill.timestamp.toISO()} precedes fill ${latest.fill.id} at ${latest.fill.timestamp.toISO()} ` +
+      `already applied to ${asset}: FIFO lots after it cannot be proven without replaying history`
+    );
+  }
+
+  const instrumentId = assetIdToInstrumentId(fill.tokenId);
+  const position = instrumentId === undefined ? undefined : portfolio.getPosition(instrumentId);
+  if (position !== undefined && position.updatedAt.isAfter(fill.timestamp)) {
+    return (
+      `fill ${fill.id} at ${fill.timestamp.toISO()} precedes the last change of position ${position.id} ` +
+      `at ${position.updatedAt.toISO()}: FIFO lots after it cannot be proven without replaying history`
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Лежит ли применённое исполнение в истории ПОСЛЕ импортируемого.
+ *
+ * @param applied - Уже применённое исполнение того же актива
+ * @param imported - Импортируемое исполнение
+ * @returns `true`, если `applied` строго позже либо это продажа того же
+ *   момента, а импорт — покупка (см. {@link laterHistory})
+ * @throws Не бросает
+ *
+ * @example
+ * ```typescript
+ * isLaterHistory(sellAtT, buyAtT);  // true — порядок одного момента меняет лоты
+ * isLaterHistory(buyAtT, sellAtT);  // false
+ * ```
+ */
+function isLaterHistory(applied: Fill, imported: Fill): boolean {
+  if (applied.timestamp.isAfter(imported.timestamp)) return true;
+  return applied.timestamp.equals(imported.timestamp) && imported.side === 'BUY' && applied.side === 'SELL';
 }
 
 /**
@@ -1149,6 +1318,16 @@ function arithmetic(ctx: PlanContext, what: string, error: unknown): Result<neve
       error,
     ),
   );
+}
+
+/**
+ * Порядок сторон внутри одного момента: покупка раньше продажи.
+ *
+ * @param fill - Исполнение
+ * @returns `0` для BUY, `1` для SELL
+ */
+function sideRank(fill: Fill): number {
+  return fill.side === 'BUY' ? 0 : 1;
 }
 
 /** Сравнение строк для канонического порядка. */

@@ -51,7 +51,9 @@ export function afterFill(start: Portfolio, fill: Fill): Portfolio {
  *
  * @param start - Портфель до первого исполнения
  * @param fills - Исполнения по порядку применения и их статус на нашей оси
- * @returns Итоговый портфель и записи (позиция до исполнения — как в `AccountHotState`)
+ * @returns Итоговый портфель и записи (позиция до исполнения и версия
+ *   применения — как в `AccountHotState`: версия 1 — инициализация, каждое
+ *   исполнение — следующая мутация)
  */
 export function history(
   start: Portfolio,
@@ -59,10 +61,10 @@ export function history(
 ): { readonly portfolio: Portfolio; readonly records: AccountFillRecord[] } {
   let current = start;
   const records: AccountFillRecord[] = [];
-  for (const { fill, status } of fills) {
+  for (const [index, { fill, status }] of fills.entries()) {
     const positionBefore = current.getPosition(instrumentOf(fill.tokenId));
     current = afterFill(current, fill);
-    records.push({ ...record(fill, status), ...(positionBefore === undefined ? {} : { positionBefore }) });
+    records.push({ ...record(fill, status, index + 2), ...(positionBefore === undefined ? {} : { positionBefore }) });
   }
   return { portfolio: current, records };
 }

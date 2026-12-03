@@ -1,10 +1,12 @@
 /**
- * FIFO-провенанс исполнения: позиция до применения в записи.
+ * Провенанс исполнения: позиция до применения и версия применения в записи.
  *
  * @remarks
- * Без неё откат SELL не восстановит закрытые лоты: из позиции ПОСЛЕ продажи
- * полностью закрытых лотов уже не видно. Записывается из собственного
- * портфеля аккаунта при принятии `TRADING_ACCOUNT_FILL_APPLIED`.
+ * Без позиции до исполнения откат SELL не восстановит закрытые лоты: из
+ * позиции ПОСЛЕ продажи полностью закрытых лотов уже не видно. Без версии
+ * применения несколько откатов не упорядочить: индекс в массиве снимка
+ * контрактом не является. Оба значения записываются из собственного
+ * состояния аккаунта при принятии `TRADING_ACCOUNT_FILL_APPLIED`.
  */
 import { describe, expect, it } from '@jest/globals';
 import { assetIdToInstrumentId, type InstrumentId } from '@polymarket/ids';
@@ -72,5 +74,96 @@ describe('FILL_APPLIED записывает позицию до исполнен
     const record = accountOf(view, accountId).getFill(buy.id);
     expect(record?.status).toBe('CONFIRMED');
     expect(record?.positionBefore).toBe(held);
+  });
+});
+
+describe('запись хранит версию аккаунта, на которой исполнение применено', () => {
+  it('каждое FILL_APPLIED — следующая версия; venue-ось, подтверждение и откат её не меняют', async () => {
+    const { bus, view, events } = buildRuntime();
+    const accountId = walletAccount();
+    events.observeAt(1_000);
+    await publishOk(bus, events.initialized({ accountId, portfolio: portfolio({ accountId }) }));
+
+    const first = makeFill({ id: 'fill-1', accountId, tokenId: UP_TOKEN, size: 10 });
+    const second = makeFill({ id: 'fill-2', accountId, tokenId: UP_TOKEN, size: 5 });
+    events.observeAt(2_000);
+    await publishOk(bus, events.fillApplied({ fill: first, portfolio: portfolio({ accountId, available: 9_000 }) }));
+    const afterFirst = accountOf(view, accountId).version;
+    events.observeAt(3_000);
+    await publishOk(bus, events.fillApplied({ fill: second, portfolio: portfolio({ accountId, available: 8_000 }) }));
+    const afterSecond = accountOf(view, accountId).version;
+
+    expect(accountOf(view, accountId).getFill(first.id)?.appliedVersion).toBe(afterFirst);
+    expect(accountOf(view, accountId).getFill(second.id)?.appliedVersion).toBe(afterSecond);
+    expect(afterSecond).toBe(afterFirst + 1);
+
+    events.observeAt(4_000);
+    await publishOk(bus, events.fillVenueStatus({ fill: first, venueStatus: 'MINED' }));
+    events.observeAt(5_000);
+    await publishOk(bus, events.fillConfirmed({ fill: first }));
+    events.observeAt(6_000);
+    await publishOk(bus, events.fillReverted({ fill: second, portfolio: portfolio({ accountId, available: 9_000 }), reason: 'test' }));
+
+    const account = accountOf(view, accountId);
+    expect(account.getFill(first.id)?.venueStatus).toBe('MINED');
+    expect(account.getFill(first.id)?.status).toBe('CONFIRMED');
+    expect(account.getFill(first.id)?.appliedVersion).toBe(afterFirst);
+    expect(account.getFill(second.id)?.status).toBe('REVERTED');
+    expect(account.getFill(second.id)?.appliedVersion).toBe(afterSecond);
+    expect(account.version).toBe(afterSecond + 3);
+  });
+
+  it('коррекция сохраняет версию применения: APPLIED → CONFIRMED и APPLIED → REVERTED', async () => {
+    const { bus, view, events } = buildRuntime();
+    const accountId = walletAccount();
+    events.observeAt(1_000);
+    await publishOk(bus, events.initialized({ accountId, portfolio: portfolio({ accountId }) }));
+
+    const kept = makeFill({ id: 'fill-kept', accountId, tokenId: UP_TOKEN, size: 10 });
+    const failed = makeFill({ id: 'fill-failed', accountId, tokenId: DOWN_TOKEN, size: 5 });
+    events.observeAt(2_000);
+    await publishOk(bus, events.fillApplied({ fill: kept, portfolio: portfolio({ accountId, available: 9_000 }) }));
+    const keptVersion = accountOf(view, accountId).version;
+    events.observeAt(3_000);
+    await publishOk(bus, events.fillApplied({ fill: failed, portfolio: portfolio({ accountId, available: 8_000 }) }));
+    const failedVersion = accountOf(view, accountId).version;
+
+    events.observeAt(4_000);
+    await publishOk(
+      bus,
+      events.reconciled({
+        accountId,
+        expectedAccountVersion: failedVersion,
+        portfolio: portfolio({ accountId, available: 9_000 }),
+        fills: [kept],
+        revertedFills: [{ fill: failed, reason: 'venue reported the trade FAILED' }],
+      }),
+    );
+
+    const account = accountOf(view, accountId);
+    expect(account.version).toBe(failedVersion + 1);
+    expect(account.getFill(kept.id)?.status).toBe('CONFIRMED');
+    expect(account.getFill(kept.id)?.appliedVersion).toBe(keptVersion);
+    expect(account.getFill(failed.id)?.status).toBe('REVERTED');
+    expect(account.getFill(failed.id)?.appliedVersion).toBe(failedVersion);
+  });
+
+  it('исполнение, впервые принятое коррекцией, получает версию этой коррекции', async () => {
+    const { bus, view, events } = buildRuntime();
+    const accountId = walletAccount();
+    events.observeAt(1_000);
+    await publishOk(bus, events.initialized({ accountId, portfolio: portfolio({ accountId }) }));
+    const before = accountOf(view, accountId).version;
+
+    const missed = makeFill({ id: 'fill-missed', accountId, tokenId: UP_TOKEN, size: 10 });
+    events.observeAt(2_000);
+    await publishOk(
+      bus,
+      events.reconciled({ accountId, expectedAccountVersion: before, portfolio: portfolio({ accountId, available: 9_000 }), fills: [missed] }),
+    );
+
+    const account = accountOf(view, accountId);
+    expect(account.version).toBe(before + 1);
+    expect(account.getFill(missed.id)?.appliedVersion).toBe(before + 1);
   });
 });

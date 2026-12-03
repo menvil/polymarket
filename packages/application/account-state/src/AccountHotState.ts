@@ -344,7 +344,9 @@ class AccountRuntimeState implements AccountRuntimeStateView {
    * мутация, а не двадцать.
    *
    * Запись по ключу, уже присутствующему в `Map`, сохраняет его позицию: порядок
-   * перечисления остаётся порядком ПЕРВОГО принятия записи.
+   * перечисления остаётся порядком ПЕРВОГО принятия записи. Контрактом этот
+   * порядок не является — порядок применения исполнений несёт сама запись
+   * ({@link AccountFillRecord.appliedVersion}).
    */
   public commit(mutation: PendingMutation, at: Timestamp): void {
     if (mutation.portfolio !== undefined) {
@@ -566,7 +568,10 @@ export class AccountHotState implements AccountHotStateView {
    *
    * Запись получает {@link AccountFillRecord.positionBefore} — позицию
    * инструмента из текущего портфеля аккаунта до этой мутации: по ней
-   * сверка позже сможет точно откатить исполнение.
+   * сверка позже сможет точно откатить исполнение, — и
+   * {@link AccountFillRecord.appliedVersion} — версию аккаунта, которую
+   * производит эта мутация: по ней сверка откатывает несколько исполнений
+   * в обратном порядке применения.
    *
    * @example
    * ```typescript
@@ -598,7 +603,16 @@ export class AccountHotState implements AccountHotStateView {
       {
         portfolio,
         ...(order === undefined ? {} : { orders: [order] }),
-        fills: [{ fill, status: 'APPLIED', appliedAt: at, ...(positionBefore === undefined ? {} : { positionBefore }) }],
+        fills: [
+          {
+            fill,
+            status: 'APPLIED',
+            appliedAt: at,
+            // commit() увеличивает версию ровно на единицу: это версия этой мутации.
+            appliedVersion: account.version + 1,
+            ...(positionBefore === undefined ? {} : { positionBefore }),
+          },
+        ],
       },
       at,
     );
@@ -850,10 +864,13 @@ export class AccountHotState implements AccountHotStateView {
    * Order      нет локально → вставить; та же идентичность и состояние → no-op;
    *            та же идентичность, другое состояние → заменить;
    *            другая идентичность под тем же OrderId → Err
-   * Fill       нет локально → CONFIRMED (appliedAt = confirmedAt = at);
-   *            APPLIED → CONFIRMED (appliedAt сохраняется); CONFIRMED → no-op;
+   * Fill       нет локально → CONFIRMED (appliedAt = confirmedAt = at,
+   *            appliedVersion = версия этой коррекции);
+   *            APPLIED → CONFIRMED (appliedAt и appliedVersion сохраняются);
+   *            CONFIRMED → no-op;
    *            REVERTED → Err; другой факт под тем же FillId → Err
-   * Revert     APPLIED → REVERTED (revertedAt = at, revertReason из коррекции);
+   * Revert     APPLIED → REVERTED (revertedAt = at, revertReason из коррекции,
+   *            appliedVersion сохраняется);
    *            REVERTED → no-op; CONFIRMED → Err; нет локально → Err;
    *            тот же FillId в обоих списках → Err
    * ```
@@ -1166,8 +1183,9 @@ function prepareReconciledOrders(
  * что сделка на площадке финальна, — на нашей оси это подтверждение:
  *
  * ```text
- * нет локально   → { status: CONFIRMED, appliedAt: at, confirmedAt: at }
- * APPLIED        → CONFIRMED, appliedAt исходный, confirmedAt = at
+ * нет локально   → { status: CONFIRMED, appliedAt: at, confirmedAt: at,
+ *                    appliedVersion: версия этой коррекции }
+ * APPLIED        → CONFIRMED, appliedAt и appliedVersion исходные, confirmedAt = at
  * CONFIRMED      → no-op
  * REVERTED       → AccountFillTransitionError (REVERTED → CONFIRMED)
  * ```
@@ -1200,7 +1218,8 @@ function prepareReconciledFills(
     if (stored === undefined) {
       // Промежуточного APPLIED нет: экономика уже внутри портфеля коррекции,
       // и симулировать для неё живой жизненный цикл незачем.
-      changed.push({ fill, status: 'CONFIRMED', appliedAt: at, confirmedAt: at });
+      // Версия — та, которую произведёт commit() этой коррекции.
+      changed.push({ fill, status: 'CONFIRMED', appliedAt: at, appliedVersion: account.version + 1, confirmedAt: at });
       continue;
     }
 
@@ -1219,7 +1238,7 @@ function prepareReconciledFills(
           new AccountFillTransitionError(venueId, accountId, fill.id, stored.status, 'CONFIRMED'),
         );
       case 'ACCEPT':
-        // `...stored` переносит appliedAt, провенанс и venue-ось как есть.
+        // `...stored` переносит appliedAt, appliedVersion, провенанс и venue-ось как есть.
         changed.push({ ...stored, status: 'CONFIRMED', confirmedAt: at });
         break;
     }

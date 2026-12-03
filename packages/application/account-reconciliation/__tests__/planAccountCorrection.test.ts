@@ -614,6 +614,60 @@ describe('учёт: провенанс, двойной эффект, завис�
     expect(money(correction.portfolio)).toEqual({ available: '100', reserved: '0', up: '0', upReserved: '0' });
   });
 
+  it('24. порядок откатов — из appliedVersion: ни индекс записи, ни время площадки, ни FillId его не задают', () => {
+    // Применено: b0 (T0) → b (T1, v3) → c (T3, v4) → a (T2, v5): событие a
+    // пришло позже c. Откатывать — a, c, b. По времени (c первым) и по FillId
+    // в любую сторону порядок неверен, и повтор отката бы не совпал.
+    const b0 = fill({ id: 'b0', price: '0.5', size: '10', at: T0 });
+    const b = fill({ id: 'b', price: '0.4', size: '10', at: T1 });
+    const c = fill({ id: 'c', price: '0.6', size: '5', at: T3 });
+    const a = fill({ id: 'a', price: '0.3', size: '4', at: T2 });
+    const local = history(cash('100'), [
+      { fill: b0, status: 'CONFIRMED' },
+      { fill: b, status: 'APPLIED' },
+      { fill: c, status: 'APPLIED' },
+      { fill: a, status: 'APPLIED' },
+    ]);
+    const venueState = venue({
+      collateral: '95',
+      balances: [[UP, '10'], [DOWN, '0']],
+      fills: [venueFill(a, 'FAILED'), venueFill(b, 'FAILED'), venueFill(c, 'FAILED')],
+    });
+    const given = plan(input(snapshot({ portfolio: local.portfolio, fills: local.records }), venueState));
+    const permuted = plan(input(snapshot({ portfolio: local.portfolio, fills: [...local.records].reverse() }), venueState));
+
+    for (const result of [given, permuted]) {
+      const correction = correctionOf(result);
+      expect(correction.revertedFills.map(({ fill: item }) => String(item.id))).toEqual(['a', 'b', 'c']);
+      expect(money(correction.portfolio)).toEqual({ available: '95', reserved: '0', up: '10', upReserved: '0' });
+      expect(result.deferred).toEqual([]);
+    }
+  });
+
+  it('24. две откатываемые записи одной версии применения: порядок неизвестен → отказ, а не угаданный порядок', () => {
+    // b1 применено раньше a2. При равных версиях запасной порядок по FillId
+    // (a2, b1) случайно верен — без явного отказа план откатил бы по догадке.
+    const b1 = fill({ id: 'b1', price: '0.4', size: '10', at: T0 });
+    const a2 = fill({ id: 'a2', price: '0.6', size: '5', at: T1 });
+    const local = history(cash('100'), [
+      { fill: b1, status: 'APPLIED' },
+      { fill: a2, status: 'APPLIED' },
+    ]);
+    const tied = local.records.map((item) => ({ ...item, appliedVersion: 3 }));
+    const result = plan(
+      input(snapshot({ portfolio: local.portfolio, fills: tied }), venue({ collateral: '100', fills: [venueFill(b1, 'FAILED'), venueFill(a2, 'FAILED')] })),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:REVERT_NOT_PROVABLE',
+      'ASSET_QUANTITY:UP:REVERT_NOT_PROVABLE',
+      'FILL:a2:REVERT_NOT_PROVABLE',
+      'FILL:b1:REVERT_NOT_PROVABLE',
+    ]);
+    expect(result.deferred[0]?.detail).toBe('fills a2 and b1 share applied version 3: their application order is unknown');
+  });
+
   it('резерв не помещается в деньги кандидата → план без экономики и резервов: изменения без денег безопасны всегда', () => {
     // Локально 10, на площадке 100 (необъяснённый депозит) и внешняя BUY на 50.
     const result = plan(
@@ -716,6 +770,242 @@ describe('учёт: провенанс, двойной эффект, завис�
   });
 });
 
+describe('история инструмента и идентичность заявки', () => {
+  it('исторический BUY под уже применённой продажей: FIFO не доказать → экономика отложена, а не вставлена в текущую позицию', () => {
+    // Пример ревью (здесь T0…T3): BUY 10 @ 0.80, BUY 10 @ 0.20 (пропущено),
+    // BUY 10 @ 0.60, SELL 15 @ 0.90. История: 5 @ 0.20 + 10 @ 0.60 = 7.00.
+    // Импорт в текущую позицию дал бы 10 @ 0.20 + 5 @ 0.60 = 5.00 — при тех
+    // же деньгах и количестве.
+    const b1 = fill({ id: 'b1', price: '0.8', size: '10', at: T0 });
+    const b2 = fill({ id: 'b2', price: '0.2', size: '10', at: T1 });
+    const b3 = fill({ id: 'b3', price: '0.6', size: '10', at: T2 });
+    const s4 = fill({ id: 's4', side: 'SELL', price: '0.9', size: '15', at: T3 });
+    const local = history(cash('100'), [
+      { fill: b1, status: 'CONFIRMED' },
+      { fill: b3, status: 'CONFIRMED' },
+      { fill: s4, status: 'CONFIRMED' },
+    ]);
+    expect(money(local.portfolio)).toEqual({ available: '99.5', reserved: '0', up: '5', upReserved: '0' });
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records }),
+        venue({ collateral: '97.5', balances: [[UP, '15'], [DOWN, '0']], fills: [venueFill(b2, 'CONFIRMED')] }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:FIFO_NOT_PROVABLE',
+      'ASSET_QUANTITY:UP:FIFO_NOT_PROVABLE',
+      'FILL:b2:FIFO_NOT_PROVABLE',
+    ]);
+    expect(result.deferred[0]?.detail).toContain('precedes fill s4');
+  });
+
+  it('исторический SELL под уже применённой покупкой: закрытие и новое открытие позиции импортом не восстановить', () => {
+    // T0 BUY 10, T1 SELL 10 (пропущено — позиция закрыта), T2 BUY 10 (новая позиция).
+    // Импорт в текущую позицию оставил бы её открытой с T0.
+    const b0 = fill({ id: 'b0', price: '0.5', size: '10', at: T0 });
+    const s1 = fill({ id: 's1', side: 'SELL', price: '0.8', size: '10', at: T1 });
+    const b2 = fill({ id: 'b2', price: '0.6', size: '10', at: T2 });
+    const local = history(cash('100'), [
+      { fill: b0, status: 'CONFIRMED' },
+      { fill: b2, status: 'CONFIRMED' },
+    ]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records }),
+        venue({ collateral: '97', balances: [[UP, '10'], [DOWN, '0']], fills: [venueFill(s1, 'CONFIRMED')] }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:FIFO_NOT_PROVABLE',
+      'ASSET_QUANTITY:UP:FIFO_NOT_PROVABLE',
+      'FILL:s1:FIFO_NOT_PROVABLE',
+    ]);
+    expect(result.deferred[0]?.detail).toContain('precedes fill b2');
+  });
+
+  it('история без записей (позиция инициализации) тоже держит импорт: последнее изменение позиции позже исполнения', () => {
+    const b1 = fill({ id: 'b1', price: '0.8', size: '10', at: T0 });
+    const b2 = fill({ id: 'b2', price: '0.2', size: '10', at: T1 });
+    const b3 = fill({ id: 'b3', price: '0.6', size: '10', at: T2 });
+    const local = history(cash('100'), [
+      { fill: b1, status: 'CONFIRMED' },
+      { fill: b3, status: 'CONFIRMED' },
+    ]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio }),
+        venue({ collateral: '84', balances: [[UP, '30'], [DOWN, '0']], fills: [venueFill(b2, 'CONFIRMED')] }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toContain('FILL:b2:FIFO_NOT_PROVABLE');
+    expect(result.deferred.find((item) => item.reason === 'FIFO_NOT_PROVABLE')?.detail).toContain('precedes the last change of position');
+  });
+
+  it('позиция закрыта и удалена: историю после пропущенной покупки видят только записи', () => {
+    // BUY 10 @ 0.80, BUY 10 @ 0.20 (пропущено), BUY 10 @ 0.60, SELL 20 @ 0.90 —
+    // локально позиция закрыта. История: остаток 10 @ 0.60; импорт открыл бы
+    // новую позицию 10 @ 0.20.
+    const b0 = fill({ id: 'b0', price: '0.8', size: '10', at: T0 });
+    const b1 = fill({ id: 'b1', price: '0.2', size: '10', at: T1 });
+    const b2 = fill({ id: 'b2', price: '0.6', size: '10', at: T2 });
+    const s3 = fill({ id: 's3', side: 'SELL', price: '0.9', size: '20', at: T3 });
+    const local = history(cash('100'), [
+      { fill: b0, status: 'CONFIRMED' },
+      { fill: b2, status: 'CONFIRMED' },
+      { fill: s3, status: 'CONFIRMED' },
+    ]);
+    expect(local.portfolio.getPosition(instrumentOf(UP))).toBeUndefined();
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records }),
+        venue({ collateral: '102', balances: [[UP, '10'], [DOWN, '0']], fills: [venueFill(b1, 'CONFIRMED')] }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toContain('FILL:b1:FIFO_NOT_PROVABLE');
+    expect(result.deferred.find((item) => item.reason === 'FIFO_NOT_PROVABLE')?.detail).toContain('precedes fill s3');
+  });
+
+  it('пропущенная покупка того же момента, что локальная продажа, не импортируется: какой лот закрыт — не доказать', () => {
+    // В момент T: A BUY 10 @ 0.5 и S SELL 5 @ 0.9 есть, B BUY 10 @ 0.2 пропущено.
+    // Импорт дал бы 5 @ 0.5 + 10 @ 0.2; порядок B, A, S — 5 @ 0.2 + 10 @ 0.5.
+    const a = fill({ id: 'a', price: '0.5', size: '10', at: T1 });
+    const sell = fill({ id: 's', side: 'SELL', price: '0.9', size: '5', at: T1 });
+    const b = fill({ id: 'b', price: '0.2', size: '10', at: T1 });
+    const local = history(cash('100'), [
+      { fill: a, status: 'CONFIRMED' },
+      { fill: sell, status: 'CONFIRMED' },
+    ]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records }),
+        venue({ collateral: '97.5', balances: [[UP, '15'], [DOWN, '0']], fills: [venueFill(b, 'CONFIRMED')] }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toContain('FILL:b:FIFO_NOT_PROVABLE');
+    expect(result.deferred.find((item) => item.reason === 'FIFO_NOT_PROVABLE')?.detail).toContain('precedes fill s');
+  });
+
+  it('пропущенные покупка и продажа одного момента: покупка раньше — продажа берёт её лот, а не отказывает', () => {
+    const sell = fill({ id: 'a-sell', side: 'SELL', price: '0.8', size: '5', at: T1 });
+    const buy = fill({ id: 'b-buy', price: '0.5', size: '10', at: T1 });
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: cash('100') }),
+        venue({ collateral: '99', balances: [[UP, '5'], [DOWN, '0']], fills: [venueFill(sell, 'CONFIRMED'), venueFill(buy, 'CONFIRMED')] }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(correction.fills.map((item) => String(item.id))).toEqual(['a-sell', 'b-buy']);
+    expect(money(correction.portfolio)).toEqual({ available: '99', reserved: '0', up: '5', upReserved: '0' });
+    expect(result.deferred).toEqual([]);
+  });
+
+  it('откатанная (REVERTED) поздняя запись историей не считается', () => {
+    const b0 = fill({ id: 'b0', price: '0.5', size: '10', at: T0 });
+    const b1 = fill({ id: 'b1', price: '0.2', size: '10', at: T1 });
+    const x = fill({ id: 'x', price: '0.6', size: '5', at: T2 });
+    const base = history(cash('100'), [{ fill: b0, status: 'CONFIRMED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: base.portfolio, fills: [...base.records, record(x, 'REVERTED', 3)] }),
+        venue({ collateral: '93', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(b1, 'CONFIRMED')] }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(correction.fills.map((item) => String(item.id))).toEqual(['b1']);
+    expect(money(correction.portfolio)).toEqual({ available: '93', reserved: '0', up: '20', upReserved: '0' });
+    expect(result.deferred).toEqual([]);
+  });
+
+  it('исполнение того же момента, что последняя локальная запись, импортируется: равное время — не «позже»', () => {
+    const b1 = fill({ id: 'b1', price: '0.8', size: '10', at: T1 });
+    const b2 = fill({ id: 'b2', price: '0.2', size: '10', at: T1 });
+    const local = history(cash('100'), [{ fill: b1, status: 'CONFIRMED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records }),
+        venue({ collateral: '90', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(b2, 'CONFIRMED')] }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(correction.fills.map((item) => String(item.id))).toEqual(['b2']);
+    expect(money(correction.portfolio)).toEqual({ available: '90', reserved: '0', up: '20', upReserved: '0' });
+    expect(result.deferred).toEqual([]);
+  });
+
+  it('позднее исполнение, которое этот же пакет откатывает, историей не считается: откат, затем импорт', () => {
+    const b1 = fill({ id: 'b1', price: '0.4', size: '10', at: T0 });
+    const b2 = fill({ id: 'b2', price: '0.2', size: '10', at: T1 });
+    const b3 = fill({ id: 'b3', price: '0.6', size: '5', at: T2 });
+    const local = history(cash('100'), [
+      { fill: b1, status: 'CONFIRMED' },
+      { fill: b3, status: 'APPLIED' },
+    ]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records }),
+        venue({ collateral: '94', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(b2, 'CONFIRMED'), venueFill(b3, 'FAILED')] }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(correction.revertedFills.map(({ fill: item }) => String(item.id))).toEqual(['b3']);
+    expect(correction.fills.map((item) => String(item.id))).toEqual(['b2']);
+    expect(money(correction.portfolio)).toEqual({ available: '94', reserved: '0', up: '20', upReserved: '0' });
+    expect(result.deferred).toEqual([]);
+  });
+
+  it('исполнение заявки с конфликтом идентичности не применяется: заявка не меняется, резерв по её локальной цене не считается', () => {
+    // Локально A: 0.50 × 40; на площадке A: 0.40 × 40, исполнено 10.
+    const a = { id: 'a', price: '0.5', size: '40' };
+    const f1 = fill({ id: 'f1', orderId: 'a', price: '0.4', size: '10', at: T1 });
+    const local = snapshot({ portfolio: reserved(cash('100'), '20'), orders: [localOrder(a)] });
+
+    const result = plan(
+      input(
+        local,
+        venue({
+          collateral: '96',
+          balances: [[UP, '10'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'a', price: '0.4', size: '40', filled: '10' })],
+          fills: [venueFill(f1, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual(expect.arrayContaining(['ORDER:a:NOT_CONFIRMED', 'FILL:f1:ORDER_CONFLICT']));
+    expect(result.deferred.find((item) => item.reason === 'ORDER_CONFLICT')?.detail).toBe(
+      'fill f1 belongs to order a whose identity conflicts with the venue',
+    );
+    const conflict = result.comparison.mismatches.find((item) => item.subject === 'ORDER');
+    expect(conflict?.subject === 'ORDER' && conflict.kind).toBe('IDENTITY_CONFLICT');
+  });
+});
+
 describe('детерминизм и неизменность входа', () => {
   /** Вход с исполнением, заявкой, внешней заявкой и откатом. */
   function richInput(order: 'given' | 'reversed'): AccountStateMatchInput {
@@ -730,7 +1020,7 @@ describe('детерминизм и неизменность входа', () => 
     const openOrders = [venueOpenOrder({ id: 'ext-1', price: '0.2', size: '10' }), venueOpenOrder({ id: 'ext-2', price: '0.3', size: '10' })];
     const flip = <T>(items: readonly T[]): T[] => (order === 'given' ? [...items] : [...items].reverse());
     return input(
-      snapshot({ portfolio: local.portfolio, fills: local.records }),
+      snapshot({ portfolio: local.portfolio, fills: flip(local.records) }),
       venue({ collateral: '95', balances: flip([[UP, '4'], [DOWN, '10']] as const), openOrders: flip(openOrders), fills: flip(fills) }),
     );
   }
