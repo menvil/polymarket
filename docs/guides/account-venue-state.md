@@ -15,7 +15,9 @@ Target production-граница `IAccountVenueStateSource`, scope
 >
 > - сделано — authoritative venue state boundary;
 > - сделано — `PolymarketAccountVenueStateSource`;
-> - следующий MR — state matcher + atomic correction planner;
+> - сделано — state matcher `matchAccountState` (диагностика без коррекции,
+>   `docs/guides/account-state-matcher.md`);
+> - следующий MR — atomic correction planner (`CorrectionPlan`);
 > - затем — runtime wiring `STARTUP` / `PERIODIC` / `RECONNECT`.
 
 ## Главный принцип: сходимость к текущему состоянию площадки

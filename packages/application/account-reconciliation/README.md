@@ -244,7 +244,8 @@ Production-реализация порта — `PolymarketAccountVenueStateSourc
 сделано       canonical collateral Polymarket — pUSD, отдельная валюта
 сделано       семантика балансов CLOB: balance — полное владение (с тем,
               что под открытыми заявками); заявки привязаны к кошельку
-следующий MR  state matcher + atomic correction planner;
+сделано       state matcher: matchAccountState — диагностика без коррекции
+следующий MR  atomic correction planner (CorrectionPlan);
               уход от transitional-модели authoritative-Portfolio
 затем         runtime wiring: STARTUP / PERIODIC / RECONNECT
 ```
@@ -258,8 +259,9 @@ CLOSED  ✓ REST/WS FillId
         ✓ pUSD vs canonical collateral representation (pUSD — своя валюта)
         ✓ CLOB balance semantics: total, не available; без двойного учёта
 DECIDED   CLOB API — authoritative-источник; on-chain проверки нет
+CLOSED  ✓ окно «сделок в полёте» (MATCHED → MINED) — IN_FLIGHT в matcher-е
 OPEN    - live vendor status/API verification
-        - окно «сделок в полёте» (MATCHED → MINED) — правило matcher-а
+        - правило округления резерва BUY площадкой (matcher: UNDETERMINED)
 ```
 
 Решение «CLOB API — первичный источник» снимает прежний пункт «CLOB refreshed
@@ -519,7 +521,7 @@ Polymarket token balance          ≠  локальный TokenBalance.available
 Polymarket order                  ≠  canonical локальная идентичность Order
 ```
 
-### Резервации — наша бухгалтерия (описание; не реализовано)
+### Резервации — наша бухгалтерия (выводит `matchAccountState`)
 
 Площадка не источник наших `available`/`reserved` — это локальная форма
 представления. Разделение выводится из authoritative открытых заявок:
@@ -650,6 +652,9 @@ getOrderState(A)
 Пропущенные события и исполнения — удобный способ сохранить provenance, но
 не единственный источник коррекции. Порядок:
 
+Шаги 2 и 5 уже выполняет `matchAccountState` (см. «Сравнение» ниже) — как
+диагностику, без применения.
+
 ```text
 1. получить authoritative состояние площадки в пределах scope
 2. сравнить: collateral, балансы активов scope, открытые заявки,
@@ -726,6 +731,45 @@ local:   Position = 10
 venue:   asset balance = 7, recentFills без SELL −3
 будущая сверка: текущий инвентарь → 7; provenance −3 неизвестна (PARTIAL)
 ```
+
+## Сравнение: `matchAccountState`
+
+Чистая синхронная функция: локальный снимок + один проход площадки →
+`AccountStateComparison`. Ничего не исправляет, не публикует и не
+запрашивает. Полное описание, правила и примеры —
+`docs/guides/account-state-matcher.md`.
+
+```typescript
+const local = captureAccountSnapshot(account);           // синхронно, ДО запросов
+const venue = await source.getAccountState(venueId, accountId, scope);
+if (!venue.ok) return venue;
+const comparison = matchAccountState({ local, venue: venue.value, scope, collateralDecimals: 6 });
+```
+
+| класс | что из него следует |
+| --- | --- |
+| `CONFIRMED` | факт площадки авторитетен — кандидат для будущего `CorrectionPlan` |
+| `IN_FLIGHT` | разницу точно дают нефинальные исполнения — не исправлять |
+| `NEEDS_ORDER_LOOKUP` | локально живой заявки нет среди открытых — нужен `getOrderState` |
+| `NEEDS_FRESH_PASS` | разница не объяснена, неатомарный проход мог её создать |
+| `CONFLICT` | неизменяемые факты расходятся (идентичность заявки, факт исполнения, финальность) |
+| `UNDETERMINED` | правило сравнения неизвестно (округление резерва BUY) |
+
+`matches: true` значит «выполненные проверки расхождений не нашли», а не
+«всё совпадает»: активы вне scope (и `unverifiedAssets`) не сравниваются.
+Резерв подтверждается только наблюдениями самого прохода: ответы
+`getOrderState` объясняют заявку, но в резерв не входят
+(`lookedUpOrders` → `NEEDS_FRESH_PASS`), а резерв больше полного баланса или
+со спорной заявкой (`contestedOrders`) не подтверждается и при совпадении.
+Равные числа — не согласие: если локальный резерв сложен из заявки A, а резерв
+прохода — из заявки B, расхождение резерва есть (BUY и SELL одинаково).
+
+`captureAccountSnapshot` (`@polymarket/account-state`, реэкспорт здесь)
+фиксирует версию, портфель, заявки и исполнения одним синхронным участком:
+живой `AccountRuntimeStateView` меняется, пока проход ждёт площадку.
+
+`AccountReconciler` matcher пока не вызывает: transitional-путь работает без
+изменений до `CorrectionPlan`.
 
 ## Один проход: `AccountReconciler`
 
@@ -887,7 +931,8 @@ coordinator.health().get(venueId, accountId).status; // 'READY' | 'UNHEALTHY' | 
 | реализовано | не реализовано |
 | --- | --- |
 | узкий canonical-порт `IAccountReconciliationSource` (transitional) | Polymarket REST-адаптер, SDK, DTO |
-| target-граница `IAccountVenueStateSource` + `AccountVenueStateScope` + `Authoritative*State` (только типы) | её реализация, построение scope в runtime, чтение свежего хвоста сделок, state matcher, correction planner, импорт внешних заявок, откат исполнений, пересчёт резерваций, модель неатрибутированного инвентаря, accounting health |
+| target-граница `IAccountVenueStateSource` + `AccountVenueStateScope` + `Authoritative*State` (только типы) | построение scope в runtime, correction planner, импорт внешних заявок, откат исполнений, пересчёт резерваций, модель неатрибутированного инвентаря, accounting health |
+| state matcher `matchAccountState` + `captureAccountSnapshot` — диагностика без коррекции | вызов matcher-а из reconciler-а / координатора, политика свежего прохода, правило округления резерва BUY |
 | `AccountReconciler` — один проход | таймеры, cron, production-каденция |
 | событие `TRADING_ACCOUNT_RECONCILED` с CAS | startup/runtime wiring, CLI |
 | атомарная коррекция в `AccountStateProjector` / `AccountHotState` | private WebSocket reconciliation |
@@ -906,6 +951,7 @@ coordinator.health().get(venueId, accountId).status; // 'READY' | 'UNHEALTHY' | 
 | `publish.test.ts` | классификация исходов `publishConfirmed()` на stub-шине (обычный `publish()` в ней бросает): переполнение, исключение, critical-ошибка чужого события (другого типа и чужой `TRADING_ACCOUNT_RECONCILED` по `messageId`), конфликт по классу |
 | `confirmedDelivery.test.ts` | настоящая шина: A держит drain — B не резолвится и не `READY` до обработки своей коррекции; конфликт A не достаётся B; упавший чужой backlog — коррекция B не встаёт в очередь и не применяется позже; отказ другого события после B в том же drain — исход B успешен |
 | `venueState.types.test.ts` | compile-time контракт target-границы: состояние — ровно `collateralBalance`/`assetBalances`/`openOrders`/`recentFills` (`positions`, `fills`, `available` не компилируются), `Portfolio` — не состояние площадки; scope — ровно `marketIds`/`assets`, лимита исполнений нет, `CURRENCY` запрещён, `getAccountState` принимает scope; fake-источник: `scope [YES, NO]` → `[{ YES, 5 }, { NO, 0 }]` — ноль явно, актив вне scope не возвращается, collateral и `openOrders` от scope не зависят, `recentFills` только на рынках scope; SELL вне scope видна в `openOrders` без баланса своего актива, пока вызывающий не расширит scope; баланс — ровно `asset`/`quantity`, без `lots`; outcome-актив — `OUTCOME_TOKEN`/`POLYMARKET_CTF_TOKEN` (состав закреплён); в `openOrders` только `OPEN`/`PARTIALLY_FILLED`, а `getOrderState` отдаёт полный статус; фикстура заявки согласована с инвариантами; `PENDING` не authoritative; заявка валидна без локальных полей; без `tradeStatus`, голый `Fill` и `Fill[]` не компилируются; нет оси происхождения, заявка и исполнение неизвестного инициатора валидны; у порта ровно `getAccountState`/`getOrderState`, операции ошибки = методы порта |
+| `matchAccountState.test.ts` | правила сравнения collateral, резервов, активов, заявок и исполнений; сделки в полёте (объяснимые и нет, с комиссией); `provenance: UNKNOWN`; округление → `UNDETERMINED`; отказы входа; детерминизм при повторе и перестановке; вход не мутируется — см. `docs/guides/account-state-matcher.md` |
 | `boundary.test.ts` | нет зависимостей на infrastructure; закрытый список импортов; контракт состояния площадки зависит только от ids/value-objects/order/fill/result; нет `@polymarket/client`/`@polymarket/bindings`/`@polymarket/clob-client`/`@polymarket/order-utils`, HTTP-библиотек, путей `infrastructure`/`apps/pnl`/`legacy-bot`; нет часов, таймеров, `JSON.stringify`, HTTP |
 
 `FakeAccountReconciliationSource` (`__tests__/helpers/`) задаёт данные по
