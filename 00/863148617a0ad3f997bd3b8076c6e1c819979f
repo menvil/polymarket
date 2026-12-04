@@ -1,0 +1,48 @@
+packages/application/account-reconciliation/src/planAccountCorrection.ts
+  s_229ddb4e5aa529::t_098af9b661c2b6 1051-1053
+  s_229ddb4e5aa529::t_291f187161e388 977-983,985-989,1064,1134
+  s_229ddb4e5aa529::t_a18b09f187db37 920-947,953-954,957-959,962,968-970,976,984,998-1027,1040-1050,1054-1057,1062-1063,1065-1121
+  s_229ddb4e5aa529::t_18968bf3b46cc2 841-842,849-850,853-855
+  s_229ddb4e5aa529::t_ad1644d5420927 629,948-952,955-956,963-967,971-975
+  s_229ddb4e5aa529::t_544ac28598a976 116-117,142-143,581-582,622-628,630-632
+  s_229ddb4e5aa529::t_40b1c7abf85605 715,719-726
+  s_229ddb4e5aa529::t_df296a1b61ef41 1028-1039
+  s_229ddb4e5aa529::t_803c5ac03c0270 1135-1136
+  s_229ddb4e5aa529::t_0aca2067a4eb81 1058-1061
+  s_229ddb4e5aa529::t_88e9bed4adb390 960-961,990-997
+packages/application/account-reconciliation/__tests__/planAccountCorrection.test.ts
+  s_229ddb4e5aa529::t_7fcc2deb042a57 951,953,959,965,969-990
+  s_229ddb4e5aa529::t_5057534d1c7e91 1059,1114-1131,1347,1393-1406,1408-1412,1414-1416
+  s_229ddb4e5aa529::t_5e9455138e2926 1096-1113,1132-1148
+  s_229ddb4e5aa529::t_377d789a3b2b01 1276,1278-1282
+  s_229ddb4e5aa529::t_68e62d4fd22d77 506-508,510,516-523
+  s_229ddb4e5aa529::t_8fe9acfbc5baa5 1183-1237
+  s_229ddb4e5aa529::t_0f2d817a4d6eea 1044-1058,1060-1095,1149-1182,1238-1275,1277,1283-1346,1348-1392,1407,1413,1417-1419
+packages/application/account-reconciliation/README.md
+  s_229ddb4e5aa529::t_ad1644d5420927 818-823
+  s_229ddb4e5aa529::t_ae203329f91c4c 817
+docs/guides/account-correction-plan.md
+  s_229ddb4e5aa529::t_cd597d981b4082 63-64,220-226,228-234,239-240,249-252,255-258,260-267,269-275,277,484,488-489,546-549,555
+  s_229ddb4e5aa529::t_712539b03abf4f 531
+  s_229ddb4e5aa529::t_ad1644d5420927 227,253-254,259,268,375,485-487
+  s_229ddb4e5aa529::t_cc554edae50d69 276,279-295,490-503,550-554
+packages/application/account-reconciliation/src/accountCorrectionPlan.ts
+  s_229ddb4e5aa529::t_ad1644d5420927 47-49
+  s_229ddb4e5aa529::t_188f923dee7efd 45-46
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "00863148617a0ad3f997bd3b8076c6e1c819979f",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
