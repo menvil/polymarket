@@ -113,7 +113,8 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  *    допуск (collateral и активы подтверждены, заявка исполнения не
  *    конфликтна и известна) → резервы портфеля сняты → откаты (revertFill,
  *    в обратном порядке appliedVersion) → импорт подтверждённых только в
- *    конец истории инструмента (иначе FIFO_NOT_PROVABLE; резерв ровно под
+ *    конец истории инструмента и только если порядок сделок одного момента
+ *    не меняет учёт (иначе FIFO_NOT_PROVABLE; резерв ровно под
  *    исполнение + applyFill) → заполнение локальных живых заявок
  *    (Order.applyFill) → проверка кандидата
  * 4. заявки: импорт внешних (Order.rehydrate с фактами площадки),
@@ -138,6 +139,8 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  * - не меняет заявку, идентичность которой конфликтует с площадкой;
  * - не вставляет исполнение «задним числом» под уже применённую историю
  *   инструмента — повтора истории (replay) план не строит;
+ * - не выбирает порядок сделок одного момента, если от него зависит учёт
+ *   (`FillId` — не время сделки);
  * - не берёт порядок из позиции элемента во входном массиве.
  *
  * @example
@@ -575,7 +578,8 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  *             порядок неизвестен → REVERT_NOT_PROVABLE
  * импорт      по времени исполнения, одного момента — BUY раньше SELL,
  *             затем FillId; только поверх истории, которая не позже
- *             исполнения (см. «FIFO» ниже):
+ *             исполнения, и только если порядок внутри момента не меняет
+ *             учёт (см. «FIFO» ниже):
  *             BUY  reserveForOrder(номинал) → applyFill(reservedNotional = номинал)
  *             SELL reserveTokens(size)      → applyFill
  *             локальная живая заявка: accept (если PENDING) → Order.applyFill;
@@ -614,6 +618,18 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  * {@link laterHistory}); иначе пакет откладывается `FIFO_NOT_PROVABLE`.
  * Повтора истории план не строит, поэтому и доказуемые частные случаи
  * (после пропущенной покупки были только покупки) пока откладываются.
+ *
+ * Порядок сделок ОДНОГО момента (время площадки — секунды) фактами не задан,
+ * а свой порядок импорта (BUY раньше SELL, затем `FillId`) проверка кандидата
+ * не опровергнет: деньги и количество от него не зависят. Поэтому момент с
+ * импортом допускается, только если любой допустимый порядок даёт тот же
+ * учёт ({@link momentOrderMatters}):
+ *
+ * ```text
+ * $100; BUY 10 @ 0.80, BUY 10 @ 0.20, SELL 10 @ 0.90 в момент T
+ * 0.80 раньше   $99, 10 токенов, PnL +1, остаток 10 @ 0.20
+ * 0.20 раньше   $99, 10 токенов, PnL +7, остаток 10 @ 0.80
+ * ```
  *
  * ### Проверка кандидата
  *
@@ -696,9 +712,18 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
       sideRank(left.fill) - sideRank(right.fill) ||
       byString(String(left.fill.id), String(right.fill.id)),
   );
+  const checkedMoments = new Set<string>();
   for (const { fill } of imports) {
     const preceded = laterHistory(ctx, portfolio, fill, reverting);
     if (preceded !== undefined) return block('FIFO_NOT_PROVABLE', preceded);
+    // Момент проверяется один раз, перед первым его импортом: портфель ещё
+    // без сделок этого момента, и количество до него выводится из записей.
+    const moment = `${assetIdToString(fill.tokenId)}@${fill.timestamp.toNumber()}`;
+    if (!checkedMoments.has(moment)) {
+      checkedMoments.add(moment);
+      const unordered = momentOrderMatters(ctx, portfolio, fill, imports, reverting);
+      if (unordered !== undefined) return block('FIFO_NOT_PROVABLE', unordered);
+    }
     const applied = applyImportedFill(ctx, portfolio, fill);
     if (!applied.ok) return block('DOMAIN_REJECTED', applied.error);
     portfolio = applied.value;
@@ -813,18 +838,21 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
  * ### Сделки одного момента
  *
  * Время площадки — секунды (`match_time`), и порядок сделок одного момента
- * фактами не задан. Решает, меняет ли он лоты:
+ * фактами не задан. Здесь решается только, считать ли запись того же момента
+ * историей ПОСЛЕ импорта:
  *
  * ```text
  * импорт   запись того же момента   позже?
  * BUY      SELL                     да: продажа могла закрыть лот этого
  *                                   момента, и какой именно — FIFO
  *                                   между лотами одного момента не скажет
- * BUY      BUY                      нет: набор лотов тот же
- * SELL     любая                    нет: продажа закрывает самые старые
- *                                   лоты, а лот того же момента могла взять,
- *                                   только если покупка была раньше неё
+ * BUY      BUY                      нет
+ * SELL     любая                    нет
  * ```
+ *
+ * Меняет ли учёт порядок внутри момента (очередь лотов разной цены,
+ * закрытие и новое открытие позиции) — отдельная проверка всего момента,
+ * {@link momentOrderMatters}.
  *
  * Пример первой строки: локально A BUY 10 @ 0.5 и S SELL 5 @ 0.9 в момент T,
  * пропущен B BUY 10 @ 0.2 в тот же T. Импорт дал бы лоты 5 @ 0.5 + 10 @ 0.2,
@@ -889,6 +917,208 @@ function isLaterHistory(applied: Fill, imported: Fill): boolean {
   return applied.timestamp.equals(imported.timestamp) && imported.side === 'BUY' && applied.side === 'SELL';
 }
 
+/** Десятичное значение количества — то, что возвращает `Quantity.value()`. */
+type Amount = ReturnType<Quantity['value']>;
+
+/**
+ * Предел различных сумм подмножеств одной стороны момента.
+ *
+ * @remarks
+ * Перебор сумм экспоненциален по числу сделок с разными размерами. Сделок
+ * одного момента одного инструмента на практике единицы; за пределом план не
+ * перебирает дальше, а откладывает пакет — тем же `FIFO_NOT_PROVABLE`.
+ */
+const MAX_MOMENT_SUMS = 4096;
+
+/**
+ * Меняет ли неизвестный порядок сделок одного момента учёт инструмента.
+ *
+ * @param ctx - Контекст планирования
+ * @param portfolio - Портфель кандидата перед первым импортом этого момента
+ * @param fill - Первый импорт момента (актив и время задают момент)
+ * @param imports - Все импорты пакета
+ * @param reverting - `FillId` исполнений, которые этот пакет откатывает
+ * @returns Пояснение, почему порядок момента не доказать, либо `undefined`,
+ *   если любой допустимый порядок даёт тот же учёт
+ * @throws Не бросает
+ *
+ * @remarks
+ * Время площадки — секунды (`match_time`), поэтому порядок сделок одного
+ * момента фактами не задан. Импорт выбирает свой (BUY раньше SELL, затем
+ * `FillId`), и проверка кандидата видит только деньги и количество.
+ * Например, из $100 сделки BUY 10 @ 0.80, BUY 10 @ 0.20, SELL 10 @ 0.90 в
+ * один момент дают $99 и 10 токенов при любом порядке, но realized PnL +1 и
+ * остаток по 0.20 либо +7 и остаток по 0.80 — смотря по тому, чей `FillId`
+ * меньше.
+ *
+ * Участники момента — импорты пакета и живые записи (`APPLIED`/`CONFIRMED`,
+ * кроме откатываемых) того же актива в то же время. Порядок не важен, если
+ * после момента позиции нет, ЛИБО выполнены оба остальных условия:
+ *
+ * ```text
+ * после момента позиции нет    все лоты момента и до него закрыты при любом
+ * (или продано больше, чем     порядке, а закрытая позиция удаляется;
+ * было)                        перепродажу отвергнет сам домен
+ * лоты одного момента          все покупки момента (если среди них есть
+ * взаимозаменяемы              импорт) — одной цены и одной комиссии, а при
+ *                              ненулевой комиссии и одного размера: какой
+ *                              бы лот FIFO ни взял, цена входа та же, а
+ *                              различаться может только деление
+ *                              количества между лотами
+ * позиция не закрывается       ни в каком порядке количество не доходит до
+ * внутри момента               нуля, пока у момента остаются покупки
+ * ```
+ *
+ * Размер при ненулевой комиссии: лот хранит комиссию целиком и после
+ * частичного закрытия (`PositionLot.withQuantity`). Лоты 10 и 5 с комиссией
+ * f каждый и продажа 7 оставляют [3 (f), 5 (f)] или [8 (f)] — от порядка
+ * зависело бы, сколько комиссии хранит позиция.
+ *
+ * Без импортной покупки очередь лотов момента уже принята живым контуром —
+ * в порядке получения событий. Это не время сделок, но и не выбор плана:
+ * импортная продажа берёт тот же префикс этой очереди, где бы между
+ * покупками ни стояла, — ровно то, что дал бы живой контур, получи он
+ * продажу вовремя. Пересматривать уже принятую очередь без повтора истории
+ * план не берётся. Покупки, импортированные прежней коррекцией, в очередь
+ * попали только через эту же проверку.
+ *
+ * Изменение позиции в тот же момент без записи (`Position.updatedAt` равен
+ * моменту, а живых записей момента нет — портфель инициализации или прежней
+ * коррекции) — участник без факта: его не переставить, поэтому такой момент
+ * откладывается сразу.
+ *
+ * Закрытие внутри момента: позиция до момента `Q`, покупки `B`, продажи `S`,
+ * после момента `Q + ΣB − ΣS > 0`. В порядке «покупки B', затем продажи S'
+ * (хотя бы одна)» количество проходит `Q + ΣB' − ΣS'` и остаётся
+ * неотрицательным, поэтому равенство `Q + ΣB' = ΣS'` — допустимый порядок, в
+ * котором позиция закрывается. B' при этом не все покупки (иначе
+ * `ΣS' ≥ Q + ΣB > ΣS`), и оставшиеся открывают позицию заново: другой
+ * идентификатор, начало, открытое количество, realized PnL. Порядок «все
+ * покупки, затем продажи» её не закрывает: учёт зависит от порядка.
+ *
+ * ```text
+ * позиция 10 @ 0.5; в момент T пропущены SELL 10 @ 0.9 и BUY 10 @ 0.2
+ * BUY, SELL   позиция та же: PnL +4, открыто 20, остаток 10 @ 0.2
+ * SELL, BUY   позиция закрыта (+4 ушли с ней), новая: PnL 0, открыто 10
+ * ```
+ *
+ * Пояснение не зависит от порядка входа: участники упорядочены по `FillId`.
+ *
+ * @example
+ * ```typescript
+ * const unordered = momentOrderMatters(ctx, portfolio, fill, imports, reverting);
+ * if (unordered !== undefined) return block('FIFO_NOT_PROVABLE', unordered);
+ * ```
+ */
+function momentOrderMatters(
+  ctx: PlanContext,
+  portfolio: Portfolio,
+  fill: Fill,
+  imports: readonly { readonly fill: Fill }[],
+  reverting: ReadonlySet<string>,
+): string | undefined {
+  const asset = assetIdToString(fill.tokenId);
+  const sameMoment = (other: Fill): boolean => assetIdToString(other.tokenId) === asset && other.timestamp.equals(fill.timestamp);
+  const imported = imports.map((item) => item.fill).filter(sameMoment);
+  const applied = ctx.local.fills
+    .filter((record) => record.status !== 'REVERTED' && !reverting.has(String(record.fill.id)))
+    .map((record) => record.fill)
+    .filter(sameMoment);
+  const members = [...applied, ...imported].sort((left, right) => byString(String(left.id), String(right.id)));
+  const at = fill.timestamp.toISO();
+  const instrumentId = assetIdToInstrumentId(fill.tokenId);
+  const position = instrumentId === undefined ? undefined : portfolio.getPosition(instrumentId);
+  // Позиция менялась в этот же момент, а записи момента нет (портфель
+  // инициализации или прежней коррекции): участник без факта, которого не
+  // переставить и не проверить.
+  if (position !== undefined && applied.length === 0 && position.updatedAt.equals(fill.timestamp)) {
+    return (
+      `fill ${fill.id} shares moment ${at} with an unrecorded change of position ${position.id}: ` +
+      `the order of the moment is unknown`
+    );
+  }
+  if (members.length < 2) return undefined;
+
+  // Количество до момента: текущее без живых записей момента.
+  const before = applied.reduce(
+    (quantity, member) => (member.side === 'BUY' ? quantity.minus(member.size.value()) : quantity.plus(member.size.value())),
+    (position?.quantity ?? Quantity.ZERO).value(),
+  );
+  const after = members.reduce(
+    (quantity, member) => (member.side === 'BUY' ? quantity.plus(member.size.value()) : quantity.minus(member.size.value())),
+    before,
+  );
+  // После момента позиции нет при любом порядке (закрытая удаляется), а
+  // продажу сверх количества отвергнет сам домен — порядок тут не решает.
+  if (after.lte(0)) return undefined;
+
+  const buys = members.filter((member) => member.side === 'BUY');
+  const first = buys[0];
+  if (first !== undefined && imported.some((member) => member.side === 'BUY')) {
+    const other = buys.find(
+      (member) =>
+        !member.price.equals(first.price) || !member.fee.equals(first.fee) || (!first.fee.isZero() && !member.size.equals(first.size)),
+    );
+    if (other !== undefined) {
+      return (
+        `fills ${first.id} and ${other.id} of ${asset} share moment ${at} with lots that are not interchangeable (price, fee, or size under a fee): ` +
+        `the order of their FIFO lots is unknown`
+      );
+    }
+  }
+
+  const sells = members.filter((member) => member.side === 'SELL');
+  if (buys.length === 0 || sells.length === 0) return undefined;
+  const buySums = subsetSums(buys);
+  const sellSums = subsetSums(sells);
+  if (buySums === undefined || sellSums === undefined) {
+    return `too many fills of ${asset} share moment ${at}: whether their order closes the position cannot be checked`;
+  }
+  for (const partial of buySums.values()) {
+    const closing = sellSums.get(before.plus(partial).toString());
+    if (closing !== undefined && !closing.isZero()) {
+      return (
+        `fills of ${asset} at moment ${at} close the position in one order and keep it open in another: ` +
+        `the position history of the moment is unknown`
+      );
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Все различные суммы размеров подмножеств сделок (включая пустое).
+ *
+ * @param fills - Сделки одной стороны момента
+ * @returns Суммы по десятичной строке либо `undefined`, если различных сумм
+ *   больше {@link MAX_MOMENT_SUMS}
+ * @throws Не бросает
+ *
+ * @remarks
+ * Одинаковые размеры дают одинаковые суммы, поэтому множество растёт по
+ * числу РАЗЛИЧНЫХ сумм, а не подмножеств. Ключ — `Decimal.toString()`:
+ * значение без хвостовых нулей, одно на число.
+ *
+ * @example
+ * ```typescript
+ * subsetSums([buy10, buy5]); // суммы 0, 5, 10, 15
+ * ```
+ */
+function subsetSums(fills: readonly Fill[]): ReadonlyMap<string, Amount> | undefined {
+  const zero = Quantity.ZERO.value();
+  let sums = new Map<string, Amount>([[zero.toString(), zero]]);
+  for (const member of fills) {
+    const next = new Map(sums);
+    for (const sum of sums.values()) {
+      const grown = sum.plus(member.size.value());
+      next.set(grown.toString(), grown);
+    }
+    if (next.size > MAX_MOMENT_SUMS) return undefined;
+    sums = next;
+  }
+  return sums;
+}
+
 /**
  * Применяет импортируемое исполнение нормальным путём агрегата.
  *
@@ -901,7 +1131,9 @@ function isLaterHistory(applied: Fill, imported: Fill): boolean {
  * Позиция, которую открывает исполнение, получает идентификатор
  * `position:<FillId>`: локальный суррогатный ключ, которого площадка не
  * знает, выводится детерминированно из открывшего её факта, а не
- * придумывается.
+ * придумывается. Если в моменте несколько покупок, открывшей считается
+ * первая в порядке импорта (наименьший `FillId`): ключ не зависит от порядка
+ * входа, а учёт не зависит от ключа вовсе.
  */
 function applyImportedFill(ctx: PlanContext, portfolio: Portfolio, fill: Fill): Result<Portfolio, string> {
   const instrumentId = assetIdToInstrumentId(fill.tokenId);
