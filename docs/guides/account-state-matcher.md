@@ -5,7 +5,8 @@
 authoritative состояния площадки (`AuthoritativeAccountState`, CLOB API
 Polymarket). Он **ничего не исправляет**: не мутирует `Portfolio`, `Order`
 и `Position`, не публикует события и не ходит в сеть. Результат —
-диагностика для будущего `CorrectionPlan` (#115).
+диагностика, из которой `planAccountCorrection` строит коррекцию (см.
+`docs/guides/account-correction-plan.md`).
 
 ## Проблема
 
@@ -37,7 +38,7 @@ flowchart TD
     A --> M
     M --> R["AccountStateComparison"]
     R --> OK["matches: true — no-op"]
-    R --> C["CONFIRMED — кандидат для CorrectionPlan (#115)"]
+    R --> C["CONFIRMED — кандидат для planAccountCorrection"]
     R --> F["IN_FLIGHT — не исправлять"]
     R --> L["NEEDS_ORDER_LOOKUP — нужен getOrderState"]
     R --> P["NEEDS_FRESH_PASS — нужен свежий проход"]
@@ -58,7 +59,7 @@ flowchart TD
   `Order`, `Fill` и записи состояния неизменяемы, копируются только массивы.
 - **Классы вместо команд.** Результат говорит, ЧТО расходится и насколько
   этому можно доверять, но не КАК исправлять: откат, перестроение позиции и
-  повторы — следующий PR.
+  зависимости изменений решает `planAccountCorrection`.
 - **Повторное использование.** Новых сущностей нет: `Portfolio`, `Balance`,
   `TokenBalance`, `Position`, `Order`, `Fill`, `findFillFactDifference`,
   `Fill.getNetCashFlow()`, `Fill.getSignedQuantity()`, `MoneyService`,
@@ -96,7 +97,7 @@ matchAccountState(input): Result<AccountStateComparison, AccountStateMatchError>
 
 | класс | значит | что делать |
 | --- | --- | --- |
-| `CONFIRMED` | факт площадки авторитетен, одного прохода достаточно | кандидат для `CorrectionPlan` |
+| `CONFIRMED` | факт площадки авторитетен, одного прохода достаточно | кандидат для `planAccountCorrection` |
 | `IN_FLIGHT` | разницу точно дают конкретные нефинальные исполнения | не исправлять |
 | `NEEDS_ORDER_LOOKUP` | локально живой заявки нет среди открытых | `getOrderState`, затем снова matcher |
 | `NEEDS_FRESH_PASS` | разница не объяснена, неатомарный проход мог её создать | свежий проход |
@@ -144,7 +145,7 @@ collateral 100; BUY A 50 @ 0.6 (30) + BUY B 40 @ 0.5 (20)
   открытых заявок прохода неполон. Ответ `CANCELED` подтверждает статус
   самой заявки (`ORDER STATE_DIFFERS CONFIRMED`), но резерв, сложенный из
   наблюдений разных моментов, подтвердит только свежий проход. После того
-  как `CorrectionPlan` исправит заявку, следующий проход сойдётся без
+  как план коррекции исправит заявку, следующий проход сойдётся без
   дополнительных запросов — цикла нет.
 - **Резерв не надёжнее заявок, из которых он выведен.** Если заявка спорна
   (локально исполнено больше, конфликт идентичности, локально `CANCELED`
@@ -338,16 +339,19 @@ if (comparison.value.ordersToLookUp.length > 0) {
 const actionable = comparison.value.mismatches.filter((m) => m.classification === 'CONFIRMED');
 ```
 
-## Что сознательно оставлено следующему PR
+## Что дальше
 
-- `CorrectionPlan` и применение исправлений: откат `FAILED`, импорт внешних
-  заявок и исполнений, пересчёт резервов.
-- Изменение `Portfolio` и FIFO-лотов; модель неатрибутированного инвентаря.
-- Политика свежего прохода (сколько проходов подтверждают
-  `NEEDS_FRESH_PASS`), вызов `getOrderState` координатором.
-- Замена transitional `AccountReconciler`, публикация
-  `TRADING_ACCOUNT_RECONCILED`, runtime wiring (startup/periodic/reconnect).
-- Правило округления резерва BUY площадкой — пока `UNDETERMINED`.
+Применение исправлений — `planAccountCorrection`
+(`docs/guides/account-correction-plan.md`): откат `FAILED`, импорт внешних
+заявок и исполнений, резервы. Matcher при этом не изменился, кроме
+`createdAt` у заявки площадки. Открыто:
+
+- модель неатрибутированного инвентаря;
+- политика свежего прохода (сколько проходов подтверждают
+  `NEEDS_FRESH_PASS`), вызов `getOrderState` координатором;
+- замена transitional `AccountReconciler`, runtime wiring
+  (startup/periodic/reconnect);
+- правило округления резерва BUY площадкой — пока `UNDETERMINED`.
 
 ## Тесты
 

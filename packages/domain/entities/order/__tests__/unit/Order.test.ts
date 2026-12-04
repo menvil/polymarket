@@ -667,13 +667,14 @@ describe('Order', () => {
         }
       });
 
-      it('должен использовать дефолтную причину если не указана', () => {
+      it('без причины причина остаётся пустой, а не выдумывается', () => {
         const order = unwrap(unwrap(createValidOrder()).accept());
         const result = order.cancel();
 
         expect(result.ok).toBe(true);
         if (result.ok) {
-          expect(result.value.reason).toBe('User cancelled');
+          expect(result.value.status).toBe('CANCELED');
+          expect(result.value.reason).toBeUndefined();
         }
       });
 
@@ -743,6 +744,31 @@ describe('Order', () => {
     });
 
     describe('applyFill()', () => {
+      it('неизвестная средняя импортированной заявки остаётся неизвестной: VWAP одного исполнения не выдаётся за VWAP заявки', () => {
+        // Сверка импортирует заявку из состояния площадки: исполнено 30,
+        // цены прошлых исполнений площадка не сообщает.
+        const imported = unwrap(
+          Order.rehydrate({
+            id: ORDER_ID,
+            asset: TEST_ASSET,
+            side: 'BUY',
+            price: OutcomePrice.of(new Decimal('0.65')),
+            size: Quantity.of(new Decimal('100')),
+            status: 'PARTIALLY_FILLED',
+            timestamp: Timestamp.now(),
+            fill: { filledSize: Quantity.of(new Decimal('30')), averagePrice: undefined, fillIds: [] },
+          }),
+        );
+
+        const partial = unwrap(imported.applyFill(createFill({ size: Quantity.of(new Decimal('20')) })));
+        expect(partial.filledSize.value().toNumber()).toBe(50);
+        expect(partial.averagePrice).toBeUndefined();
+
+        const full = unwrap(partial.applyFill(createFill({ id: FILL_ID_2, size: Quantity.of(new Decimal('50')) })));
+        expect(full.status).toBe('FILLED');
+        expect(full.averagePrice).toBeUndefined();
+      });
+
       it('должен перейти OPEN → PARTIALLY_FILLED при частичном заполнении', () => {
         const order = unwrap(unwrap(createValidOrder()).accept());
         const fill = createFill({ size: Quantity.of(new Decimal('30')) });

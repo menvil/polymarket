@@ -63,7 +63,7 @@ import {
   type AuthoritativeOutcomeAssetId,
   type IAccountVenueStateSource,
 } from '../src/index.js';
-import { UP_TOKEN, VENUE, fill, must, portfolio, walletAccount } from './helpers/fixtures.js';
+import { UP_TOKEN, VENUE, fill, must, portfolio, ts, walletAccount } from './helpers/fixtures.js';
 
 /**
  * Точное равенство типов.
@@ -157,6 +157,7 @@ function venueOrder<S extends AuthoritativeOrderStatus>(
     size: qty(10),
     filledSize: qty(filled),
     status,
+    createdAt: ts(1_700_000_000_000),
   };
 }
 
@@ -475,9 +476,10 @@ describe('AuthoritativeOutcomeAssetId: только outcome-активы', () =>
 
 describe('AuthoritativeOrderState: только факты, которыми владеет площадка', () => {
   it('поля — ровно venue-owned; локальные strategyId/decisionId/intentId/timestamp/reason/fillIds не нужны', () => {
+    // createdAt — момент приёма площадкой, а не локальный Order.timestamp.
     const keys: Equal<
       keyof AuthoritativeOrderState,
-      'orderId' | 'asset' | 'side' | 'price' | 'size' | 'filledSize' | 'status'
+      'orderId' | 'asset' | 'side' | 'price' | 'size' | 'filledSize' | 'status' | 'createdAt'
     > = true;
     void keys;
 

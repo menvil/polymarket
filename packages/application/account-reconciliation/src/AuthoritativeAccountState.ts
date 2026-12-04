@@ -86,6 +86,7 @@ import type { AssetId, MarketId, OrderId } from '@polymarket/ids';
 import type { ExecutionMetadata, Fill, TradeStatus } from '@polymarket/fill';
 import type { OrderStatus } from '@polymarket/order';
 import type { Money, OutcomePrice, Quantity, Side } from '@polymarket/value-objects';
+import type { Timestamp } from '@polymarket/timestamp';
 
 /**
  * Outcome-актив состояния площадки — любой вариант `AssetId`, кроме
@@ -181,13 +182,19 @@ export type AuthoritativeOpenOrderStatus = Extract<AuthoritativeOrderStatus, 'OP
  * ```text
  * strategyId, decisionId,  локальное намерение и его автор
  * intentId
- * timestamp                у локальной заявки — момент создания рантаймом,
- *                          у площадки — момент приёма: разные факты
  * reason, metadata         локальное объяснение и служебные данные
  * fillIds                  локальная связь; исполнения площадки — в
  *                          AuthoritativeAccountState.recentFills
  * accountId                состояние уже адресовано паре venueId + accountId
  * ```
+ *
+ * ### `createdAt` — время площадки, а не локальное
+ *
+ * У локальной заявки `Order.timestamp` — момент создания рантаймом, у
+ * площадки `createdAt` — момент приёма. Это разные факты, и matcher их НЕ
+ * сравнивает. Но для заявки, которой локально нет (UI, другой процесс),
+ * другого времени создания не существует: при импорте именно `createdAt`
+ * становится `Order.timestamp`, и выдумывать его не приходится.
  *
  * ### Заявка, которой локально нет, — заявка аккаунта
  *
@@ -216,6 +223,7 @@ export type AuthoritativeOpenOrderStatus = Extract<AuthoritativeOrderStatus, 'OP
  *   size: Quantity.of(new Decimal('5')),
  *   filledSize: Quantity.of(new Decimal('0')),
  *   status: 'OPEN',
+ *   createdAt: Timestamp.of(new Decimal(1_700_000_000_000)),
  * };
  * ```
  */
@@ -234,6 +242,8 @@ export interface AuthoritativeOrderState {
   readonly filledSize: Quantity;
   /** Статус, подтверждаемый площадкой ({@link AuthoritativeOrderStatus}) */
   readonly status: AuthoritativeOrderStatus;
+  /** Момент приёма заявки площадкой (не локальный `Order.timestamp`) */
+  readonly createdAt: Timestamp;
 }
 
 /**

@@ -424,6 +424,11 @@ type OrderFacts = Omit<AuthoritativeOrderState, 'status'>;
  *
  * @param order - Заявка SDK
  * @returns Факты заявки либо отказ
+ *
+ * @remarks
+ * `created_at` (ISO) → `createdAt`: момент приёма заявки площадкой. Битое или
+ * отсутствующее время — отказ: подставить «сейчас» значило бы выдумать время
+ * создания заявки, которую импортирует сверка.
  */
 function parseOrderFacts(order: OpenOrder): Result<OrderFacts, PolymarketAccountStateError> {
   const label = `order ${describe(order.id)}`;
@@ -453,6 +458,13 @@ function parseOrderFacts(order: OpenOrder): Result<OrderFacts, PolymarketAccount
     return Err(new PolymarketAccountStateError(`${label}: size_matched exceeds original_size`));
   }
 
+  // Момент приёма заявки площадкой: для заявки, которой локально нет, это
+  // единственное время её создания. Битое время — отказ, а не «сейчас».
+  const createdAt = typeof order.createdAt === 'string' ? TimestampService.fromISO(order.createdAt) : undefined;
+  if (createdAt === undefined || !createdAt.ok) {
+    return Err(new PolymarketAccountStateError(`${label}: invalid created_at ${describe(order.createdAt)}`));
+  }
+
   return Ok({
     orderId,
     asset: asset.value,
@@ -460,6 +472,7 @@ function parseOrderFacts(order: OpenOrder): Result<OrderFacts, PolymarketAccount
     price: outcomePrice.value,
     size: size.value,
     filledSize: filledSize.value,
+    createdAt: createdAt.value,
   });
 }
 

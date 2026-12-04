@@ -163,10 +163,17 @@ CONFIRMED ↔ FAILED               два исхода одной сделки  
 через ту же шину и тот же проектор:
 
 ```text
-authoritative source → AccountReconciler → TRADING_ACCOUNT_RECONCILED
-                                                   ↓
+снимок + AuthoritativeAccountState → matchAccountState → planAccountCorrection
+                                                              ↓
+                                               TRADING_ACCOUNT_RECONCILED
+                                                              ↓
                                   IEventBus → AccountStateProjector → AccountHotState
 ```
+
+Портфель коррекции — локальный портфель, к которому план применил
+подтверждённые изменения доменными операциями (`Portfolio.applyFill`,
+`Portfolio.revertFill`, резервы). Переходный `AccountReconciler` пока
+публикует то же событие со снимком старого источника.
 
 Два правила, которых нет у живых событий:
 
@@ -182,11 +189,21 @@ batch      весь снимок валидируется целиком → О�
 | --- | --- | --- | --- | --- |
 | `Portfolio` | — | не меняется | заменяется целиком | чужой владелец/площадка → `Err` |
 | `Order` | вставить | no-op | заменить authoritative-заявкой | другая неизменяемая идентичность → `Err` |
-| `Fill` | вставить `CONFIRMED` | `CONFIRMED` → no-op | `APPLIED` → `CONFIRMED` | `REVERTED` или другой факт → `Err` |
+| `Fill` (`fills`) | вставить `CONFIRMED` | `CONFIRMED` → no-op | `APPLIED` → `CONFIRMED` | `REVERTED` или другой факт → `Err` |
+| `Fill` (`revertedFills`) | `Err`: откатывать нечего | `REVERTED` → no-op | `APPLIED` → `REVERTED` | `CONFIRMED`, другой факт, тот же `FillId` в `fills` → `Err` |
 
 Коррекция, ничего не изменившая, — не мутация: версии и `lastMutationAt` не
 трогаются. Venue-ось исполнения (`venueStatus`, `venueStatusAt`) коррекция не
-стирает и не придумывает. Подробности —
+стирает и не придумывает.
+
+**FIFO-провенанс.** При `TRADING_ACCOUNT_FILL_APPLIED` запись исполнения
+получает `positionBefore` — позицию инструмента из текущего портфеля до
+мутации. По ней `Portfolio.revertFill` позже точно откатывает исполнение,
+которое площадка назвала `FAILED`: возвращает закрытые FIFO-лоты с их ценами
+и комиссиями, а не покупает их заново. Там же запись получает
+`appliedVersion` — версию аккаунта этой мутации: по ней сверка откатывает
+несколько исполнений в обратном порядке применения, не опираясь на порядок
+массива. Подробности —
 [`docs/account-state.md`](./docs/account-state.md#authoritative-коррекция).
 
 ## Market-centric read model
@@ -335,16 +352,17 @@ TRADING_ACCOUNT_* post-commit event
 IEventBus → AccountStateProjector
 ```
 
-**Reconciliation path** (authoritative REST) — контракт и ядро уже есть
-(`TRADING_ACCOUNT_RECONCILED`, `@polymarket/account-reconciliation`); впереди
-production-адаптер источника и runtime wiring:
+**Reconciliation path** (authoritative REST) — контракт, адаптер источника,
+matcher и план коррекции уже есть (`@polymarket/account-reconciliation`,
+`@polymarket/polymarket-v2/account`); впереди проход сверки в координаторе и
+runtime wiring:
 
 ```text
 authoritative REST
     ↓
-Polymarket source adapter         ← следующий этап
+PolymarketAccountVenueStateSource
     ↓
-AccountReconciler
+matchAccountState → planAccountCorrection
     ↓
 TRADING_ACCOUNT_RECONCILED
     ↓

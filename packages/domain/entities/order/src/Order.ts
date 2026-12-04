@@ -390,15 +390,20 @@ export class Order {
   /**
    * Отменить заявку
    *
-   * @param reason - Причина отмены (опционально, по умолчанию 'User cancelled')
+   * @param reason - Причина отмены, если она известна
    * @returns `Ok(Order)` в статусе CANCELED или `Err(TradingError)`, если статус
    *   не OPEN/PARTIALLY_FILLED
    * @throws Не бросает исключений — все ошибки возвращаются через Result
    *
    * @remarks
    * Переход: OPEN или PARTIALLY_FILLED → CANCELED
-   * Заявка снята с биржи по инициативе пользователя или риск-системы.
-   * Fill-состояние (filledSize, VWAP, fillIds) сохраняется.
+   * Заявка снята с биржи по инициативе пользователя, риск-системы или самой
+   * площадки. Fill-состояние (filledSize, VWAP, fillIds) сохраняется.
+   *
+   * Причина без аргумента остаётся пустой. Здесь стояло умолчание
+   * `'User cancelled'`, то есть заявке, которую сняла площадка (сверка узнаёт
+   * об отмене из её ответа), приписывалась отмена пользователем — выдуманная
+   * причина вместо неизвестной.
    *
    * @example
    * ```typescript
@@ -413,7 +418,7 @@ export class Order {
         { context: { orderId: this._s.id } },
       ));
     }
-    return Ok(new Order({ ...this._s, status: 'CANCELED', reason: reason ?? 'User cancelled' }));
+    return Ok(new Order({ ...this._s, status: 'CANCELED', ...(reason === undefined ? {} : { reason }) }));
   }
 
   /**
@@ -516,8 +521,10 @@ export class Order {
     const newFill = newFillResult.value;
     const filled = isFull(newFill, this._s.size);
 
-    if (filled && !newFill.averagePrice) {
-      // Should not happen: addFill always sets averagePrice on success
+    // Средней может не быть только у заявки, чья прежняя средняя уже была
+    // неизвестна (импорт сверкой из состояния площадки); у заявки, все
+    // исполнения которой прошли здесь, addFill её всегда вычисляет.
+    if (filled && !newFill.averagePrice && this._s.fill.averagePrice !== undefined) {
       return Err(new TradingError('Internal error: averagePrice missing for fully filled order', {
         context: { orderId: this._s.id, fillId: fill.id },
       }));

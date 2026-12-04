@@ -152,6 +152,8 @@ describe('заявки: статус CLOB + sizeMatched → canonical', () => {
     ['объём NaN', { originalSize: 'NaN' }],
     ['отрицательное исполнение', { sizeMatched: '-1' }],
     ['нечисловой token id', { tokenId: 'yes-token' }],
+    ['битое время создания', { createdAt: 'yesterday' }],
+    ['время создания отсутствует', { createdAt: null }],
   ])('%s → Err', (_label, overrides) => {
     expect(mapPolymarketOrderState(openOrder(overrides)).ok).toBe(false);
   });
@@ -161,11 +163,13 @@ describe('заявки: статус CLOB + sizeMatched → canonical', () => {
     expect(mapped.ok).toBe(true);
     if (!mapped.ok) return;
     expect(Object.keys(mapped.value).sort()).toEqual(
-      ['asset', 'filledSize', 'orderId', 'price', 'side', 'size', 'status'],
+      ['asset', 'createdAt', 'filledSize', 'orderId', 'price', 'side', 'size', 'status'],
     );
     expect(mapped.value.orderId).toBe('0xmanual');
     expect(assetIdToString(mapped.value.asset)).toBe(`POLYMARKET_CTF_TOKEN:${YES_TOKEN_ID}`);
     expect(mapped.value.price.value().toString()).toBe('0.42');
+    // Момент приёма площадкой — из created_at, а не «сейчас».
+    expect(mapped.value.createdAt.toNumber()).toBe(Date.parse('2026-10-01T12:00:00.000Z'));
   });
 
   it('список открытых принимает только LIVE: OPEN и PARTIALLY_FILLED', () => {

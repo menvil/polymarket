@@ -17,8 +17,10 @@ Target production-граница `IAccountVenueStateSource`, scope
 > - сделано — `PolymarketAccountVenueStateSource`;
 > - сделано — state matcher `matchAccountState` (диагностика без коррекции,
 >   `docs/guides/account-state-matcher.md`);
-> - следующий MR — atomic correction planner (`CorrectionPlan`);
-> - затем — runtime wiring `STARTUP` / `PERIODIC` / `RECONNECT`.
+> - сделано — план атомарной коррекции `planAccountCorrection`
+>   (`docs/guides/account-correction-plan.md`);
+> - затем — проход сверки на этом источнике (координатор), runtime wiring
+>   `STARTUP` / `PERIODIC` / `RECONNECT`.
 
 ## Главный принцип: сходимость к текущему состоянию площадки
 
@@ -108,13 +110,16 @@ Transitional-порт текущей сверки `IAccountReconciliationSource`
 | --- | --- | --- |
 | `Balance.available` / `reserved` | нет — резервация наша | выдумать разделение |
 | `Position.lots[]` (FIFO) | нет — это наша provenance | синтетический лот на `size × avgPrice` |
-| `Order.strategyId`, `timestamp`, `reason` | нет | `undefined` → ложный конфликт идентичности |
+| `Order.strategyId`, `reason` | нет | `undefined` → ложный конфликт идентичности |
+| `Order.timestamp` (создание рантаймом) | только момент приёма `created_at` — другой факт | подменить им локальное время |
 | `TokenBalance.available` / `reserved` | нет | выдумать разделение |
 
 Поэтому адаптер отдаёт **только факты**, а локальную бухгалтерию из них
-строит будущий reconciler: резервации — из authoritative открытых заявок,
-инвентарь — из текущих балансов активов, provenance — из настоящих
-исполнений, где они есть.
+строит `planAccountCorrection`: резервации — из authoritative открытых
+заявок, инвентарь — из текущих балансов активов, provenance — из настоящих
+исполнений, где они есть. Момент приёма заявки площадкой (`createdAt`) с
+локальным временем создания не сравнивается; он становится
+`Order.timestamp` только у заявки, которой локально нет.
 
 ## Шаги будущего прохода (Polymarket-адаптер)
 

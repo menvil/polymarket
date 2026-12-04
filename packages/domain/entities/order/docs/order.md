@@ -210,7 +210,7 @@ Order.rehydrate(state)         // из доверенного OrderState, с к�
 ```typescript
 order.accept()                    // PENDING → OPEN
 order.reject('reason')            // PENDING → REJECTED (причина непустая)
-order.cancel('reason?')           // OPEN|PARTIALLY_FILLED → CANCELED (по умолчанию 'User cancelled')
+order.cancel('reason?')           // OPEN|PARTIALLY_FILLED → CANCELED (без аргумента причина пуста)
 order.expire()                    // OPEN|PARTIALLY_FILLED → EXPIRED
 order.applyFill(fill: FillData)   // OPEN|PARTIALLY_FILLED → PARTIALLY_FILLED|FILLED
 order.canAcceptFill(fill: FillData) // boolean (без применения)
@@ -257,6 +257,12 @@ VWAP = (currentSize × currentAvg + newSize × newPrice) / (currentSize + newSiz
 ```
 
 При первом fill: `VWAP = newPrice` (нет предыдущего среднего).
+
+Неизвестная средняя остаётся неизвестной. Заявка, импортированная сверкой из
+состояния площадки, может прийти уже частично исполненной без цен прошлых
+исполнений (`filledSize > 0`, `averagePrice = undefined`). Следующий fill не
+выдаёт свою цену за VWAP всей заявки — средняя остаётся `undefined`, и
+`FILLED` без средней у такой заявки допустим.
 
 ## Инварианты
 

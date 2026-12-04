@@ -203,6 +203,12 @@ USDC`), а не доллары «примерно те же».
 сообщает, и они не угадываются. Ручная заявка без стратегических метаданных
 переводится так же, как наша.
 
+`created_at` (ISO) → `createdAt`: момент приёма заявки площадкой. Битое или
+отсутствующее время — `Err`, а не «сейчас»: для внешней заявки это
+единственное время её создания, и при импорте сверка делает его
+`Order.timestamp`. С локальным временем создания нашей заявки matcher его не
+сравнивает — это разные факты.
+
 `getOrderState(orderId)` — `fetchOrder({ orderId })`:
 
 ```text
@@ -524,8 +530,9 @@ Polymarket physical collateral pUSD → Money(pUSD) → Portfolio.balance → re
 No implicit pUSD ↔ USDC conversion, no 1:1 rate in the domain.
 ```
 
-Вне этого MR: on-chain reader, matcher, `CorrectionPlan`, коррекция
-`Portfolio`, runtime wiring, `TradingContext`.
+Вне адаптера: on-chain reader (не нужен — CLOB API первичен), matcher и
+план коррекции (`@polymarket/account-reconciliation`), runtime wiring,
+`TradingContext`.
 
 ## Проверить live
 
