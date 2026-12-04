@@ -575,7 +575,10 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  * откаты      в обратном порядке применения (appliedVersion записи, по
  *             убыванию): Portfolio.revertFill (позиция до исполнения — из
  *             записи; доказывается повтором). Две записи одной версии —
- *             порядок неизвестен → REVERT_NOT_PROVABLE
+ *             порядок неизвестен → REVERT_NOT_PROVABLE; после записи по
+ *             её активу применялось живое исполнение, которое пакет не
+ *             откатывает, → REVERT_NOT_PROVABLE (см. {@link appliedAfter}:
+ *             повтор не видит закрытия и нового открытия позиции)
  * импорт      по времени исполнения, одного момента — BUY раньше SELL,
  *             затем FillId; только поверх истории, которая не позже
  *             исполнения, и только если порядок внутри момента не меняет
@@ -692,12 +695,16 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
       );
     }
   }
+  const reverting = new Set(reverts.map(({ record }) => String(record.fill.id)));
+  for (const { record } of reverts) {
+    const followed = appliedAfter(ctx, record, reverting);
+    if (followed !== undefined) return block('REVERT_NOT_PROVABLE', followed);
+  }
   for (const { record } of reverts) {
     const reverted = portfolio.revertFill(record.fill, record.positionBefore);
     if (!reverted.ok) return block('REVERT_NOT_PROVABLE', reverted.error.message);
     portfolio = reverted.value;
   }
-  const reverting = new Set(reverts.map(({ record }) => String(record.fill.id)));
 
   // Импорт.
   const orders = new Map<string, Order>();
@@ -810,6 +817,68 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
     tokensConsumed,
     mismatches: pkg.mismatches,
   });
+}
+
+/**
+ * Применялось ли что-то по активу откатываемого исполнения ПОСЛЕ него.
+ *
+ * @param ctx - Контекст планирования
+ * @param record - Откатываемая запись
+ * @param reverting - `FillId` исполнений, которые этот пакет откатывает
+ * @returns Пояснение, почему откат не доказать, либо `undefined`, если
+ *   после записи по её активу живых исполнений не применялось
+ * @throws Не бросает
+ *
+ * @remarks
+ * `Portfolio.revertFill` доказывает откат повтором: исполнение, применённое
+ * к «позиции до», обязано дать текущую позицию. Если исполнение закрыло
+ * позицию, повтор сравнивает лишь «позиции нет» с «позиции нет» — и не видит
+ * истории, которая открыла и снова закрыла позицию после него:
+ *
+ * ```text
+ * BUY a 10 @ 0.5, SELL s 10 @ 0.9 (закрыла), BUY b 10 @ 0.2, SELL c 10 @ 0.8
+ * площадка: s FAILED; без s — a, b, c: остаток 10 @ 0.2, PnL +3, $101
+ * откат s повтором: восстановит 10 @ 0.5, PnL 0, $101 — деньги и
+ *                   количество совпадут, себестоимость нет
+ * ```
+ *
+ * Порядок применения знает запись (`appliedVersion`), поэтому откат
+ * допускается, только если после откатываемой записи по тому же активу не
+ * применялось ни одно живое исполнение (`APPLIED`/`CONFIRMED`; откатываемые
+ * этим же пакетом и `REVERTED` не в счёт — их эффекта в позиции нет или
+ * пакет снимает его раньше). Повтор `revertFill` остаётся второй проверкой:
+ * он ловит изменения позиции без записи, пока позиция открыта. Изменение без
+ * записи, после которого позиции нет, не видит ни одна из двух; без записи
+ * позицию сейчас меняет только портфель инициализации (до всех исполнений)
+ * и старый `AccountReconciler`, у которого нет рабочего источника.
+ *
+ * Из нескольких поздних записей в пояснение попадает самая ранняя по версии
+ * (при равной версии — меньший `FillId`), чтобы текст не зависел от
+ * порядка входа.
+ *
+ * @example
+ * ```typescript
+ * const followed = appliedAfter(ctx, record, reverting);
+ * if (followed !== undefined) return block('REVERT_NOT_PROVABLE', followed);
+ * ```
+ */
+function appliedAfter(ctx: PlanContext, record: AccountFillRecord, reverting: ReadonlySet<string>): string | undefined {
+  const asset = assetIdToString(record.fill.tokenId);
+  let first: AccountFillRecord | undefined;
+  for (const other of ctx.local.fills) {
+    if (other.status === 'REVERTED' || reverting.has(String(other.fill.id))) continue;
+    if (assetIdToString(other.fill.tokenId) !== asset || other.appliedVersion <= record.appliedVersion) continue;
+    const earlier =
+      first === undefined ||
+      other.appliedVersion < first.appliedVersion ||
+      (other.appliedVersion === first.appliedVersion && byString(String(other.fill.id), String(first.fill.id)) < 0);
+    if (earlier) first = other;
+  }
+  if (first === undefined) return undefined;
+  return (
+    `fill ${record.fill.id} (applied version ${record.appliedVersion}) cannot be reverted: fill ${first.fill.id} of ${asset} ` +
+    `was applied after it (version ${first.appliedVersion}); the position history after it cannot be undone without replaying it`
+  );
 }
 
 /**

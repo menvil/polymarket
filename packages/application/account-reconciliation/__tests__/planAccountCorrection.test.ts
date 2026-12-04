@@ -261,7 +261,64 @@ describe('исполнения: что сделать с пропущенным,
       'ASSET_QUANTITY:UP:REVERT_NOT_PROVABLE',
       'FILL:b1:REVERT_NOT_PROVABLE',
     ]);
-    expect(result.deferred[0]?.detail).toContain('changed after fill b1');
+    expect(result.deferred[0]?.detail).toContain('fill b1 (applied version 2) cannot be reverted: fill b2 of');
+
+    // Без записи b2 (позицию изменили мимо записей) последующее изменение
+    // ловит повтор Portfolio.revertFill.
+    const unrecorded = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records.filter((item) => String(item.fill.id) === 'b1') }),
+        venue({ collateral: '97', balances: [[UP, '5'], [DOWN, '0']], fills: [venueFill(b1, 'FAILED')] }),
+      ),
+    );
+    expect(deferred(unrecorded)).toEqual([
+      'COLLATERAL_TOTAL:REVERT_NOT_PROVABLE',
+      'ASSET_QUANTITY:UP:REVERT_NOT_PROVABLE',
+      'FILL:b1:REVERT_NOT_PROVABLE',
+    ]);
+    expect(unrecorded.deferred[0]?.detail).toContain('changed after fill b1');
+  });
+
+  it('9. откат продажи, закрывшей позицию, после нового открытия и закрытия → отказ: повтор не видит закрытой истории', () => {
+    // a, s (закрыла), b (открыла заново), c (снова закрыла); площадка: s FAILED.
+    // Без s: a, b, c — остаток 10 @ 0.2, PnL +3, $101. Откат s повтором
+    // восстановил бы 10 @ 0.5 и PnL 0 при тех же $101 и 10 токенах.
+    const a = fill({ id: 'a', price: '0.5', size: '10', at: T0 });
+    const s = fill({ id: 's', side: 'SELL', price: '0.9', size: '10', at: T1 });
+    const b = fill({ id: 'b', price: '0.2', size: '10', at: T2 });
+    const c = fill({ id: 'c', side: 'SELL', price: '0.8', size: '10', at: T3 });
+    const local = history(cash('100'), [
+      { fill: a, status: 'CONFIRMED' },
+      { fill: s, status: 'APPLIED' },
+      { fill: b, status: 'CONFIRMED' },
+      { fill: c, status: 'CONFIRMED' },
+    ]);
+    expect(local.portfolio.getPosition(instrumentOf(UP))).toBeUndefined();
+    const truth = [a, b, c].reduce(afterFill, cash('100'));
+    expect(money(truth)).toEqual({ available: '101', reserved: '0', up: '10', upReserved: '0' });
+    expect(truth.getPosition(instrumentOf(UP))?.lots.map((lot) => lot.entryPrice.value().toString())).toEqual(['0.2']);
+    // Повтор сам по себе откат принимает: продажа закрывает позицию, текущей нет.
+    const replayed = local.portfolio.revertFill(s, local.records[1]?.positionBefore);
+    expect(replayed.ok && replayed.value.getPosition(instrumentOf(UP))?.lots.map((lot) => lot.entryPrice.value().toString())).toEqual(['0.5']);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: local.records }),
+        venue({
+          collateral: '101',
+          balances: [[UP, '10'], [DOWN, '0']],
+          fills: [venueFill(a, 'CONFIRMED'), venueFill(s, 'FAILED'), venueFill(b, 'CONFIRMED'), venueFill(c, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toEqual([
+      'COLLATERAL_TOTAL:REVERT_NOT_PROVABLE',
+      'ASSET_QUANTITY:UP:REVERT_NOT_PROVABLE',
+      'FILL:s:REVERT_NOT_PROVABLE',
+    ]);
+    expect(result.deferred[0]?.detail).toContain('fill s (applied version 3) cannot be reverted: fill b of');
   });
 
   it('10. сделка в полёте (MATCHED) не откатывается и не подтверждается', () => {
@@ -623,6 +680,29 @@ describe('учёт: провенанс, двойной эффект, завис�
     const correction = correctionOf(result);
     expect(correction.revertedFills.map(({ fill: item }) => String(item.id))).toEqual(['b1', 'b2']);
     expect(money(correction.portfolio)).toEqual({ available: '100', reserved: '0', up: '0', upReserved: '0' });
+  });
+
+  it('24. откату не мешают поздние записи другого актива и откатанные (REVERTED) записи того же актива', () => {
+    const a = fill({ id: 'a', price: '0.4', size: '10', at: T0 });
+    const d = fill({ id: 'd', asset: DOWN, price: '0.5', size: '10', at: T1 });
+    const x = fill({ id: 'x', price: '0.6', size: '5', at: T2 });
+    const local = history(cash('100'), [
+      { fill: a, status: 'APPLIED' },
+      { fill: d, status: 'CONFIRMED' },
+    ]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, fills: [...local.records, record(x, 'REVERTED', 9)] }),
+        venue({ collateral: '95', balances: [[UP, '0'], [DOWN, '10']], fills: [venueFill(a, 'FAILED'), venueFill(d, 'CONFIRMED')] }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(correction.revertedFills.map(({ fill: item }) => String(item.id))).toEqual(['a']);
+    expect(money(correction.portfolio)).toEqual({ available: '95', reserved: '0', up: '0', upReserved: '0' });
+    expect(correction.portfolio.getPosition(instrumentOf(DOWN))?.quantity.value().toString()).toBe('10');
+    expect(result.deferred).toEqual([]);
   });
 
   it('24. порядок откатов — из appliedVersion: ни индекс записи, ни время площадки, ни FillId его не задают', () => {
