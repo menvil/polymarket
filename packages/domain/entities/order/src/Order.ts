@@ -83,7 +83,27 @@ const VALID_SIDES = new Set<string>(['BUY', 'SELL']);
  * экземпляр — они возвращают новый с новым `OrderState`.
  */
 export class Order {
-  private constructor(private readonly _s: OrderState) {}
+  /** Собственное неизменяемое состояние заявки (копия входа). */
+  private readonly _s: OrderState;
+
+  /**
+   * Сохраняет СОБСТВЕННУЮ копию состояния.
+   *
+   * @param state - Состояние заявки
+   *
+   * @remarks
+   * TypeScript-`readonly` не копирует внешний массив: `rehydrate()` раньше
+   * хранил ссылку на переданный `fillIds`, и изменение этого массива после
+   * восстановления меняло заявку — `tradeCount` рос, `filledSize` нет, а
+   * настоящее исполнение с этим id отвергалось как повтор. Поэтому состояние,
+   * fill-состояние и список id копируются и замораживаются здесь, на единой
+   * границе всех способов создать заявку; возвращаемые наружу ссылки
+   * (`fill`, `fillIds`) — замороженные.
+   */
+  private constructor(state: OrderState) {
+    const fill = Object.freeze({ ...state.fill, fillIds: Object.freeze([...state.fill.fillIds]) });
+    this._s = Object.freeze({ ...state, fill });
+  }
 
   // ─── Identity ──────────────────────────────────────────────────────────────
 
@@ -273,12 +293,18 @@ export class Order {
    * - PENDING заявка не может иметь fills
    * - FILLED заявка должна иметь fills и быть завершена по `isFull()`
    *   (точное исполнение или остаток меньше порога пыли)
-   * - PARTIALLY_FILLED заявка должна иметь fills и НЕ быть завершена по `isFull()`
+   * - PARTIALLY_FILLED заявка должна иметь fills и положительный остаток —
+   *   в том числе меньше порога пыли
    *
-   * Завершённость определяет тот же `isFull()`, что и в `applyFill()`: всё, что
-   * live-переход способен создать, переживает round-trip
+   * Завершённость FILLED определяет тот же `isFull()`, что и в `applyFill()`:
+   * всё, что live-переход способен создать, переживает round-trip
    * `toSnapshot()` → `OrderDeserializer.fromSnapshot()` → `rehydrate()`.
    * Остаток пыли не нормализуется — `filledSize` не подтягивается к `size`.
+   *
+   * PARTIALLY_FILLED с остатком меньше порога `applyFill()` сам не создаёт (он
+   * объявит такую заявку FILLED), но его сообщает площадка: живая (`LIVE`)
+   * заявка с остатком 0.005 из 10.005. Это состояние восстанавливается — иначе
+   * сверка не смогла бы импортировать заявку площадки вовсе.
    *
    * @example
    * ```typescript
@@ -316,9 +342,15 @@ export class Order {
       ));
     }
 
-    if (state.status === 'PARTIALLY_FILLED' && !(filledVal.gt(0) && !complete)) {
+    // PARTIALLY_FILLED — любой положительный остаток, в том числе меньше порога
+    // пыли: так площадка сообщает живую заявку (`LIVE`), у которой осталось,
+    // например, 0.005 из 10.005. Порог пыли — локальное решение о
+    // завершении в `applyFill()`, а не инвариант восстановления: отказ здесь
+    // делал импорт такой заявки сверкой невозможным (DOMAIN_REJECTED на
+    // каждом проходе при тех же фактах).
+    if (state.status === 'PARTIALLY_FILLED' && !(filledVal.gt(0) && filledVal.lt(sizeVal))) {
       return Err(new TradingError(
-        `PARTIALLY_FILLED order must have fills and remaining of at least ${DUST_THRESHOLD} (filledSize: ${filledVal}, size: ${sizeVal})`,
+        `PARTIALLY_FILLED order must have fills and a positive remaining size (filledSize: ${filledVal}, size: ${sizeVal})`,
         { context: { orderId: state.id, filledSize: filledVal.toString(), size: sizeVal.toString() } },
       ));
     }

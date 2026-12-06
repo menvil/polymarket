@@ -233,7 +233,7 @@ Portfolio
    что и баланс. Иначе отказ — ДО любой арифметики.
 3. Только после этого суммы `Fill` (комиссия, нетто-поток) переводятся в
    `Money` валюты портфеля. Ненулевая комиссия уже в валюте расчёта
-   (инвариант `Fill`), `reservedNotional` проверяет `consumeReserved`.
+   (инвариант `Fill`), `reservedNotional` проверяет `unfreezeReserved`.
 
 ```mermaid
 flowchart TD
@@ -310,12 +310,21 @@ BUY order cancelled: releaseReservation(USDC)          → balance.reserved -= n
 
 BUY  order placed:    reserveForOrder(notional)  → деньги available → reserved
 BUY  fill received:   applyFill(fill, { positionId, reservedNotional })
-                                                 → reserved −номинал, available −комиссия
+                                                 → reserved −reservedNotional → available,
+                                                   available −(номинал по цене сделки + комиссия)
 SELL order placed:    reserveTokens(id, qty)     → токены available → reserved
 SELL fill received:   applyFill(fill, { positionId })
                                                  → reserved −size, available +(номинал−комиссия)
 SELL order cancelled: releaseTokens(id, qty)     → reserved → available
 ```
+
+**BUY: снятие резервации и оплата — разные суммы.** Резервация держалась по
+цене ЗАЯВКИ, а оплачивается поток самой сделки (`fill.getNetCashFlow()`):
+тейкер с улучшением цены платит меньше, и разница остаётся в available.
+Раньше списывалась сама резервация: BUY 10 по 0.50 из лимита 0.80 давал total
+92 вместо 95, а откат по потоку сделки — 97 вместо 100. Теперь `applyFill` и
+`revertFill` обратны по total; резервацию заявки откат не восстанавливает — ею
+владеет вызывающий (сверка восстанавливает резерв по прогрессу заявки).
 
 ---
 

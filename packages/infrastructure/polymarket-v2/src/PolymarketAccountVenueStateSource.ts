@@ -519,7 +519,10 @@ export class PolymarketAccountVenueStateSource implements IAccountVenueStateSour
     const collected: AuthoritativeFillState[] = [];
     for (const result of perMarket) {
       if (!result.ok) return Err(result.error);
-      collected.push(...result.value);
+      // Не `push(...result.value)`: spread даёт аргумент на каждое исполнение,
+      // и длинная история рынка переполняла стек (`Maximum call stack size
+      // exceeded`) — исключение вместо типизированного Result.
+      for (const fill of result.value) collected.push(fill);
     }
 
     const merged = mergeAuthoritativeFills(collected);
@@ -559,9 +562,9 @@ export class PolymarketAccountVenueStateSource implements IAccountVenueStateSour
     try {
       for await (const page of this._deps.client.listAccountTrades({ market: String(marketId) })) {
         for (const trade of page.items) {
-          const mapped = mapPolymarketClobTrade(trade, context);
+          const mapped = mapPolymarketClobTrade(inScopeSpelling(trade, marketId), context);
           if (!mapped.ok) return Err(new PolymarketAccountStateError(`${stage}: ${mapped.error.message}`, { cause: mapped.error }));
-          fills.push(...mapped.value);
+          for (const fill of mapped.value) fills.push(fill);
         }
       }
     } catch (error) {
@@ -593,6 +596,36 @@ export class PolymarketAccountVenueStateSource implements IAccountVenueStateSour
         }),
       );
   }
+}
+
+/**
+ * Сделка с `conditionId`, записанным так же, как рынок в scope запроса.
+ *
+ * @param trade - Сделка из `listAccountTrades({ market })`
+ * @param marketId - Рынок scope, по которому сделка запрошена
+ * @returns Та же сделка; если `conditionId` совпадает с рынком scope без учёта
+ *   регистра — с написанием из scope
+ * @throws Не бросает
+ *
+ * @remarks
+ * Condition id Polymarket — bytes32 в hex, регистр в нём не значим, и
+ * источник сверяет принадлежность сделки к scope без учёта регистра. Matcher
+ * же сравнивает идентичность строкой: рынок scope в верхнем регистре и
+ * сделка REST в нижнем проходили источник, а затем давали `FILL_OUTSIDE_SCOPE`
+ * и проваливали весь проход. Поэтому идентичность рынка приводится к той,
+ * что задал вызывающий, ровно на границе источника; сделка ЧУЖОГО рынка не
+ * трогается и отсекается проверкой scope как раньше. Идентификаторы других
+ * площадок к регистру не приводятся — это знание о формате Polymarket.
+ *
+ * @example
+ * ```typescript
+ * inScopeSpelling({ ...trade, conditionId: '0xabc…' }, '0xABC…' as MarketId).conditionId; // '0xABC…'
+ * ```
+ */
+function inScopeSpelling<TTrade extends { readonly conditionId?: unknown }>(trade: TTrade, marketId: MarketId): TTrade {
+  const scoped = String(marketId);
+  if (typeof trade.conditionId !== 'string' || trade.conditionId === scoped) return trade;
+  return trade.conditionId.toLowerCase() === scoped.toLowerCase() ? { ...trade, conditionId: scoped } : trade;
 }
 
 /**
