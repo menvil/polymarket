@@ -394,3 +394,21 @@ describe('COLLECTOR_SHUTDOWN_DEADLINE_MS', () => {
     expect(() => loadConfig()).toThrow(/finite number of milliseconds/);
   });
 });
+
+describe('DATA_COLLECTION_COMPRESSION', () => {
+  afterEach(() => {
+    delete process.env['DATA_COLLECTION_COMPRESSION'];
+  });
+
+  it('не задано → gzip, как у самого recorder-а', () => {
+    // Раньше приложение по умолчанию передавало `none`, а cleanup в этом
+    // режиме удалял готовые датасеты; умолчания приложения и библиотеки
+    // больше не расходятся.
+    expect(loadConfig().compression).toBe('gzip');
+  });
+
+  it('none задаётся явно', () => {
+    process.env['DATA_COLLECTION_COMPRESSION'] = 'none';
+    expect(loadConfig().compression).toBe('none');
+  });
+});

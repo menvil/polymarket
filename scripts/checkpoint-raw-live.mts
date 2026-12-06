@@ -1489,7 +1489,9 @@ function validateArtifacts(
 
   for (const { file, exchangeId } of cexFiles) {
     const name = path.basename(file);
-    if (name.endsWith('.jsonl') && !name.endsWith('.jsonl.gz')) {
+    // Незавершённая партиция — промежуточный `.jsonl.part` (готовая без
+    // сжатия — тоже `.jsonl`, по расширению её не отличить от незавершённой).
+    if (name.endsWith('.jsonl.part')) {
       report.cex.incompleteFiles.push(file);
       continue;
     }

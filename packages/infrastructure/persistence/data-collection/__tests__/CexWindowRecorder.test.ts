@@ -110,7 +110,9 @@ async function waitForCompletedPartitions(
     const files = listFiles(root);
     const archives = files.filter((file) => file.endsWith('.jsonl.gz'));
     if (archives.length !== count) return false;
-    return archives.every((archive) => !files.includes(archive.replace(/\.gz$/, '')));
+    // Исходник партиции — промежуточный `.jsonl.part`; компрессор удаляет его
+    // уже после публикации `.gz`, поэтому ждём и его исчезновения.
+    return archives.every((archive) => !files.includes(archive.replace(/\.gz$/, '.part')));
   }, timeoutMs);
 }
 
@@ -226,11 +228,11 @@ describe('CexWindowRecorder (инъецированное время)', () => {
     now = window1 + WINDOW_MS + 1_000;
     expect(recorder.write('binance', 'BTC/USDT', 'spot', 'orderbook', obs({ w: 2 }, now))).toBe('recorded');
 
-    // Старая партиция завершена: .jsonl.gz появился, .jsonl удалён
+    // Старая партиция завершена: .jsonl.gz появился, её .jsonl.part удалён
     await waitForCompletedPartitions(dir, 1);
     const files = listFiles(dir);
     const gz = files.find((file) => file.endsWith('.jsonl.gz'))!;
-    const open = files.filter((file) => file.endsWith('.jsonl') && !file.endsWith('.jsonl.gz'));
+    const open = files.filter((file) => file.endsWith('.jsonl.part'));
     expect(open).toHaveLength(1);
     expect(gz).not.toBe(open[0]);
 
@@ -292,7 +294,8 @@ describe('CexWindowRecorder (инъецированное время)', () => {
       path.join(
         '2026-08-25',
         'binance',
-        'binance_BTC-USDT-USDT_swap_trades_2026-August-25_1000AM-1005AM_ET.jsonl',
+        // Пишущаяся партиция — промежуточный `.part`; готовое имя без него.
+        'binance_BTC-USDT-USDT_swap_trades_2026-August-25_1000AM-1005AM_ET.jsonl.part',
       ),
     );
   });
@@ -436,7 +439,7 @@ describe('CexWindowRecorder (инъецированное время)', () => {
 
     const allFiles = listFiles(dir);
     expect(allFiles).toHaveLength(2);
-    const openFile = allFiles.find((file) => file.endsWith('.jsonl'))!;
+    const openFile = allFiles.find((file) => file.endsWith('.jsonl.part'))!;
     expect(openFile).not.toBe(oldWindowFile);
     expect(headerOf(fs.readFileSync(path.join(dir, openFile), 'utf8').trim().split('\n'))).toMatchObject({
       windowStartMs: window2,
@@ -468,18 +471,38 @@ describe('CexWindowRecorder (инъецированное время)', () => {
     expect(payloadsOf(gunzipLines(path.join(dir, gz)))).toEqual([{ w: 1 }]);
   });
 
-  it('cleanup: удаляет незавершённые .jsonl, не трогая .jsonl.gz', async () => {
+  it('cleanup: удаляет только свои незавершённые .part, не трогая готовые и чужие файлы', async () => {
     const strayDir = path.join(dir, '2026-08-24', 'binance');
     fs.mkdirSync(strayDir, { recursive: true });
-    fs.writeFileSync(path.join(strayDir, 'stray_incomplete.jsonl'), '{"stale":1}\n');
+    const incomplete = 'binance_BTC-USDT_spot_trades_2026-August-24_0955AM-1000AM_ET.jsonl.part';
+    const incompleteDst = 'binance_BTC-USDT_spot_trades_2026-November-01_0110AM-0115AM_ET-0500.jsonl.part';
+    // Готовая партиция режима без сжатия — тоже `.jsonl`: её удалять нельзя.
+    const completedRaw = 'binance_BTC-USDT_spot_trades_2026-August-24_0950AM-0955AM_ET.jsonl';
+    fs.writeFileSync(path.join(strayDir, incomplete), '{"stale":1}\n');
+    fs.writeFileSync(path.join(strayDir, incompleteDst), '{"stale":1}\n');
+    fs.writeFileSync(path.join(strayDir, completedRaw), '{"ok":1}\n');
     fs.writeFileSync(path.join(strayDir, 'completed.jsonl.gz'), zlib.gzipSync('{"ok":1}\n'));
+    // Чужие файлы той же папки даты: датасет Polymarket и посторонний каталог.
+    const pmDir = path.join(dir, '2026-08-24', 'polymarket');
+    fs.mkdirSync(pmDir, { recursive: true });
+    fs.writeFileSync(path.join(pmDir, 'Bitcoin_Up___0xabc.jsonl'), '{}\n');
+    fs.writeFileSync(path.join(pmDir, 'Bitcoin_Up___0xdef.jsonl.part'), '{}\n');
+    const foreignDir = path.join(dir, '2026-08-24', 'foreign');
+    fs.mkdirSync(foreignDir, { recursive: true });
+    fs.writeFileSync(path.join(foreignDir, 'data.jsonl'), '{}\n');
     // Файл вне датированной структуры не трогается
     fs.writeFileSync(path.join(dir, 'unrelated.jsonl'), '{}\n');
 
     await recorder.cleanup();
 
-    expect(fs.existsSync(path.join(strayDir, 'stray_incomplete.jsonl'))).toBe(false);
+    expect(fs.existsSync(path.join(strayDir, incomplete))).toBe(false);
+    expect(fs.existsSync(path.join(strayDir, incompleteDst))).toBe(false);
+    expect(fs.existsSync(path.join(strayDir, completedRaw))).toBe(true);
     expect(fs.existsSync(path.join(strayDir, 'completed.jsonl.gz'))).toBe(true);
+    expect(fs.existsSync(path.join(pmDir, 'Bitcoin_Up___0xabc.jsonl'))).toBe(true);
+    // Незавершённый файл Polymarket — забота его собственного cleanup.
+    expect(fs.existsSync(path.join(pmDir, 'Bitcoin_Up___0xdef.jsonl.part'))).toBe(true);
+    expect(fs.existsSync(path.join(foreignDir, 'data.jsonl'))).toBe(true);
     expect(fs.existsSync(path.join(dir, 'unrelated.jsonl'))).toBe(true);
   });
 });
@@ -712,9 +735,9 @@ describe('CexWindowRecorder: строгая completion-семантика (failu
     expect(stats.compressionFailures).toBe(1);
     expect(stats.rotationFailures).toBe(1);
     expect(stats.partitionsCompleted).toBe(0);
-    // Исходный .jsonl НЕ уничтожен и данные читаемы
+    // Исходный .jsonl.part НЕ уничтожен и данные читаемы
     const leftover = listFiles(dir).filter(
-      (file) => file.endsWith('.jsonl') && file.includes('_orderbook_') && !file.includes('.gz'),
+      (file) => file.endsWith('.jsonl.part') && file.includes('_orderbook_'),
     );
     const failedPartition = leftover.find((file) =>
       fs.readFileSync(path.join(dir, file), 'utf8').includes('"w":1'),
@@ -915,9 +938,9 @@ describe('CexWindowRecorder (реальное время, короткое ок�
       ).toBe('late');
       expect(recorder.getStats().lateObservations).toBe(1);
 
-      // Writer того же окна НЕ открыт заново: нового `.jsonl` нет
+      // Writer того же окна НЕ открыт заново: нового `.jsonl.part` нет
       await recorder.flush();
-      expect(listFiles(dir).filter((file) => file.endsWith('.jsonl'))).toHaveLength(0);
+      expect(listFiles(dir).filter((file) => file.endsWith('.jsonl.part'))).toHaveLength(0);
       // Готовый архив полного окна не тронут
       expect(fs.readFileSync(path.join(dir, gz)).equals(archiveBefore)).toBe(true);
       expect(payloadsOf(gunzipLines(path.join(dir, gz)))).toEqual([{ w: 1 }]);

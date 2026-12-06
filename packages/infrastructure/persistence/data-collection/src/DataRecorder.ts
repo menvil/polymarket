@@ -10,8 +10,8 @@
  * ```
  * outputDir/
  *   2026-01-01/
- *     Bitcoin_Up___0xabc.jsonl(.gz)
- *     Ethereum_Down___0xdef.jsonl(.gz)
+ *     Bitcoin_Up___0xabc.jsonl(.gz)        готовый датасет
+ *     Ethereum_Down___0xdef.jsonl.part     пишется (незавершённый)
  *   2026-01-02/
  *     ...
  * ```
@@ -60,6 +60,7 @@ import type { RecordedExternalObservationV2 } from '@polymarket/raw-archive-form
 import type { DataRecorderConfig } from './config/DataRecorderConfig.js';
 import type { IFormatter } from './formatters/IFormatter.js';
 import type { GzipCompressor } from './compression/GzipCompressor.js';
+import { STAGING_SUFFIX } from './stagingFiles.js';
 
 const META_RESERVED_BYTES = 16 * 1024;
 
@@ -108,7 +109,17 @@ export type DelayedActivationFailureCallback = (marketId: MarketId) => void;
  */
 interface MarketWriter {
   readonly meta: MarketMeta;
+  /**
+   * Пишущийся (промежуточный) файл: `finalPath + '.part'`.
+   *
+   * @remarks
+   * Незавершённость выражена суффиксом `.part`, а не отсутствием `.gz`: в
+   * режиме без сжатия готовый датасет тоже `.jsonl`, и cleanup, считавший
+   * любой `.jsonl` незавершённым, удалял готовые датасеты.
+   */
   readonly filePath: string;
+  /** Имя готового датасета: `.jsonl` без сжатия, к нему же `.gz` при gzip. */
+  readonly finalPath: string;
   /** Hook верхнего слоя: отложенная активация упала, регистрация освобождена. */
   readonly onDelayedActivationFailure: DelayedActivationFailureCallback | undefined;
   buffer: string[];
@@ -206,7 +217,8 @@ export class DataRecorder implements IMarketDataRecorder {
       return true;
     }
 
-    const filePath = this._buildFilePath(meta);
+    const finalPath = this._buildFilePath(meta);
+    const filePath = `${finalPath}${STAGING_SUFFIX}`;
 
     try {
       // Вычисляем: активен ли рынок сразу или нужно ждать startsAt
@@ -218,6 +230,7 @@ export class DataRecorder implements IMarketDataRecorder {
       const writer: MarketWriter = {
         meta,
         filePath,
+        finalPath,
         onDelayedActivationFailure,
         buffer: [],
         stream: null, // НЕ создаём stream до активации
@@ -779,7 +792,8 @@ export class DataRecorder implements IMarketDataRecorder {
    *
    * @remarks
    * Семантика различия (та же, что у cleanup-policy `close()`):
-   * `.jsonl.gz` = завершённый архив, `.jsonl` = incomplete. SHUTDOWN-датасет
+   * готовый датасет — `.jsonl.gz` (gzip) либо `.jsonl` (без сжатия),
+   * незавершённый — `.jsonl.part` (см. `STAGING_SUFFIX`). SHUTDOWN-датасет
    * неполон по определению — превращать его в архив нельзя, иначе бектест
    * примет обрубок за полную сессию рынка.
    *
@@ -787,7 +801,7 @@ export class DataRecorder implements IMarketDataRecorder {
    * создан (при включённом gzip — `.jsonl.gz` существует). Отказ сжатия
    * логируется как error и ПРОБРАСЫВАЕТСЯ — false success запрещён:
    * вызывающий не должен объявлять архив состоявшимся. Retry сжатия здесь
-   * не выполняется; оставшийся `.jsonl` заберёт стандартный cleanup
+   * не выполняется; оставшийся `.jsonl.part` заберёт стандартный cleanup
    * незавершённых файлов (shutdown/startup disk-scan).
    *
    * @throws При ошибке I/O EXPIRED-пути (flush/close потока, gzip-сжатие)
@@ -839,7 +853,7 @@ export class DataRecorder implements IMarketDataRecorder {
     // EXPIRED: данные нужны — датасет обязан быть полным. Терминальный отказ
     // записи (stream error / seal-flush) означает потерю строк: архивировать
     // такой файл как завершённый нельзя — честный reject вместо false
-    // completeness (контракт: resolve == ПОЛНЫЙ .jsonl.gz создан)
+    // completeness (контракт: resolve == готовый .jsonl.gz / .jsonl опубликован)
     if (writer.failed) {
       const err = new Error(`Dataset incomplete after write failure for market ${key}`);
       this._logger.error('Failed to finalize expired market archive', {
@@ -873,26 +887,31 @@ export class DataRecorder implements IMarketDataRecorder {
       throw err;
     }
 
-    if (this._config.compression === 'gzip' && this._compressor) {
-      try {
-        const gzPath = await this._compressor.compressFile(writer.filePath);
+    // Публикация готового имени: промежуточный `.part` становится `.jsonl.gz`
+    // (gzip: сжатие во временный файл + rename) либо `.jsonl` (rename) —
+    // готовое имя появляется атомарно и только у полного датасета.
+    try {
+      if (this._config.compression === 'gzip' && this._compressor) {
+        const gzPath = await this._compressor.compressFile(writer.filePath, true, `${writer.finalPath}.gz`);
         this._logger.debug('Market file compressed', { marketId: key, gzPath });
-      } catch (err) {
-        // Завершённый .jsonl.gz НЕ создан — success объявлять нельзя:
-        // ошибка пробрасывается вызывающему (finalizer не снимет сессию)
-        this._logger.error('Failed to finalize expired market archive', {
-          marketId: key,
-          filePath: writer.filePath,
-          err: err instanceof Error ? err : new Error(String(err)),
-        });
-        throw err;
+      } else {
+        await fs.promises.rename(writer.filePath, writer.finalPath);
       }
+    } catch (err) {
+      // Готовый датасет НЕ создан — success объявлять нельзя: ошибка
+      // пробрасывается вызывающему (finalizer не снимет сессию)
+      this._logger.error('Failed to finalize expired market archive', {
+        marketId: key,
+        filePath: writer.filePath,
+        err: err instanceof Error ? err : new Error(String(err)),
+      });
+      throw err;
     }
 
     this._logger.info('Market finalized (expired)', {
       marketId: key,
       eventsRecorded: writer.eventsRecorded,
-      filePath: writer.filePath,
+      filePath: writer.finalPath,
     });
   }
 
@@ -930,17 +949,20 @@ export class DataRecorder implements IMarketDataRecorder {
    * 1. **Legacy `.incomplete/`** — папка от старой версии коллектора.
    *    Удаляется если существует (обратная совместимость).
    *
-   * 2. **Scan незавершённых `.jsonl`** — основной механизм для краш-сценариев.
-   *    При SIGKILL/OOM graceful shutdown не выполняется, `.jsonl` файлы остаются
+   * 2. **Scan незавершённых `.jsonl.part`** — основной механизм для краш-сценариев.
+   *    При SIGKILL/OOM graceful shutdown не выполняется, `.jsonl.part` файлы остаются
    *    на диске. `cleanup()` вызывается при следующем старте (до создания любых
-   *    новых файлов), поэтому все `.jsonl` на диске гарантированно от упавшего
+   *    новых файлов), поэтому все `.jsonl.part` на диске гарантированно от упавшего
    *    прошлого запуска.
    *
    * ### Структура сканирования:
-   * - С `sourceSubDir`: `outputDir/YYYY-MM-DD/{sourceSubDir}/*.jsonl`
-   * - Без `sourceSubDir`: `outputDir/YYYY-MM-DD/*.jsonl`
+   * - С `sourceSubDir`: `outputDir/YYYY-MM-DD/{sourceSubDir}/*.jsonl.part`
+   * - Без `sourceSubDir`: `outputDir/YYYY-MM-DD/*.jsonl.part`
    *
-   * `.jsonl.gz` не трогаются — это завершённые архивы.
+   * `.jsonl.gz` и `.jsonl` не трогаются никогда: это готовые датасеты (в
+   * режиме без сжатия готовый датасет — `.jsonl`) либо остатки прежних
+   * версий, чей статус по расширению не угадать. Раньше удалялся любой
+   * `.jsonl`, и режим без сжатия терял готовые датасеты прошлых запусков.
    *
    * @remarks
    * ⚠️ Не запускать два коллектора с одинаковым `outputDir` —
@@ -968,7 +990,7 @@ export class DataRecorder implements IMarketDataRecorder {
       }
     }
 
-    // 2. Scan незавершённых .jsonl от предыдущего краш-запуска
+    // 2. Scan незавершённых .jsonl.part от предыдущего краш-запуска
     const jsonlFiles = await this._findLeftoverJsonlFiles();
     for (const filePath of jsonlFiles) {
       try {
@@ -1008,7 +1030,7 @@ export class DataRecorder implements IMarketDataRecorder {
    * 5. Вызываем `cleanup()` — тот же disk-scan что и при запуске
    *
    * Использует тот же `cleanup()` что и при старте коллектора: сканирует диск и
-   * удаляет все `.jsonl` файлы. Это гарантирует удаление ВСЕХ незавершённых файлов
+   * удаляет все `.jsonl.part` файлы. Это гарантирует удаление ВСЕХ незавершённых файлов
    * независимо от состояния Map'ов (race condition между активными таймерами и shutdown).
    *
    * Ожидание 'close' event (паттерн из `CexFileRotator.close()`) гарантирует что
@@ -1039,20 +1061,20 @@ export class DataRecorder implements IMarketDataRecorder {
     this._writers.clear();
     this._tokenIndex.clear();
 
-    // Тот же disk-scan что и при старте: сканируем outputDir и удаляем все .jsonl файлы
+    // Тот же disk-scan что и при старте: сканируем outputDir и удаляем все .jsonl.part файлы
     await this.cleanup();
 
     this._logger.info('DataRecorder closed');
   }
 
   /**
-   * Ищет незавершённые `.jsonl` файлы от предыдущего краш-запуска.
+   * Ищет незавершённые `.jsonl.part` файлы от предыдущего краш-запуска.
    *
-   * @returns Массив абсолютных путей к `.jsonl` файлам (без `.gz`)
+   * @returns Массив абсолютных путей к `.jsonl.part` файлам
    *
    * @remarks
    * Сканирует структуру `outputDir/YYYY-MM-DD/[sourceSubDir]/`.
-   * `.jsonl.gz` пропускаются — это завершённые архивы.
+   * `.jsonl.gz` и `.jsonl` пропускаются — это готовые датасеты.
    */
   private async _findLeftoverJsonlFiles(): Promise<string[]> {
     const result: string[] = [];
@@ -1085,8 +1107,9 @@ export class DataRecorder implements IMarketDataRecorder {
 
       for (const file of files) {
         if (!file.isFile()) continue;
-        // Только .jsonl без .gz — .jsonl.gz это завершённые архивы
-        if (file.name.endsWith('.jsonl') && !file.name.endsWith('.jsonl.gz')) {
+        // Только промежуточные `.jsonl.part`: готовый датасет — это и
+        // `.jsonl.gz`, и `.jsonl` (режим без сжатия), их не трогаем никогда.
+        if (file.name.endsWith(`.jsonl${STAGING_SUFFIX}`)) {
           result.push(path.join(scanDir, file.name));
         }
       }

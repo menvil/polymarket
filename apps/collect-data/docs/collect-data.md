@@ -157,11 +157,16 @@ finalization:  pendingFinalizations, archivedTotal, archiveFailures,
 {DATA_COLLECTION_OUTPUT_DIR}/
   {YYYY-MM-DD}/
     polymarket/polymarket_{question}___{marketId}.jsonl[.gz]
-    {exchangeId}/{exchange}_{symbol}_{marketType}_{stream}_{dateET}_{startET}-{endET}_ET.jsonl[.gz]
+    {exchangeId}/{exchange}_{symbol}_{marketType}_{stream}_{dateET}_{startET}-{endET}_ET[±HHMM].jsonl[.gz]
 ```
 
-`.jsonl` = незавершённый файл, `.jsonl.gz` = завершённый архив. Незавершённые остатки
-предыдущего запуска удаляются при старте: восстановлению они не подлежат.
+Пишущийся файл — `.jsonl.part`; готовый датасет — `.jsonl.gz` (gzip, по умолчанию)
+либо `.jsonl` (`DATA_COLLECTION_COMPRESSION=none`). Незавершённые `.part` прошлого
+запуска удаляются при старте: восстановлению они не подлежат. Готовые файлы
+(включая `.jsonl` режима без сжатия) и чужие файлы cleanup не трогает. Смещение
+`±HHMM` есть только у CEX-окон ночи осеннего перевода часов, чьё начало в ET
+повторяется (иначе два окна получали одно имя). Подробно —
+`docs/architecture/data-collection.md`.
 
 Polymarket-архивы пишутся с `formatVersion: 2` — строки 2+ содержат
 `RecordedExternalObservationV2` (`{type, ingress, payload}`), где source-native
@@ -176,7 +181,7 @@ Polymarket-архивы пишутся с `formatVersion: 2` — строки 2+
 | -------------------------------- | ------------------------------------------------- |
 | `DATA_COLLECTION_OUTPUT_DIR`     | Корень датасетов (общий для обеих политик)         |
 | `DATA_COLLECTION_MAX_MARKETS`    | `acquireLimit`: сколько кандидатов плана приобретать за тик |
-| `DATA_COLLECTION_COMPRESSION`    | `none` \| `gzip`                                   |
+| `DATA_COLLECTION_COMPRESSION`    | `gzip` (по умолчанию) \| `none`                     |
 | `COLLECTOR_POLICY_ASSETS`        | Активы owner policy (`btc,eth`; пусто — любой)      |
 | `COLLECTOR_POLICY_DURATIONS`     | Номиналы серий owner policy (`5m,15m`; пусто — любой) |
 | `MARKET_DISCOVERY_*_KEYWORDS`    | Keyword-селекторы → `PolymarketPolicy.title`        |

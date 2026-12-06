@@ -70,7 +70,7 @@ interface DataRecorderConfig {
   outputDir: string;
   bufferSize?: number;       // default 100 событий
   flushIntervalMs?: number;  // default 10_000 ms
-  compression?: 'none' | 'gzip';  // default 'none'
+  compression?: 'none' | 'gzip';  // default 'gzip' (DEFAULT_RECORDER_CONFIG)
 }
 ```
 
@@ -121,7 +121,7 @@ await reader.close();
 
 ### Проблема
 
-При Ctrl+C (SIGINT) незавершённые `.jsonl` файлы текущей сессии должны быть удалены
+При Ctrl+C (SIGINT) незавершённые `.jsonl.part` файлы текущей сессии должны быть удалены
 (неполные данные бесполезны для бектеста). Ранее `DataRecorder.close()` вызывал
 `stream.destroy()` без ожидания закрытия файловых дескрипторов, после чего сразу
 запускал `cleanup()`. Это создавало race condition: `unlink()` срабатывал до того,
@@ -170,3 +170,23 @@ await this.cleanup();
 
 - [ ] `packages/infrastructure/backtesting/` — `MockExchangeClient`, `BacktestEngine`
 - [ ] `apps/collector/` — standalone сервис сбора данных (CollectorService)
+
+## Промежуточный `.part` и готовые имена
+
+Пишущийся файл датасета — `X.jsonl.part`. Готовое имя публикуется атомарно при
+завершении: `rename` в `X.jsonl` (без сжатия) либо сжатие во временный файл и
+`rename` в `X.jsonl.gz`. Cleanup (`close()` и старт) удаляет только `.part`:
+готовые `.jsonl`/`.jsonl.gz`, остатки прежних версий и чужие файлы не трогаются.
+CEX-cleanup удаляет только свои `…_ET[±HHMM].jsonl.part`.
+
+**Почему так.** Раньше незавершённость определялась по расширению (`.jsonl` —
+незавершённый, `.jsonl.gz` — готовый). В режиме без сжатия готовый датасет
+тоже `.jsonl`, и одно расширение значило сразу «готовый формат» и «очистить»:
+`close()` и startup cleanup удаляли готовые датасеты прошлых запусков, а
+CEX-cleanup — ещё и датасеты Polymarket и чужие файлы во всех папках даты.
+
+**Перезапись.** CEX-окно не открывается поверх готовой партиции того же имени
+(`'failed'` + error в лог). Имена окон ночи осеннего перевода часов, чьё начало
+в Eastern Time повторяется, несут смещение (`…_ET-0400.jsonl`, `…_ET-0500.jsonl`):
+папка дня — UTC, метки — ET без смещения, и два разных окна раньше получали
+одно имя.
