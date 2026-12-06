@@ -75,6 +75,11 @@ collector:raw НЕ приобрёл X →  коллектор писать X н�
 вопросом к контроллеру подписок; чужой рынок игнорируется отдельным
 счётчиком `ignoredNotHeldByCollector`.
 
+Обратное тоже верно: рынок, который коллектор держит, допускается, даже если
+неполный обход каталога временно выбросил его из universe — по неизменяемой
+записи приобретения (`admittedFromClaim`), пока рынок не истёк. Иначе терялся
+бы первый снапшот книги.
+
 ### 2. Истечение — по таймеру сессии, а не по каденции discovery
 
 Control-цикл ходит раз в секунды-десятки секунд:
@@ -88,7 +93,8 @@ expiresAt              = 18:05:00
 датасета определялась бы каденцией discovery, а не расписанием рынка. Поэтому
 на каждую принятую сессию ставится таймер РОВНО на `expiresAt`, а
 `lifecycle.runOnce()` остаётся страховкой (пропущенный таймер, рестарт цикла,
-shutdown).
+shutdown). Ожидание длиннее 2^31−1 мс ставится частями — таймер Node иначе
+превратил бы его в 1 мс.
 
 ### 3. Claim снимается ПОСЛЕ seal, а не на истечении
 
@@ -311,7 +317,9 @@ CexPolicy → CexSubscriptionController → CexSource → ExternalMessageBus
 collection:    activeSessions, finalizingSessions, attachedTotal, sealedTotal,
                claimsReleased, completedTotal, shutdownSessions,
                finalizationFailures, sessionsWithoutClaim,
-               orphanSessionsDiscarded
+               orphanSessionsDiscarded, silentClaimsReleased
+gate:          admitted, admittedFromClaim, ignoredUnknownMarket,
+               ignoredByPolicy, ignoredNotHeldByCollector, invalidMarketId
 finalization:  pendingFinalizations, archivedTotal, archiveFailures,
                officialFinalizations, fallbackFinalizations,
                fallbackByTimeout, fallbackByShutdown, discardedUnresolvable
@@ -321,6 +329,10 @@ finalization:  pendingFinalizations, archivedTotal, archiveFailures,
 control-plane: запись идёт, а claim-а нет — такую сессию нельзя корректно
 финализировать. `orphanSessionsDiscarded` растёт вместе с `failed`-исходами
 приобретения: это нестабильный транспорт, а не дефект записи.
+`silentClaimsReleased` — claim-ы истёкших рынков, по которым не записано ни
+строки: без отдельной сверки они держали бы подписки до рестарта.
+`admittedFromClaim` ненулевой — признак деградации discovery (неполные обходы
+каталога).
 
 ## Проверка датасета после реального прогона
 

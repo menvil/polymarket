@@ -529,13 +529,24 @@ export class FakeCollectionSubscriptions {
   public readonly getHeldMarket = (
     ownerKey: string,
     marketId: MarketId,
-  ): { readonly selected: SelectedPolymarketMarket } | undefined => {
+  ): { readonly selected: SelectedPolymarketMarket; readonly entry: { readonly market: { readonly expiresAt: Timestamp } } } | undefined => {
     if (ownerKey !== COLLECTOR_RAW_OWNER_KEY) {
       return undefined;
     }
     const selected = this.held.get(String(marketId));
-    return selected === undefined ? undefined : { selected };
+    return selected === undefined ? undefined : { selected, entry: { market: { expiresAt: selected.expiresAt } } };
   };
+
+  /** Все удерживаемые рынки — как у контроллера: ACTIVE, владелец коллектор. */
+  public readonly listSubscriptions = (): readonly {
+    readonly marketId: MarketId;
+    readonly state: 'ACTIVE';
+    readonly ownerKeys: readonly string[];
+  }[] => [...this.held.values()].map((selected) => ({
+    marketId: selected.marketId,
+    state: 'ACTIVE' as const,
+    ownerKeys: [COLLECTOR_RAW_OWNER_KEY],
+  }));
 
   public readonly release = async (_ownerKey: string, marketId: MarketId): Promise<string> => {
     this.released.push(String(marketId));

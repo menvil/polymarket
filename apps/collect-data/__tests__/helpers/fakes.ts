@@ -401,6 +401,7 @@ export class FakeCexController implements CollectorCexController {
 
 const EMPTY_GATE_STATS: PolymarketCollectionGateStats = {
   admitted: 0,
+  admittedFromClaim: 0,
   ignoredUnknownMarket: 0,
   ignoredByPolicy: 0,
   ignoredNotHeldByCollector: 0,
@@ -425,6 +426,7 @@ const EMPTY_LIFECYCLE_STATS: PolymarketCollectionLifecycleStats = {
   finalizationFailures: 0,
   sessionsWithoutClaim: 0,
   orphanSessionsDiscarded: 0,
+  silentClaimsReleased: 0,
 };
 
 /** Порт lifecycle записей: журналирует проходы и остановку. */

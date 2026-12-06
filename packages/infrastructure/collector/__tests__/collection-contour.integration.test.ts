@@ -66,6 +66,7 @@ function makeContour(options: {
     universe,
     policy,
     subscriptions: subscriptions.controller,
+    clock: subscriptions.clock,
     logger,
   });
   const pmStorage = new FakePolymarketStorage();
@@ -184,6 +185,7 @@ describe('D. active session не пересчитывает policy', () => {
       universe,
       policy: makePolicy(['btc'], ['5m']),
       subscriptions: subscriptions.controller,
+      clock: subscriptions.clock,
       logger,
     });
     const pmStorage = new FakePolymarketStorage();

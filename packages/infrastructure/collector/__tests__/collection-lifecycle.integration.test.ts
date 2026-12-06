@@ -87,6 +87,7 @@ function makeLifecycleContour(
     universe,
     policy: makePolicy(['btc'], ['5m']),
     subscriptions: subscriptions.controller,
+    clock: subscriptions.clock,
     logger,
   });
   const pmStorage = new FakePolymarketStorage();

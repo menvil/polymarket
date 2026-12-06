@@ -79,6 +79,7 @@
  * оконная политика recorder-а).
  */
 import type { ILogger } from '@polymarket/logger';
+import type { IClock } from '@polymarket/time';
 import { asMarketId, KnownVenues } from '@polymarket/ids';
 import type { MarketId } from '@polymarket/ids';
 import type { MarketDiscoveryEntry, MarketMeta } from '@polymarket/ports';
@@ -99,10 +100,14 @@ import type { CollectionMarketPreparation } from './collectionSession.js';
  * immutable подготовку.
  */
 export interface CollectionOwnershipView {
+  /**
+   * Удерживаемый владельцем рынок: vendor-подготовка и canonical запись, по
+   * которой он приобретался; `undefined`, если владелец его не держит.
+   */
   getHeldMarket(
     ownerKey: string,
     marketId: MarketId,
-  ): { readonly selected: CollectionMarketPreparation } | undefined;
+  ): { readonly selected: CollectionMarketPreparation; readonly entry: MarketDiscoveryEntry } | undefined;
 }
 
 /**
@@ -135,6 +140,15 @@ export interface PolymarketCollectionGateDependencies {
    * ОДНО состояние, иначе коллектор писал бы рынки, которых не держит.
    */
   readonly subscriptions: CollectionOwnershipView;
+  /**
+   * Часы контура.
+   *
+   * @remarks
+   * Нужны только для допуска по записи claim-а (рынок временно пропал из
+   * universe): истёкший рынок так не допускается — запись, начатая после
+   * истечения, была бы датасетом без единого торгового наблюдения.
+   */
+  readonly clock: IClock;
   /** Логгер (будет обёрнут в child с component-контекстом). */
   readonly logger: ILogger;
   /**
@@ -158,8 +172,21 @@ export interface PolymarketCollectionGateStats {
    * следующее наблюдение снова прошло допуск.
    */
   readonly admitted: number;
-  /** Наблюдений по рынку, которого нет в текущем universe. */
+  /**
+   * Наблюдений по рынку, которого нет в текущем universe и который коллектор
+   * не держит (либо держит, но рынок уже истёк).
+   */
   readonly ignoredUnknownMarket: number;
+  /**
+   * Допусков по записи claim-а: рынка временно нет в universe (неполный
+   * обход каталога), но коллектор его держит.
+   *
+   * @remarks
+   * Входит в `admitted`. Ненулевое значение — признак деградации discovery:
+   * без этого пути первый снапшот книги такого рынка терялся бы, и датасет
+   * начинался бы с дельт без базы.
+   */
+  readonly admittedFromClaim: number;
   /** Наблюдений по рынку, не подошедшему под owner policy. */
   readonly ignoredByPolicy: number;
   /**
@@ -182,7 +209,7 @@ export interface PolymarketCollectionGateStats {
  * @example
  * ```typescript
  * const gate = new PolymarketCollectionGate({
- *   universe, policy, subscriptions: polymarketController, logger,
+ *   universe, policy, subscriptions: polymarketController, clock, logger,
  * });
  * const recorder = new ExternalMessageRecorder({
  *   bus, storage, logger,
@@ -194,11 +221,13 @@ export class PolymarketCollectionGate {
   private readonly _universe: MarketUniverse;
   private readonly _policy: PolymarketPolicy;
   private readonly _subscriptions: CollectionOwnershipView;
+  private readonly _clock: IClock;
   private readonly _ownerKey: string;
   private readonly _logger: ILogger;
   private readonly _filter = new MarketFilter();
 
   private _admitted = 0;
+  private _admittedFromClaim = 0;
   private _ignoredUnknownMarket = 0;
   private _ignoredByPolicy = 0;
   private _ignoredNotHeldByCollector = 0;
@@ -213,6 +242,7 @@ export class PolymarketCollectionGate {
     this._universe = deps.universe;
     this._policy = deps.policy;
     this._subscriptions = deps.subscriptions;
+    this._clock = deps.clock;
     this._ownerKey = deps.ownerKey ?? COLLECTOR_RAW_OWNER_KEY;
     this._logger = deps.logger.child({ component: 'PolymarketCollectionGate' });
   }
@@ -244,8 +274,13 @@ export class PolymarketCollectionGate {
    * @remarks
    * Алгоритм:
    * 1. Парсим source id в canonical `MarketId`; невалидный — игнор.
-   * 2. Ищем рынок в universe по паре `(POLYMARKET, marketId)`; нет — игнор
-   *    (рынок неизвестен коллектору).
+   * 2. Ищем рынок в universe по паре `(POLYMARKET, marketId)`. Нет — берём
+   *    canonical запись, по которой рынок приобрёл `collector:raw`, если
+   *    коллектор его держит и рынок ещё не истёк; иначе игнор (рынок
+   *    неизвестен коллектору). Universe заменяется целиком на каждом обходе
+   *    каталога, и неполный обход (отказ enrichment события) временно
+   *    выбрасывает из него рынки, которые коллектор уже держит: без этого
+   *    шага первый снапшот книги такого рынка терялся бы.
    * 3. Проверяем owner policy на `market.startsAt`; не подошёл — игнор.
    * 4. Спрашиваем control-plane, держит ли `collector:raw` этот рынок; нет —
    *    игнор (физический поток принадлежит другому владельцу).
@@ -266,11 +301,19 @@ export class PolymarketCollectionGate {
       return undefined;
     }
 
-    const entry = this._universe.get(KnownVenues.POLYMARKET, marketId);
+    let entry = this._universe.get(KnownVenues.POLYMARKET, marketId);
+    let fromClaim = false;
     if (entry === undefined) {
-      this._ignoredUnknownMarket++;
-      this._logger.debug('Collection admission skipped: market not in universe', { sourceMarketId });
-      return undefined;
+      const claimed = this._subscriptions.getHeldMarket(this._ownerKey, marketId)?.entry;
+      if (claimed === undefined || claimed.market.expiresAt.toNumber() <= this._clock.now().getTime()) {
+        this._ignoredUnknownMarket++;
+        this._logger.debug('Collection admission skipped: market not in universe', { sourceMarketId });
+        return undefined;
+      }
+      // Рынок держим мы, а universe его временно не видит: опираемся на
+      // неизменяемую запись, по которой рынок приобретался.
+      entry = claimed;
+      fromClaim = true;
     }
 
     // Policy — на `startsAt`, тот же момент, что у планировщика подписок:
@@ -297,10 +340,12 @@ export class PolymarketCollectionGate {
 
     const registration = this._buildRegistration(entry, held.selected);
     this._admitted++;
+    if (fromClaim) this._admittedFromClaim++;
     this._logger.info('Market admitted to collection', {
       marketId: sourceMarketId,
       question: entry.market.question,
       rtdsFeeds: held.selected.rtdsFeeds.length,
+      ...(fromClaim ? { source: 'claim-entry' } : {}),
     });
     return registration;
   }
@@ -313,6 +358,7 @@ export class PolymarketCollectionGate {
   public getStats(): PolymarketCollectionGateStats {
     return {
       admitted: this._admitted,
+      admittedFromClaim: this._admittedFromClaim,
       ignoredUnknownMarket: this._ignoredUnknownMarket,
       ignoredByPolicy: this._ignoredByPolicy,
       ignoredNotHeldByCollector: this._ignoredNotHeldByCollector,
