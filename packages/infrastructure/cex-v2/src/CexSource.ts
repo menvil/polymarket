@@ -1053,22 +1053,6 @@ export class CexSource {
   // ───────────────────── Публикация и отказ pipeline ─────────────────────
 
   /**
-   * Публикует сообщение в общий bus, гоняясь с сигналом остановки сессии.
-   *
-   * @param message - Canonical CEX-сообщение
-   * @param signal - Сигнал остановки сессии
-   * @returns `'continue'` — опубликовано; `'stop'` — сессия должна
-   *   завершиться (abort во время publish или терминальный отказ pipeline)
-   *
-   * @remarks
-   * Гонка с abort обязательна: `publish` движка может стать drain-owner-ом
-   * и ждать обработчиков, а обработчик имеет право await-ить `close()`
-   * этого source — без гонки образовался бы deadlock
-   * handler → close → session → publish → handler. Сообщение, чей publish
-   * прерван сигналом, уже находится в очереди движка; его Result
-   * дологируется асинхронно.
-   */
-  /**
    * Отмечает прогресс книги символа и сообщает, замёрзла ли она.
    *
    * @param symbol - Символ наблюдения
@@ -1105,18 +1089,46 @@ export class CexSource {
     return frozenForMs >= this._obFrozenTimeoutMs ? frozenForMs : null;
   }
 
+  /**
+   * Публикует сообщение в общий bus, гоняясь с сигналом остановки сессии.
+   *
+   * @param message - Canonical CEX-сообщение
+   * @param signal - Сигнал остановки сессии
+   * @returns `'continue'` — опубликовано; `'stop'` — сессия должна
+   *   завершиться (abort во время publish или терминальный отказ pipeline)
+   *
+   * @remarks
+   * Гонка с abort обязательна: `publish` движка может стать drain-owner-ом
+   * и ждать обработчиков, а обработчик имеет право await-ить `close()`
+   * этого source — без гонки образовался бы deadlock
+   * handler → close → session → publish → handler. Сообщение, чей publish
+   * прерван сигналом, уже находится в очереди движка; его Result
+   * дологируется асинхронно.
+   *
+   * Слушатель abort ставится ДО вызова `publish`: шина может синхронно
+   * запустить обработчик, а тот — сразу (без единого yield) вызвать
+   * `close()` этого source. Abort, случившийся до установки слушателя,
+   * проходил незамеченным: source ждал publish, publish ждал обработчик,
+   * обработчик ждал `close()` — взаимная блокировка.
+   *
+   * @example
+   * ```typescript
+   * if ((await this._publish(message, signal)) === 'stop') return;
+   * ```
+   */
   private async _publish(message: CexExternalMessage, signal: AbortSignal): Promise<EmitOutcome> {
     if (signal.aborted) return 'stop';
 
-    const publishPromise = this._bus.publish(message);
     let abortHandler: (() => void) | null = null;
     const aborted = new Promise<typeof PUBLISH_ABORTED>((resolve) => {
       abortHandler = () => resolve(PUBLISH_ABORTED);
       signal.addEventListener('abort', abortHandler, { once: true });
     });
 
+    let publishPromise!: Promise<Result<void, MessageBusPublishError>>;
     let outcome: Result<void, MessageBusPublishError> | typeof PUBLISH_ABORTED;
     try {
+      publishPromise = this._bus.publish(message);
       outcome = await Promise.race([publishPromise, aborted]);
     } finally {
       if (abortHandler) signal.removeEventListener('abort', abortHandler);
