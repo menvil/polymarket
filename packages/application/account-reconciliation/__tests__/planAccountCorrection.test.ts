@@ -10,7 +10,7 @@
 import { describe, expect, it } from '@jest/globals';
 import type { Fill } from '@polymarket/fill';
 import { assetIdToString } from '@polymarket/ids';
-import type { Order } from '@polymarket/order';
+import { Order } from '@polymarket/order';
 import { Portfolio } from '@polymarket/portfolio';
 import { samePositionState } from '@polymarket/position';
 import {
@@ -23,6 +23,8 @@ import {
 import {
   ACCOUNT,
   DOWN,
+  MARKET_A,
+  MARKET_B,
   OTHER,
   UP,
   fill,
@@ -1950,6 +1952,99 @@ describe('прогресс заявки: откат и импорт вместе
     const order = orderIn(correctionOf(result), 'o');
     expect([order?.status, order?.filledSize.value().toString()]).toEqual(['EXPIRED', '0']);
     expect(money(correctionOf(result).portfolio)).toEqual({ available: '100', reserved: '0', up: '0', upReserved: '0' });
+  });
+
+  it('SELL-заявка актива вне scope: площадка сняла прогресс уже откаченного исполнения — заявка не меняется, токенный резерв не проверить', () => {
+    // scope: рынок B (и его исполнения) есть, актив OTHER — нет: баланса OTHER
+    // площадка не сообщает, и токенный резерв этим проходом не проверить.
+    const scope = { marketIds: [MARKET_A, MARKET_B], assets: [UP, DOWN] };
+    const b0 = fill({ id: 'b0', asset: OTHER, market: MARKET_B, price: '0.5', size: '20', at: T0 });
+    const s = fill({ id: 's', orderId: 'o', asset: OTHER, market: MARKET_B, side: 'SELL', price: '0.7', size: '5', at: T1 });
+    // Прежний проход откатил s, а площадка прогресс оставила: o — 5 без записи.
+    const sell = localOrder({ id: 'o', asset: OTHER, side: 'SELL', price: '0.7', size: '20' });
+    const o = Order.rehydrate({
+      id: sell.id,
+      asset: sell.asset,
+      side: sell.side,
+      price: sell.price,
+      size: sell.size,
+      status: 'PARTIALLY_FILLED',
+      timestamp: sell.timestamp,
+      fill: { filledSize: s.size, averagePrice: undefined, fillIds: [] },
+    });
+    if (!o.ok) throw o.error;
+    const bought = history(cash('100'), [{ fill: b0, status: 'CONFIRMED' }]);
+    const local = reserved(bought.portfolio, '0', [[OTHER, '15']]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local, orders: [o.value], fills: [...bought.records, record(s, 'REVERTED', 3)] }),
+        venue({
+          collateral: '90',
+          balances: [[UP, '0'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', asset: OTHER, side: 'SELL', price: '0.7', size: '20' })],
+          fills: [venueFill(b0, 'CONFIRMED'), venueFill(s, 'FAILED')],
+        }),
+        { scope },
+      ),
+    );
+
+    // Прогресс заявки вне scope не меняется: иначе остаток вырос бы, а резерв
+    // под него остался бы 15 — 5 токенов «свободны», хотя площадка их держит.
+    expect(deferred(result)).toContain('ORDER:o:ASSET_OUT_OF_SCOPE');
+    if (result.kind === 'CORRECTION') expect(orderIn(result.correction, 'o')).toBeUndefined();
+    expect(result.deferred.find((item) => item.reason === 'ASSET_OUT_OF_SCOPE')?.detail).toContain('token reservation');
+
+    // Тот же вход, но OTHER в scope: заявка приводится, резерв токенов — 20.
+    const inScope = plan(
+      input(
+        snapshot({ portfolio: local, orders: [o.value], fills: [...bought.records, record(s, 'REVERTED', 3)] }),
+        venue({
+          collateral: '90',
+          balances: [[UP, '0'], [DOWN, '0'], [OTHER, '20']],
+          openOrders: [venueOpenOrder({ id: 'o', asset: OTHER, side: 'SELL', price: '0.7', size: '20' })],
+          fills: [venueFill(b0, 'CONFIRMED'), venueFill(s, 'FAILED')],
+        }),
+        { scope: { ...scope, assets: [UP, DOWN, OTHER] } },
+      ),
+    );
+    const settled = correctionOf(inScope);
+    expect([orderIn(settled, 'o')?.status, orderIn(settled, 'o')?.filledSize.value().toString()]).toEqual(['OPEN', '0']);
+    expect(settled.portfolio.reservedTokens(instrumentOf(OTHER)).value().toString()).toBe('20');
+  });
+
+  it('BUY-заявка актива вне scope приводится к площадке: резерв collateral общий для аккаунта', () => {
+    const scope = { marketIds: [MARKET_A, MARKET_B], assets: [UP, DOWN] };
+    const b = fill({ id: 'b', orderId: 'o', asset: OTHER, market: MARKET_B, price: '0.6', size: '5', at: T0 });
+    const buy = localOrder({ id: 'o', asset: OTHER, price: '0.6', size: '20' });
+    const o = Order.rehydrate({
+      id: buy.id,
+      asset: buy.asset,
+      side: buy.side,
+      price: buy.price,
+      size: buy.size,
+      status: 'PARTIALLY_FILLED',
+      timestamp: buy.timestamp,
+      fill: { filledSize: b.size, averagePrice: undefined, fillIds: [] },
+    });
+    if (!o.ok) throw o.error;
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '9'), orders: [o.value], fills: [record(b, 'REVERTED', 3)] }),
+        venue({
+          collateral: '100',
+          balances: [[UP, '0'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', asset: OTHER, price: '0.6', size: '20' })],
+          fills: [venueFill(b, 'FAILED')],
+        }),
+        { scope },
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect([orderIn(correction, 'o')?.status, orderIn(correction, 'o')?.filledSize.value().toString()]).toEqual(['OPEN', '0']);
+    expect(money(correction.portfolio)).toEqual({ available: '88', reserved: '12', up: '0', upReserved: '0' });
   });
 
   it('откат исполнения заявки с конфликтом идентичности → ORDER_CONFLICT: заявка не меняется, резерв по её цене не считается', () => {

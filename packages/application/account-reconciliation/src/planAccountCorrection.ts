@@ -544,11 +544,17 @@ function economicsPackage(ctx: PlanContext): EconomicsPackage {
   // Заявка импорта — в пакете, только если она локально живая; заявка
   // отката — только если учла откатываемое в прогрессе: иначе пакет её не
   // трогает. Прогресс, снятый площадкой без исполнений пакета, — тоже пакет.
+  // SELL вне scope сюда не входит: остаток растёт, а токенный резерв актива
+  // вне scope план не выставляет (planReserves) — токены оказались бы
+  // «свободны», хотя площадка держит их под заявку. BUY входит: резерв
+  // collateral общий для аккаунта.
   const settles = new Set<string>();
   for (const mismatch of ctx.orderMismatches) {
     if (mismatch.kind !== 'STATE_DIFFERS' || mismatch.classification !== 'CONFIRMED') continue;
     const { venue, local } = mismatch;
-    if (venue !== undefined && local !== undefined && venue.filledSize.isLessThan(local.filledSize)) settles.add(String(mismatch.orderId));
+    if (venue === undefined || local === undefined || !venue.filledSize.isLessThan(local.filledSize)) continue;
+    if (local.side === 'SELL' && !ctx.scopeAssets.has(assetIdToString(local.asset))) continue;
+    settles.add(String(mismatch.orderId));
   }
   const orderIds = new Set([
     ...imports
@@ -1612,6 +1618,8 @@ interface OrderImport {
  *                  accountId аккаунта; strategyId, reason — нет; средняя
  *                  цена и fillIds прошлых исполнений — неизвестны)
  * STATE_DIFFERS    filledSize равен: accept / cancel / expire;
+ *                  SELL актива вне scope с другим filledSize →
+ *                  ASSET_OUT_OF_SCOPE (токенный резерв не проверить);
  *                  filledSize площадки больше без подтверждённых исполнений
  *                  → ORDER_PROGRESS_UNEXPLAINED
  * ```
@@ -1648,6 +1656,14 @@ function planOrders(ctx: PlanContext, decisions: Decisions, working: Map<string,
     if (mismatch.kind !== 'STATE_DIFFERS') continue;
     const current = working.get(key);
     if (current === undefined) continue;
+    if (!current.filledSize.equals(venue.filledSize) && current.side === 'SELL' && !ctx.scopeAssets.has(assetIdToString(current.asset))) {
+      decisions.defer(
+        mismatch,
+        'ASSET_OUT_OF_SCOPE',
+        `order ${key} sells asset ${assetIdToString(current.asset)} outside scope: its token reservation cannot be checked, so its progress is not changed`,
+      );
+      continue;
+    }
     if (!current.filledSize.equals(venue.filledSize)) {
       decisions.defer(
         mismatch,

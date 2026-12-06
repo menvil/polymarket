@@ -62,7 +62,9 @@ import type { AccountMismatch, AccountStateComparison } from './accountStateComp
  * RESERVE_NOT_CONFIRMED         живой заявке нужен резерв, а резерв её
  *                               стороны не подтверждён
  * ASSET_OUT_OF_SCOPE            SELL на активе вне scope — его токенный учёт
- *                               этим проходом не проверен
+ *                               этим проходом не проверен: внешняя такая
+ *                               заявка не импортируется, прогресс локальной
+ *                               не меняется
  * ORDER_TRANSITION_UNSUPPORTED  переход заявки потребовал бы неизвестного
  *                               локального атрибута (причины REJECTED)
  * DEPENDS_ON_DEFERRED           исправление зависит от отложенного изменения
