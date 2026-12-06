@@ -1,0 +1,36 @@
+apps/collect-data/__tests__/processBootstrap.test.ts
+  s_229ddb4e5aa529::t_78a71dc3a3847a 63-64,67-68
+apps/collect-data/src/runtime/DataCollector.ts
+  s_229ddb4e5aa529::t_2d5908af05e7ec 736-755
+apps/collect-data/__tests__/DataCollectorConfig.test.ts
+  s_229ddb4e5aa529::t_78a71dc3a3847a 451-455
+apps/collect-data/src/runtime/processBootstrap.ts
+  s_229ddb4e5aa529::t_2d5908af05e7ec 180-191,196-199,202-203,211-212
+apps/collect-data/src/main.ts
+  s_229ddb4e5aa529::t_bc4646f25cc992 176,200,205-209
+  s_229ddb4e5aa529::t_2d5908af05e7ec 177,179-191
+apps/collect-data/docs/collect-data.md
+  s_229ddb4e5aa529::t_73a9cbace0547e 134-139,175-180,185-187,196-198
+scripts/checkpoint-raw-live.mts
+  s_229ddb4e5aa529::t_73a9cbace0547e 521-524
+apps/collect-data/__tests__/DataCollector.test.ts
+  s_229ddb4e5aa529::t_78a71dc3a3847a 337-352
+apps/collect-data/src/config.ts
+  s_229ddb4e5aa529::t_2d5908af05e7ec 278-279
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "d8692a3ae30b321ab2f2fd4163ecbd8a5a9b6379",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
