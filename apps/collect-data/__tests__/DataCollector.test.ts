@@ -334,6 +334,22 @@ describe('циклы control-тика независимы (CTRL-05)', () => {
     expect(Date.now() - startedAt).toBeLessThan(2_000);
   });
 
+  it('остановка при повисшем PM-проходе всё равно проходит лестницу: буферы сбрасываются', async () => {
+    // Ждать повисший проход весь бюджет значило бы не выполнить ни одного
+    // шага: recorder не закрыт (буферы не сброшены), source не закрыт.
+    const { contour, collector } = makeCollector();
+    contour.polymarketControlRuntime.hold = true;
+    await collector.start();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+    const startedAt = Date.now();
+    await collector.close();
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(contour.recorder.closeCalls).toBe(1);
+    expect(contour.log.calls).toContain('polymarketSource.close');
+    expect(contour.log.calls).toContain('bus.close');
+  });
+
   it('ручной tick() присоединяется к идущему проходу, а не запускает второй', async () => {
     const { contour, collector } = makeCollector();
     contour.polymarketControlRuntime.hold = true;

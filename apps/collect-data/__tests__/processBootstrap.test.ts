@@ -60,9 +60,12 @@ describe('installShutdownHandlers', () => {
     await stopped;
     expect(target.calls()).toBe(1);
     expect(disposed).toBe(1);
-    // После конца остановки обработчики сняты — поведение по умолчанию возвращено.
+    // После конца остановки обработчики сняты — поведение по умолчанию возвращено,
+    // в том числе для фатальных ошибок работы, пережившей бюджет остановки.
     expect(signals.listenerCount('SIGTERM')).toBe(0);
     expect(signals.listenerCount('SIGINT')).toBe(0);
+    expect(signals.listenerCount('uncaughtException')).toBe(0);
+    expect(signals.listenerCount('unhandledRejection')).toBe(0);
   });
 
   it('отказ close() всё равно завершает остановку и снимает обработчики', async () => {

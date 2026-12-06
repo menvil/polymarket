@@ -448,4 +448,9 @@ describe('удалённые переменные окружения', () => {
     process.env[key] = '24';
     expect(() => loadConfig()).toThrow(new RegExp(`${key} is no longer supported`));
   });
+
+  it.each(REMOVED)('%s с пустым значением — «не задано», как у остальных переменных', (key) => {
+    process.env[key] = '';
+    expect(() => loadConfig()).not.toThrow();
+  });
 });

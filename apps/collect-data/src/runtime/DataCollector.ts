@@ -733,7 +733,26 @@ export class DataCollector {
         await Promise.allSettled([...this._activeTicks]);
       }
     })();
-    await Promise.race([drainTicks, deadline]);
+    // Идущие проходы циклов ждём не дольше трети бюджета. Ждать их весь
+    // бюджет значило бы при повисшем PM-проходе (subscribe() SDK без
+    // таймаута) не выполнить НИ ОДНОГО шага лестницы: буферы recorder-а не
+    // сброшены, fallback-архивы не записаны, а закрытие source — тот шаг,
+    // который мог бы освободить повисший вызов, — так и не начат. Шаги
+    // лестницы рассчитаны на работу рядом с идущими операциями: закрытие
+    // компонента обрывает или пережидает их само.
+    let laneGraceTimer: ReturnType<typeof setTimeout> | undefined;
+    const laneGrace = new Promise<void>((resolve) => {
+      laneGraceTimer = setTimeout(resolve, Math.floor(Math.max(0, deadlineAtMs - Date.now()) / 3));
+      laneGraceTimer.unref?.();
+    });
+    await Promise.race([drainTicks, deadline, laneGrace]);
+    clearTimeout(laneGraceTimer);
+    const stuckLanes = this._lanes.filter((lane) => lane.inFlight !== null).map((lane) => lane.name);
+    if (stuckLanes.length > 0 && !expired) {
+      this._logger.warn('Control lane passes still running at shutdown; proceeding with the shutdown ladder', {
+        lanes: stuckLanes,
+      });
+    }
 
     const steps: ShutdownStep[] = [
       // 1. Доводим до конца УЖЕ начатые записи. Истёкшие сессии входят в

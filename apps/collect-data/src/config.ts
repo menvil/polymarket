@@ -275,7 +275,8 @@ export function loadConfig(): CollectorConfig {
       MARKET_SCAN_PAUSE_MS: 'discovery runs on the control tick (COLLECTOR_CONTROL_TICK_MS)',
     };
     for (const [name, replacement] of Object.entries(removed)) {
-      if (process.env[name] !== undefined) {
+      // Пустое значение — «не задано», как у остальных переменных.
+      if (process.env[name] !== undefined && process.env[name] !== '') {
         throw new Error(`Env var ${name} is no longer supported (${replacement}); remove it from the environment`);
       }
     }

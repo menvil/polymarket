@@ -177,14 +177,30 @@ export function installShutdownHandlers(options: {
   return new Promise<void>((resolve) => {
     const onSigint = (): void => finish('SIGINT');
     const onSigterm = (): void => finish('SIGTERM');
+    const onUncaughtException = (error: Error): void => {
+      logger.fatal('Uncaught exception, shutting down', { error: error.stack ?? error.message });
+      process.exitCode = 1;
+      finish('uncaughtException');
+    };
+    const onUnhandledRejection = (reason: unknown): void => {
+      logger.fatal('Unhandled rejection, shutting down', {
+        error: reason instanceof Error ? (reason.stack ?? reason.message) : String(reason),
+      });
+      process.exitCode = 1;
+      finish('unhandledRejection');
+    };
     let finished = false;
     const complete = (): void => {
       if (finished) return;
       finished = true;
-      // Остановка завершена — защищать больше нечего: поведение сигналов
-      // по умолчанию возвращается в предсказуемой точке.
+      // Остановка завершена — защищать больше нечего: поведение по
+      // умолчанию возвращается в предсказуемой точке. Для фатальных ошибок
+      // это важно отдельно: работа, пережившая бюджет остановки, иначе
+      // падала бы молча («Shutdown already in progress»), а процесс жил.
       signals.off('SIGINT', onSigint);
       signals.off('SIGTERM', onSigterm);
+      signals.off('uncaughtException', onUncaughtException);
+      signals.off('unhandledRejection', onUnhandledRejection);
       resolve();
     };
     function finish(reason: string): void {
@@ -192,17 +208,7 @@ export function installShutdownHandlers(options: {
     }
     signals.on('SIGINT', onSigint);
     signals.on('SIGTERM', onSigterm);
-    signals.on('uncaughtException', (error: Error) => {
-      logger.fatal('Uncaught exception, shutting down', { error: error.stack ?? error.message });
-      process.exitCode = 1;
-      finish('uncaughtException');
-    });
-    signals.on('unhandledRejection', (reason: unknown) => {
-      logger.fatal('Unhandled rejection, shutting down', {
-        error: reason instanceof Error ? (reason.stack ?? reason.message) : String(reason),
-      });
-      process.exitCode = 1;
-      finish('unhandledRejection');
-    });
+    signals.on('uncaughtException', onUncaughtException);
+    signals.on('unhandledRejection', onUnhandledRejection);
   });
 }

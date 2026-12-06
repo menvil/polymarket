@@ -173,9 +173,22 @@ const statusInterval = setInterval(() => {
 statusInterval.unref();
 
 let started = false;
+let failed = false;
+const starting = collector.start();
 try {
-  await collector.start();
-  started = true;
+  // Остановка может прийти во время запуска: тогда запуск прерывается (или
+  // её бюджет истекает, пока он висит), и ждать его дальше незачем — иначе
+  // процесс писал бы «running» уже после «Shutdown complete» или стоял бы на
+  // зависшем startup cleanup.
+  const first = await Promise.race([
+    starting.then(() => 'started' as const),
+    stopped.then(() => 'stopped' as const),
+  ]);
+  started = first === 'started' && collector.state === 'running';
+  if (!started) {
+    // Поздний отказ прерванного запуска — уже не повод для FATAL.
+    void starting.catch(() => undefined);
+  }
 } catch (error) {
   // start() уже откатил всё, что успел поднять, — держать процесс живым
   // нечем и незачем; зарегистрированные обработчики сигналов event loop
@@ -184,12 +197,16 @@ try {
     error: error instanceof Error ? (error.stack ?? error.message) : String(error),
   });
   process.exitCode = 1;
+  failed = true;
   clearInterval(statusInterval);
   bootstrap.dispose();
 }
 
-if (started) {
-  logger.info('Collector running. Press Ctrl+C to stop.');
+if (!failed) {
+  if (started) {
+    logger.info('Collector running. Press Ctrl+C to stop.');
+  }
+  // Остановка, прервавшая запуск, уже идёт или закончилась — дождаться её.
   await stopped;
   clearInterval(statusInterval);
 }
