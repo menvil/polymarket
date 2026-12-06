@@ -82,3 +82,32 @@ describe('RecentVenueTradeIds', () => {
     expect(() => new RecentVenueTradeIds(1.5)).toThrow(RangeError);
   });
 });
+
+describe('forget снимает идентификатор целиком (DATA-03)', () => {
+  it('add A → forget A → add B, A, C → A не принимается повторно', () => {
+    // Раньше forget оставлял слот A в очереди вытеснения: при ёмкости 2
+    // старый слот вытеснял НОВУЮ регистрацию A, и повтор A проходил.
+    const seen = new RecentVenueTradeIds(2);
+    expect(seen.registerIfNew('A')).toBe(true);
+    expect(seen.forget('A')).toBe(true);
+    expect(seen.registerIfNew('B')).toBe(true);
+    expect(seen.registerIfNew('A')).toBe(true);
+    expect(seen.registerIfNew('C')).toBe(true); // вытесняет B — старейший живой
+    expect(seen.registerIfNew('A')).toBe(false);
+    expect(seen.registerIfNew('B')).toBe(true);
+  });
+
+  it('серия «зарегистрировал → забыл» не растит память', () => {
+    const seen = new RecentVenueTradeIds(4);
+    for (let index = 0; index < 10_000; index += 1) {
+      seen.registerIfNew(`id-${index}`);
+      seen.forget(`id-${index}`);
+    }
+    expect(seen.size).toBe(0);
+    // Окно работает как новое: ёмкость и порядок вытеснения прежние.
+    for (const id of ['a', 'b', 'c', 'd', 'e']) seen.registerIfNew(id);
+    expect(seen.size).toBe(4);
+    expect(seen.registerIfNew('a')).toBe(true); // a вытеснен первым
+    expect(seen.registerIfNew('e')).toBe(false);
+  });
+});
