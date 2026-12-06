@@ -1,0 +1,28 @@
+docs/guides/collector-market-lifecycle.md
+  s_229ddb4e5aa529::t_547ac5b6ceaca3 276-280
+apps/collect-data/__tests__/helpers/fakes.ts
+  s_229ddb4e5aa529::t_a64cb1b8b200f4 297-298,304-306,357-358,364-366
+apps/collect-data/__tests__/DataCollector.test.ts
+  s_229ddb4e5aa529::t_a64cb1b8b200f4 230-260
+apps/collect-data/docs/collect-data.md
+  s_229ddb4e5aa529::t_547ac5b6ceaca3 181-199
+apps/collect-data/src/runtime/DataCollector.ts
+  s_229ddb4e5aa529::t_f245fb50c7e59f 65-69
+  s_229ddb4e5aa529::t_a067d43da50510 262-268,271-283,815-824,827-828,832,856,865-871,891-922,924-933
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "37674ecf1bd9560829bf8b6547eb88543e142ae3",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
