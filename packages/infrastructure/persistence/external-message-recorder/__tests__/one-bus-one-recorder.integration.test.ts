@@ -53,7 +53,7 @@ type ContourMessage = PolymarketExternalMessage | CexExternalMessage;
  * меняется). Запас в 2s существенен: publish/flush/ассерты первой фазы
  * обязаны уложиться ВНУТРИ одного окна даже под нагрузкой параллельных
  * suite-ов — иначе boundary-sweep начнёт ротацию прямо во время чтения
- * незавершённого `.jsonl` (источник flake при 600ms).
+ * незавершённого `.jsonl.part` (источник flake при 600ms).
  */
 const WINDOW_MS = 2_000;
 
@@ -201,7 +201,7 @@ describe('one bus / one recorder (PART 25)', () => {
     await cexStorage.flush();
 
     // ── Polymarket market-session файл: V2-наблюдение SDK-события ──
-    const marketFiles = listTree(polymarketDir).filter((f) => f.endsWith('.jsonl'));
+    const marketFiles = listTree(polymarketDir).filter((f) => f.endsWith('.jsonl.part'));
     expect(marketFiles).toHaveLength(1);
     expect(marketFiles[0]).toContain(`${path.sep}polymarket${path.sep}`);
     const marketLines = fs.readFileSync(marketFiles[0]!, 'utf8').trimEnd().split('\n');
@@ -215,7 +215,7 @@ describe('one bus / one recorder (PART 25)', () => {
     expect(marketLines[1]).not.toContain('exchangeId');
 
     // ── CEX оконные партиции: orderbook и trades раздельно (TEST D/E) ──
-    const cexFiles = listTree(cexDir).filter((f) => f.endsWith('.jsonl'));
+    const cexFiles = listTree(cexDir).filter((f) => f.endsWith('.jsonl.part'));
     expect(cexFiles).toHaveLength(2);
     const obFile = cexFiles.find((f) => f.includes('_orderbook_'))!;
     const tradeFile = cexFiles.find((f) => f.includes('_trades_'))!;
@@ -287,8 +287,8 @@ describe('one bus / one recorder (PART 25)', () => {
     await recorder.close();
     expect(cexStorage.isClosed).toBe(true);
     // Незавершённых .jsonl не осталось ни в одном storage
-    expect(listTree(polymarketDir).filter((f) => f.endsWith('.jsonl'))).toHaveLength(0);
-    expect(listTree(cexDir).filter((f) => f.endsWith('.jsonl'))).toHaveLength(0);
+    expect(listTree(polymarketDir).filter((f) => f.endsWith('.jsonl.part'))).toHaveLength(0);
+    expect(listTree(cexDir).filter((f) => f.endsWith('.jsonl.part'))).toHaveLength(0);
   });
 
   it('RTDS коэкзистирует с CEX-политикой: fan-out в market-файлы, без утечки в партиции', async () => {
@@ -356,7 +356,7 @@ describe('one bus / one recorder (PART 25)', () => {
     await cexStorage.flush();
 
     // ── Market-файлы: у каждого рынка свой набор RTDS-строк, payload-only ──
-    const marketFiles = listTree(polymarketDir).filter((f) => f.endsWith('.jsonl'));
+    const marketFiles = listTree(polymarketDir).filter((f) => f.endsWith('.jsonl.part'));
     expect(marketFiles).toHaveLength(2);
     const byMarket = new Map<string, string[]>();
     for (const file of marketFiles) {
@@ -382,7 +382,7 @@ describe('one bus / one recorder (PART 25)', () => {
     }
 
     // ── RTDS не утёк в CEX-партиции; CEX-политика жива в той же композиции ──
-    const cexFiles = listTree(cexDir).filter((f) => f.endsWith('.jsonl'));
+    const cexFiles = listTree(cexDir).filter((f) => f.endsWith('.jsonl.part'));
     expect(cexFiles).toHaveLength(1);
     const cexContent = fs.readFileSync(cexFiles[0]!, 'utf8');
     expect(cexContent).not.toContain('prices.crypto');
@@ -409,7 +409,7 @@ describe('one bus / one recorder (PART 25)', () => {
     // Первый рынок заархивирован; второй остаётся активным .jsonl и получил
     // позднее RTDS-событие общего фида (routing первого снят per-feed)
     expect(listTree(polymarketDir).filter((f) => f.endsWith('.jsonl.gz'))).toHaveLength(1);
-    const activeFiles = listTree(polymarketDir).filter((f) => f.endsWith('.jsonl'));
+    const activeFiles = listTree(polymarketDir).filter((f) => f.endsWith('.jsonl.part'));
     expect(activeFiles).toHaveLength(1);
     const activeLines = fs.readFileSync(activeFiles[0]!, 'utf8').trimEnd().split('\n');
     expect((JSON.parse(activeLines[0]!) as { marketId?: string }).marketId).toBe(SECOND_MARKET_ID);
@@ -439,7 +439,7 @@ describe('one bus / one recorder (PART 25)', () => {
     });
     await cexStorage.flush();
 
-    const files = listTree(cexDir).filter((f) => f.endsWith('.jsonl'));
+    const files = listTree(cexDir).filter((f) => f.endsWith('.jsonl.part'));
     expect(files).toHaveLength(2);
     const binanceFile = files.find((f) => f.includes(`${path.sep}binance${path.sep}`))!;
     const bybitFile = files.find((f) => f.includes(`${path.sep}bybit${path.sep}`))!;

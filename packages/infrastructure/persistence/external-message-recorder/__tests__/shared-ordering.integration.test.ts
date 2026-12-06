@@ -159,7 +159,7 @@ describe('TEST B: первое наблюдение lazy-сессии — пер
     await publishMarket(createBookEvent({ hash: '0xsecond' }));
     await marketStorage.flush();
 
-    const marketFile = listTree(tmpDir).find((file) => file.endsWith('.jsonl'))!;
+    const marketFile = listTree(tmpDir).find((file) => file.endsWith('.jsonl.part'))!;
     const observations = observationsOf(marketFile);
 
     expect(recorder.getStats().marketSessionsAdmitted).toBe(1);
@@ -198,7 +198,7 @@ describe('TEST F: общий порядок наблюдений пережив�
     await marketStorage.flush();
     await cexStorage.flush();
 
-    const files = listTree(tmpDir).filter((file) => file.endsWith('.jsonl'));
+    const files = listTree(tmpDir).filter((file) => file.endsWith('.jsonl.part'));
     // Данные ФИЗИЧЕСКИ разложены по разным файлам — сводить их в один не нужно
     expect(files.length).toBeGreaterThanOrEqual(2);
 
