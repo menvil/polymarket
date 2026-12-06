@@ -1,0 +1,24 @@
+packages/foundation/message-bus/src/MessageBus.ts
+  s_229ddb4e5aa529::t_7a36adfd5b1339 352-356,361,447-461,466-467,476-494
+packages/foundation/message-bus/__tests__/MessageBus.observer.test.ts
+  s_229ddb4e5aa529::t_b8c89a30c64228 1-61,65-99
+  s_229ddb4e5aa529::t_a202480ae5e7de 62-64
+packages/foundation/message-bus/README.md
+  ai_agent 235-244
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "4ccf55544218dbf9f03223a38cf57b64f5b2a265",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
