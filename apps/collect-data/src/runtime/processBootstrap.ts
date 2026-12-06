@@ -101,10 +101,21 @@ export interface ShutdownTarget {
 }
 
 /**
+ * Часть `process`, через которую ставятся обработчики остановки.
+ *
+ * @remarks
+ * Выделена ради теста: подписки на сигналы проверяются на подставном
+ * эмиттере, а не на настоящем процессе Jest-воркера.
+ */
+export type ShutdownSignalSource = Pick<NodeJS.Process, 'on' | 'off'>;
+
+/**
  * Устанавливает единственный охраняемый путь остановки процесса.
  *
- * @param options - Цель остановки, process-хэндл и логгер
+ * @param options - Цель остановки, process-хэндл, логгер и (для тестов)
+ *   источник сигналов
  * @returns Promise, разрешающийся после завершения остановки
+ * @throws Не бросает
  *
  * @remarks
  * Повторный сигнал НЕ запускает вторую параллельную остановку: `SIGINT`,
@@ -112,6 +123,18 @@ export interface ShutdownTarget {
  * ровно один раз. `process.exit()` не вызывается — процесс обязан
  * завершиться сам, когда не осталось живых хэндлов; принудительный выход
  * замаскировал бы утечку таймера или незакрытый поток.
+ *
+ * ### Почему обработчики сигналов — `on`, а не `once`
+ *
+ * `once` снимает обработчик на первом сигнале, и второй такой же сигнал
+ * (повторный `pm2 stop`, двойной Ctrl+C, сигнал группе процессов под
+ * `npm start`) получал поведение Node по умолчанию — немедленное
+ * завершение посреди остановки: буферы не сброшены, fallback-архивы
+ * ожидающих рынков не записаны. Поэтому обработчики держатся, пока
+ * остановка не завершена, повторные сигналы только логируются, а снимаются
+ * обработчики после её конца. Отдельного режима «второй сигнал —
+ * принудительный выход» нет: остановку ограничивает собственный бюджет
+ * (`COLLECTOR_SHUTDOWN_DEADLINE_MS`) и `kill_timeout` супервизора.
  *
  * @example
  * ```typescript
@@ -124,8 +147,10 @@ export function installShutdownHandlers(options: {
   readonly target: ShutdownTarget;
   readonly bootstrap: ProcessBootstrap;
   readonly logger: ILogger;
+  readonly signals?: ShutdownSignalSource;
 }): Promise<void> {
   const { target, bootstrap, logger } = options;
+  const signals = options.signals ?? process;
   let shutdownRun: Promise<void> | null = null;
 
   const shutdown = (reason: string): Promise<void> => {
@@ -150,17 +175,29 @@ export function installShutdownHandlers(options: {
   };
 
   return new Promise<void>((resolve) => {
-    const finish = (reason: string): void => {
-      void shutdown(reason).then(resolve, resolve);
+    const onSigint = (): void => finish('SIGINT');
+    const onSigterm = (): void => finish('SIGTERM');
+    let finished = false;
+    const complete = (): void => {
+      if (finished) return;
+      finished = true;
+      // Остановка завершена — защищать больше нечего: поведение сигналов
+      // по умолчанию возвращается в предсказуемой точке.
+      signals.off('SIGINT', onSigint);
+      signals.off('SIGTERM', onSigterm);
+      resolve();
     };
-    process.once('SIGINT', () => finish('SIGINT'));
-    process.once('SIGTERM', () => finish('SIGTERM'));
-    process.on('uncaughtException', (error) => {
+    function finish(reason: string): void {
+      void shutdown(reason).then(complete, complete);
+    }
+    signals.on('SIGINT', onSigint);
+    signals.on('SIGTERM', onSigterm);
+    signals.on('uncaughtException', (error: Error) => {
       logger.fatal('Uncaught exception, shutting down', { error: error.stack ?? error.message });
       process.exitCode = 1;
       finish('uncaughtException');
     });
-    process.on('unhandledRejection', (reason) => {
+    signals.on('unhandledRejection', (reason: unknown) => {
       logger.fatal('Unhandled rejection, shutting down', {
         error: reason instanceof Error ? (reason.stack ?? reason.message) : String(reason),
       });

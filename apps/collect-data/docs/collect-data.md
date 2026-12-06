@@ -76,13 +76,60 @@ ACTIVE → expiresAt (таймер СЕССИИ) → FINALIZING → settlement g
 после квалификации нового коллектора. Полный разбор —
 `docs/guides/collector-market-lifecycle.md`.
 
+### Время metadata в композиции
+
+`createDataCollector` по умолчанию даёт генератору metadata
+`LiveHighResolutionClock` — production-поведение. При наличии такого источника
+генератор НЕ читает инъецированный `clock`, поэтому для replay и PaperClock
+есть опция `highResolutionClock`: `null` — время metadata из `clock` (точность
+до миллисекунды), свой источник — используется как есть. Без неё lifecycle жил
+бы по инъецированным часам, а `createdAt` сообщений (и через ingress —
+`firstObservedAtMs` и окна CEX) — по настоящим. Генератор возвращается в
+`CreatedDataCollector.metadataGenerator`.
+
+```typescript
+const { collector, metadataGenerator } = createDataCollector({
+  config,
+  logger,
+  clock: paperClock,
+  highResolutionClock: null, // metadata по paperClock
+});
+```
+
 ## Lifecycle рантайма
 
 ### Старт
 
 ```text
-startup cleanup → recorder.start() → control-loop (runOnce + reconcile)
+startup cleanup → recorder.start() → control-loop (три независимых цикла)
 ```
+
+### Control-тик: три независимых цикла
+
+```text
+polymarket     pmControlRuntime.runOnce → lifecycle.runOnce
+cex            cexController.reconcile(свежие часы)   — только при CEX-спросе
+finalization   finalizer.runOnce
+```
+
+У каждого цикла свой таймер: следующий проход планируется через
+`COLLECTOR_CONTROL_TICK_MS` после завершения СВОЕГО прохода, и пока проход идёт,
+новый не начинается (single-flight).
+
+**Почему не одна цепочка.** Раньше шаги шли подряд, а следующий тик ждал конца
+всей цепочки. Ошибки изолировал `catch`, но не зависание: PM-проход, повисший
+на `subscribe()` SDK (у `connect()` нет таймаута), останавливал CEX-сверку,
+финализатор и lifecycle молча, без строки в логе. Теперь повисший цикл стоит
+один, а остальные работают. Застрявший проход виден в `status().controlLanes`
+(`running`, `runningForMs`, `runs`), а через минуту в логе появляется
+`Control lane pass is still running; other lanes continue`.
+
+**Почему lifecycle в PM-цикле.** Снос сирот в `lifecycle.runOnce` опирается на
+то, что PM-проход этого тика дождан. Граница датасета от этого не зависит:
+истечение держит таймер сессии.
+
+**Момент CEX-решения** — свежие показания часов прямо перед сверкой: CEX не
+делит судьбу Gamma и SDK Polymarket.
 
 Recorder подписывается на bus ДО первого control-тика — иначе первое наблюдение
 приобретённого рынка ушло бы в bus, не попав на диск. Отказ любого шага откатывает
@@ -119,12 +166,20 @@ source и discovery, и shared websocket-соединения принадлеж
 Шаг идёт сразу ПОСЛЕ закрытия source — раньше это рвало бы соединение под работающим
 итератором.
 
-Запуск и остановка сериализованы: сигнал, пришедший во время `start()`, дожидается
-завершения подъёма и только потом гасит контур — иначе остановка «закрыла» бы
-источники, которые запуск продолжает поднимать.
+Запуск и остановка сериализованы, а бюджет остановки отсчитывается от ЗАПРОСА
+остановки. Сигнал, пришедший во время `start()`, ждёт запуск не дольше бюджета;
+после startup cleanup запуск проверяет, не запросили ли остановку, и если да —
+откатывается (закрывает шину), не поднимая recorder и тики. Поэтому поздно
+завершившийся cleanup не оставит работающий контур после `stopped`.
 
 `SIGINT`, `SIGTERM` и фатальная ошибка сходятся в ОДИН охраняемый путь остановки:
-повторный сигнал не запускает вторую параллельную остановку.
+повторный сигнал не запускает вторую параллельную остановку. Обработчики сигналов
+держатся (`process.on`, не `once`) до конца остановки и снимаются после неё.
+С `once` второй такой же сигнал (повторный `pm2 stop`, двойной Ctrl+C, сигнал
+группе процессов под `npm start`) получал поведение Node по умолчанию и убивал
+процесс посреди остановки — буферы не сброшены, fallback-архивы не записаны.
+Режима «второй сигнал — принудительный выход» нет: остановку ограничивает бюджет
+`COLLECTOR_SHUTDOWN_DEADLINE_MS` и `kill_timeout` супервизора.
 
 ## Наблюдаемость
 
@@ -182,13 +237,27 @@ Polymarket-архивы пишутся с `formatVersion: 2` — строки 2+
 | `MARKET_DISCOVERY_*_KEYWORDS`    | Keyword-селекторы → `PolymarketPolicy.title`        |
 | `MARKET_DISCOVERY_MIN_SPREAD` / `_MIN_LIQUIDITY` | Пороги → `minSpread`/`minLiquidity` policy |
 | `DISCOVERY_WINDOW_HOURS`         | Окно обзора каталога; не задано — canonical дефолт discovery (6ч) |
-| `COLLECTOR_CONTROL_TICK_MS`      | Пауза между control-тиками (по умолчанию 5000)      |
+| `COLLECTOR_CONTROL_TICK_MS`      | Пауза между проходами каждого control-цикла, целое мс `1..2147483647` (по умолчанию 5000) |
+| `DATA_COLLECTION_FLUSH_INTERVAL_MS` / `CEX_FLUSH_INTERVAL_MS` | Период сброса буферов, целое мс `1..2147483647` (по умолчанию 10000 / 5000) |
 | `COLLECTOR_SETTLEMENT_GRACE_MS`  | Boundary grace settlement-потока, мс `>= 0` (по умолчанию 5000) |
 | `COLLECTOR_ENRICHMENT_RETRY_MS`  | Пауза между Gamma-попытками рынка, мс `> 0` (по умолчанию 30000) |
 | `COLLECTOR_ENRICHMENT_MAX_WAIT_MS` | Бюджет ожидания официальной резолюции, мс `> 0` (по умолчанию 3600000) |
 | `CEX_CONFIG_FILE` / `CEX_CONFIG` | Конфигурация бирж; не задана — CEX выключен         |
 | `CEX_WINDOW_MINUTES`             | Размер окна партиции (по умолчанию — 5)             |
 | `DNS_OVERRIDE_ENABLED`           | Обход подменённого DNS провайдера                   |
+
+Задержки таймеров проверяются на старте: целое число миллисекунд в
+`1..2147483647`. Больше (и `Infinity`, и дробь) таймер Node молча превращает в
+1 мс — `COLLECTOR_CONTROL_TICK_MS=Infinity` раньше давал PM-проход каждую
+миллисекунду. Программная конфигурация (`toDataCollectorConfig`, конструктор
+`DataCollector`) проверяется так же и не подменяет невалидное значение дефолтом.
+
+`MARKET_DISCOVERY_MIN_TIME_TO_EXPIRY_HOURS`, `WS_RECONNECT_DELAY_MS` и
+`MARKET_SCAN_PAUSE_MS` удалены: с переезда на V2-рантайм они читались, но ни на
+что не влияли (время до истечения решает планировщик подписок — строгий
+pre-open и lead-time; переподключение ведут SDK и надзор за потоками;
+обход каталога идёт по control-тику). Заданная удалённая переменная — отказ
+старта с подсказкой, а не молчаливое игнорирование.
 
 Отбор рынков теперь — owner policy (`family CRYPTO_UP_DOWN` + активы/номиналы/
 keyword-селекторы), а не keyword-фильтр discovery. Формат `cex-config.json`

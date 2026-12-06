@@ -18,15 +18,12 @@ function baseConfig(overrides: Partial<CollectorConfig> = {}): CollectorConfig {
     dnsOverrideEnabled: false,
     gammaApiBaseUrl: 'https://gamma-api.polymarket.com',
     wsUrl: 'wss://ws-subscriptions-clob.polymarket.com/ws/market',
-    wsReconnectDelayMs: 3000,
-    minTimeToExpiryHours: 0,
     minSpread: 0,
     minLiquidity: 0,
     maxMarkets: 50,
     requiredKeywords: [],
     anyOfKeywords: [],
     excludedKeywords: [],
-    marketScanPauseMs: 30_000,
     outputDir: './data/snapshots',
     sourceSubDir: 'polymarket',
     compression: 'gzip',
@@ -392,5 +389,63 @@ describe('COLLECTOR_SHUTDOWN_DEADLINE_MS', () => {
     expect(() => loadConfig()).toThrow(/finite number of milliseconds/);
     process.env[KEY] = 'abc';
     expect(() => loadConfig()).toThrow(/finite number of milliseconds/);
+  });
+});
+
+describe('задержки таймеров: тик и сброс буферов', () => {
+  const TIMER_KEYS = ['COLLECTOR_CONTROL_TICK_MS', 'DATA_COLLECTION_FLUSH_INTERVAL_MS', 'CEX_FLUSH_INTERVAL_MS'] as const;
+
+  afterEach(() => {
+    for (const key of TIMER_KEYS) delete process.env[key];
+  });
+
+  it.each(TIMER_KEYS.flatMap((key) => ['Infinity', '3000000000', '0.5', '0', '-5', 'abc'].map((value) => [key, value] as const)))(
+    '%s = %s → отказ старта',
+    (key, value) => {
+      // Таймер Node превращает Infinity и всё, что больше 2^31−1, в 1 мс:
+      // тик стал бы циклом с шагом 1 мс. Ноль и отрицательные — тот же цикл,
+      // дробь — опечатка.
+      process.env[key] = value;
+      expect(() => loadConfig()).toThrow(key);
+    },
+  );
+
+  it.each(TIMER_KEYS)('%s = 2147483647 принимается — предел таймера', (key) => {
+    process.env[key] = '2147483647';
+    expect(() => toDataCollectorConfig(loadConfig())).not.toThrow();
+  });
+
+  it('не заданы → прежние умолчания доезжают до рантайма', () => {
+    const runtime = toDataCollectorConfig(loadConfig());
+    expect(runtime.control.tickMs).toBe(5_000);
+    expect(runtime.polymarket.flushIntervalMs).toBe(10_000);
+    expect(runtime.cex.flushIntervalMs).toBe(5_000);
+  });
+
+  const PROGRAMMATIC: ReadonlyArray<readonly ['controlTickMs' | 'shutdownDeadlineMs' | 'flushIntervalMs' | 'cexFlushIntervalMs', number]> = [
+    ['controlTickMs', Infinity],
+    ['controlTickMs', 0],
+    ['shutdownDeadlineMs', Infinity],
+    ['shutdownDeadlineMs', 3_000_000_000],
+    ['flushIntervalMs', 0.5],
+    ['cexFlushIntervalMs', -1],
+  ];
+  it.each(PROGRAMMATIC)('программный ввод %s = %s → отказ, а не молчаливый дефолт', (field, value) => {
+    expect(() => toDataCollectorConfig(baseConfig({ [field]: value }))).toThrow(field);
+  });
+});
+
+describe('удалённые переменные окружения', () => {
+  const REMOVED = ['MARKET_DISCOVERY_MIN_TIME_TO_EXPIRY_HOURS', 'WS_RECONNECT_DELAY_MS', 'MARKET_SCAN_PAUSE_MS'] as const;
+
+  afterEach(() => {
+    for (const key of REMOVED) delete process.env[key];
+  });
+
+  it.each(REMOVED)('%s задана → отказ старта с подсказкой', (key) => {
+    // Переменная читалась, но ни на что не влияла: оператор считал бы, что
+    // она действует.
+    process.env[key] = '24';
+    expect(() => loadConfig()).toThrow(new RegExp(`${key} is no longer supported`));
   });
 });

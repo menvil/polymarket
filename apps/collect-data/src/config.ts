@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { isTimerDelayMs, MAX_TIMER_DELAY_MS } from './runtime/DataCollectorConfig.js';
 
 /**
  * Конфигурация скрипта сбора данных.
@@ -31,12 +32,6 @@ export interface CollectorConfig {
   /** URL Polymarket WebSocket */
   readonly wsUrl: string;
 
-  /** Задержка перереподключения WS (мс) */
-  readonly wsReconnectDelayMs: number;
-
-  /** Минимальное время до истечения рынка (часы) */
-  readonly minTimeToExpiryHours: number;
-
   /** Минимальный спред */
   readonly minSpread: number;
 
@@ -54,9 +49,6 @@ export interface CollectorConfig {
 
   /** Запрещённые ключевые слова */
   readonly excludedKeywords: readonly string[];
-
-  /** Интервал пересканирования рынков (мс) */
-  readonly marketScanPauseMs: number;
 
   /** Директория для записи снапшотов (например `./data/snapshots`) */
   readonly outputDir: string;
@@ -153,7 +145,8 @@ export interface CollectorConfig {
  * Загружает и валидирует конфигурацию из переменных окружения.
  *
  * @returns Типизированный объект конфигурации
- * @throws {Error} Если обязательная переменная окружения не задана
+ * @throws {Error} Если обязательная переменная окружения не задана, задержка
+ *   таймера не целое число в `1..2^31−1` либо задана удалённая переменная
  *
  * @example
  * ```typescript
@@ -224,14 +217,68 @@ export function loadConfig(): CollectorConfig {
     const val = process.env[name];
     if (!val) return undefined;
     const n = Number(val);
-    const min = options.allowZero ? 0 : 1;
-    if (!Number.isFinite(n) || n < min) {
+    if (!isTimerDelayMs(n, options)) {
       throw new Error(
         `Env var ${name} must be a finite number of milliseconds ` +
-          `${options.allowZero ? '>= 0' : '> 0'}, got: ${val}`,
+          `(integer ${options.allowZero ? '>= 0' : '> 0'} and <= ${String(MAX_TIMER_DELAY_MS)}), got: ${val}`,
       );
     }
     return n;
+  }
+
+  /**
+   * Читает задержку таймера с умолчанием: тик, период сброса буферов.
+   *
+   * @param name - Имя переменной окружения
+   * @param fallback - Значение, если переменная не задана
+   * @returns Целое число миллисекунд в `1..2^31−1`
+   * @throws {Error} Если значение нечисловое, дробное, не больше нуля либо
+   *   больше предела таймера Node
+   *
+   * @remarks
+   * Раньше эти значения читались как «любое число»: `Infinity` и
+   * `3000000000` проходили, а таймер Node превращал их в 1 мс —
+   * `COLLECTOR_CONTROL_TICK_MS=Infinity` давал PM-проход каждую миллисекунду.
+   *
+   * @example
+   * ```typescript
+   * timerMs('COLLECTOR_CONTROL_TICK_MS', 5_000);
+   * ```
+   */
+  function timerMs(name: string, fallback: number): number {
+    return optionalDurationMs(name, { allowZero: false }) ?? fallback;
+  }
+
+  /**
+   * Отказывает на старте, если задана переменная, которой больше нет.
+   *
+   * @throws {Error} Если задана любая из удалённых переменных
+   *
+   * @remarks
+   * `MARKET_DISCOVERY_MIN_TIME_TO_EXPIRY_HOURS`, `WS_RECONNECT_DELAY_MS` и
+   * `MARKET_SCAN_PAUSE_MS` читались, но ни на что не влияли с переезда на
+   * V2-рантайм: фильтр по времени до истечения заменил планировщик
+   * подписок (строгий pre-open и lead-time), переподключение и
+   * пересканирование ведут сами SDK и control-тик. Молча игнорировать
+   * заданное оператором значение нельзя — он считает, что оно действует.
+   *
+   * @example
+   * ```typescript
+   * rejectRemovedVariables(); // MARKET_SCAN_PAUSE_MS=1000 → Error
+   * ```
+   */
+  function rejectRemovedVariables(): void {
+    const removed: Readonly<Record<string, string>> = {
+      MARKET_DISCOVERY_MIN_TIME_TO_EXPIRY_HOURS:
+        'acquisition timing is owned by the subscription planner (strict pre-open, lead time)',
+      WS_RECONNECT_DELAY_MS: 'reconnects are handled by the SDK and stream supervision',
+      MARKET_SCAN_PAUSE_MS: 'discovery runs on the control tick (COLLECTOR_CONTROL_TICK_MS)',
+    };
+    for (const [name, replacement] of Object.entries(removed)) {
+      if (process.env[name] !== undefined) {
+        throw new Error(`Env var ${name} is no longer supported (${replacement}); remove it from the environment`);
+      }
+    }
   }
 
   /**
@@ -314,34 +361,33 @@ export function loadConfig(): CollectorConfig {
       .filter(Boolean);
   }
 
+  rejectRemovedVariables();
+
   return {
     dnsOverrideEnabled:   optional('DNS_OVERRIDE_ENABLED', 'false') === 'true',
     gammaApiBaseUrl:      optional('GAMMA_API_BASE_URL', 'https://gamma-api.polymarket.com'),
     wsUrl:                optional('POLYMARKET_WS_URL', 'wss://ws-subscriptions-clob.polymarket.com/ws/market'),
-    wsReconnectDelayMs:   optionalNumber('WS_RECONNECT_DELAY_MS', 3000),
-    minTimeToExpiryHours: optionalNumber('MARKET_DISCOVERY_MIN_TIME_TO_EXPIRY_HOURS', 0),
     minSpread:            optionalNumber('MARKET_DISCOVERY_MIN_SPREAD', 0.02),
     minLiquidity:         optionalNumber('MARKET_DISCOVERY_MIN_LIQUIDITY', 100),
     maxMarkets:           optionalNumber('DATA_COLLECTION_MAX_MARKETS', 10),
     requiredKeywords:     parseKeywords('MARKET_DISCOVERY_REQUIRED_KEYWORDS'),
     anyOfKeywords:        parseKeywords('MARKET_DISCOVERY_ANY_OF_KEYWORDS'),
     excludedKeywords:     parseKeywords('MARKET_DISCOVERY_EXCLUDED_KEYWORDS'),
-    marketScanPauseMs:    optionalNumber('MARKET_SCAN_PAUSE_MS', 30_000),
     outputDir:            optional('DATA_COLLECTION_OUTPUT_DIR', './data/snapshots'),
     sourceSubDir:         optional('DATA_COLLECTION_SOURCE_SUBDIR', 'polymarket'),
     cexConfig:            parseCexConfig(),
     compression:          parseCompression('DATA_COLLECTION_COMPRESSION'),
     bufferSize:           optionalNumber('DATA_COLLECTION_BUFFER_SIZE', 100),
-    flushIntervalMs:      optionalNumber('DATA_COLLECTION_FLUSH_INTERVAL_MS', 10_000),
+    flushIntervalMs:      timerMs('DATA_COLLECTION_FLUSH_INTERVAL_MS', 10_000),
     // Дефолты CEX-окон совпадают с дефолтами CexWindowRecorder: legacy-коллектор
     // не передавал эти параметры вовсе, и поведение записи не меняется.
     cexWindowMinutes:     optionalNumberOrUndefined('CEX_WINDOW_MINUTES'),
     cexBufferSize:        optionalNumber('CEX_BUFFER_SIZE', 200),
-    cexFlushIntervalMs:   optionalNumber('CEX_FLUSH_INTERVAL_MS', 5_000),
+    cexFlushIntervalMs:   timerMs('CEX_FLUSH_INTERVAL_MS', 5_000),
     policyAssets:         parseList('COLLECTOR_POLICY_ASSETS'),
     policyDurations:      parseList('COLLECTOR_POLICY_DURATIONS'),
     discoveryWindowHours: optionalNumberOrUndefined('DISCOVERY_WINDOW_HOURS'),
-    controlTickMs:        optionalNumber('COLLECTOR_CONTROL_TICK_MS', 5_000),
+    controlTickMs:        timerMs('COLLECTOR_CONTROL_TICK_MS', 5_000),
     // Через optionalDurationMs, а не optionalNumber: `Infinity` прошёл бы
     // проверку «> 0», и бюджет остановки не сработал бы НИКОГДА — механизм
     // ограничения молча выключился бы вместо того, чтобы отказать.

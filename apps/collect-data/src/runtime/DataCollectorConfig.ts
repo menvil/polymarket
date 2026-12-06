@@ -256,8 +256,59 @@ export interface FinalizationRuntimeConfig {
   readonly enrichmentMaxWaitMs: number;
 }
 
-/** Дефолтная пауза control-тика (мс). */
-const DEFAULT_CONTROL_TICK_MS = 5_000;
+/**
+ * Наибольшая задержка, которую исполняет таймер Node (мс).
+ *
+ * @remarks
+ * Больше (и `Infinity`, и дробь) Node молча превращает в 1 мс с
+ * `TimeoutOverflowWarning`: «пауза тика бесконечна» оборачивалась бы циклом
+ * с шагом 1 мс, а бюджет остановки — немедленным обрывом лестницы.
+ */
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/**
+ * Годится ли значение в задержку таймера Node.
+ *
+ * @param value - Задержка (мс)
+ * @param options - `allowZero` — допустим ли ноль («без ожидания»)
+ * @returns `true` для целого числа в `[min, MAX_TIMER_DELAY_MS]`
+ * @throws Не бросает
+ *
+ * @example
+ * ```typescript
+ * isTimerDelayMs(5_000, { allowZero: false });   // true
+ * isTimerDelayMs(Infinity, { allowZero: false }); // false
+ * ```
+ */
+export function isTimerDelayMs(value: number, options: { readonly allowZero: boolean }): boolean {
+  return Number.isInteger(value) && value >= (options.allowZero ? 0 : 1) && value <= MAX_TIMER_DELAY_MS;
+}
+
+/**
+ * Проверяет задержку таймера из программной конфигурации.
+ *
+ * @param name - Имя поля для текста ошибки
+ * @param value - Задержка (мс)
+ * @returns То же значение
+ * @throws {Error} Если значение не целое число в `[1, MAX_TIMER_DELAY_MS]`
+ *
+ * @remarks
+ * Программный ввод проверяется так же строго, как переменные окружения:
+ * молчаливая подмена невалидного значения дефолтом спрятала бы опечатку.
+ *
+ * @example
+ * ```typescript
+ * requireTimerDelayMs('control.tickMs', 5_000); // 5000
+ * ```
+ */
+export function requireTimerDelayMs(name: string, value: number): number {
+  if (!isTimerDelayMs(value, { allowZero: false })) {
+    throw new Error(
+      `${name} must be an integer number of milliseconds in 1..${String(MAX_TIMER_DELAY_MS)}, got: ${String(value)}`,
+    );
+  }
+  return value;
+}
 
 /**
  * Бюджет остановки по умолчанию (мс).
@@ -613,7 +664,8 @@ function toPolymarketPolicy(config: CollectorConfig): PolymarketPolicy {
  *
  * @param config - Загруженная из окружения `CollectorConfig`
  * @returns Конфигурация рантайма, готовая для `createDataCollector`
- * @throws {Error} Если policy-конфигурация невалидна
+ * @throws {Error} Если policy-конфигурация невалидна либо задержка таймера
+ *   (тик, бюджет остановки, сброс буферов) не целое число в `1..2^31−1`
  *
  * @remarks
  * Fail-fast: невалидная owner policy (в т.ч. `cex-config.json`) не даёт
@@ -633,7 +685,7 @@ export function toDataCollectorConfig(config: CollectorConfig): DataCollectorCon
     polymarket: {
       sourceSubDir: config.sourceSubDir,
       bufferSize: config.bufferSize,
-      flushIntervalMs: config.flushIntervalMs,
+      flushIntervalMs: requireTimerDelayMs('flushIntervalMs', config.flushIntervalMs),
       compression: config.compression,
       ...(environment !== undefined ? { environment } : {}),
     },
@@ -648,15 +700,15 @@ export function toDataCollectorConfig(config: CollectorConfig): DataCollectorCon
       : {}),
     control: {
       acquireLimit: config.maxMarkets,
-      tickMs: config.controlTickMs > 0 ? config.controlTickMs : DEFAULT_CONTROL_TICK_MS,
-      // `> 0` НЕДОСТАТОЧНО: `Infinity > 0` истинно, и бюджет с таким значением
-      // не сработает никогда — ограничение молча выключилось бы.
+      // `> 0` НЕДОСТАТОЧНО: `Infinity > 0` истинно, а таймер Node превращает
+      // его (и любое значение больше 2^31−1) в 1 мс — тик стал бы циклом с
+      // шагом 1 мс, бюджет остановки обрывал бы лестницу сразу. Невалидное
+      // значение — отказ, а не молчаливый дефолт.
+      tickMs: requireTimerDelayMs('controlTickMs', config.controlTickMs),
       shutdownDeadlineMs:
-        config.shutdownDeadlineMs !== undefined &&
-        Number.isFinite(config.shutdownDeadlineMs) &&
-        config.shutdownDeadlineMs > 0
-          ? config.shutdownDeadlineMs
-          : DEFAULT_SHUTDOWN_DEADLINE_MS,
+        config.shutdownDeadlineMs === undefined
+          ? DEFAULT_SHUTDOWN_DEADLINE_MS
+          : requireTimerDelayMs('shutdownDeadlineMs', config.shutdownDeadlineMs),
     },
     collection: {
       settlementGraceMs: config.settlementGraceMs ?? DEFAULT_SETTLEMENT_GRACE_MS,
@@ -668,7 +720,7 @@ export function toDataCollectorConfig(config: CollectorConfig): DataCollectorCon
     cex: {
       exchanges: config.cexConfig === null ? [] : parseCexExchangeConfigs(config.cexConfig),
       bufferSize: config.cexBufferSize,
-      flushIntervalMs: config.cexFlushIntervalMs,
+      flushIntervalMs: requireTimerDelayMs('cexFlushIntervalMs', config.cexFlushIntervalMs),
       compression: config.compression,
       ...(config.cexWindowMinutes !== undefined ? { windowMinutes: config.cexWindowMinutes } : {}),
     },

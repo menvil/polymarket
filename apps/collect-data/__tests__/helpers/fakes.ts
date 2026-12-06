@@ -211,12 +211,17 @@ export class FakeRecorder implements CollectorRecorder {
 export class FakePolymarketStorage implements CollectorPolymarketStorage {
   public cleanupFailure: Error | undefined;
   public cleanupCalls = 0;
+  /** Если задан — cleanup завершается только после него (зависший диск). */
+  public cleanupHold: Promise<void> | undefined;
 
   public constructor(private readonly _log: CallLog) {}
 
   public async cleanup(): Promise<void> {
     this._log.record('polymarketStorage.cleanup');
     this.cleanupCalls++;
+    if (this.cleanupHold !== undefined) {
+      await this.cleanupHold;
+    }
     if (this.cleanupFailure !== undefined) {
       throw this.cleanupFailure;
     }
