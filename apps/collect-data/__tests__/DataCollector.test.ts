@@ -227,6 +227,37 @@ describe('DataCollector.close() — лестница остановки', () => 
     expect(collector.state).toBe('stopped');
   });
 
+  it('приобретение, повисшее в subscribeMarket(), не лишает recorder сброса буферов', async () => {
+    // PM-контроллер дожидается идущих приобретений, а `subscribeMarket()` на
+    // зависшем рукопожатии ждёт до ~301 с. Без доли бюджета шаг съедал всю
+    // остановку: bus.drain и recorder.close не выполнялись вовсе.
+    const { contour, collector } = makeCollector();
+    await collector.start();
+    contour.polymarketController.holdClose = true;
+
+    const startedAt = Date.now();
+    await collector.close();
+
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(contour.log.calls).toContain('polymarketSource.close');
+    expect(contour.log.calls).toContain('bus.drain');
+    expect(contour.recorder.closeCalls).toBe(1);
+    expect(contour.log.calls).toContain('bus.close');
+    expect(collector.state).toBe('stopped');
+  });
+
+  it('closeSubscriptions(), ждущий зависшее рукопожатие, не лишает recorder сброса буферов', async () => {
+    const { contour, collector } = makeCollector();
+    await collector.start();
+    contour.polymarketClient.holdCloseSubscriptions = true;
+
+    await collector.close();
+
+    expect(contour.log.calls).toContain('bus.drain');
+    expect(contour.recorder.closeCalls).toBe(1);
+    expect(contour.log.calls).toContain('bus.close');
+  });
+
   it('идемпотентна: повторный close() возвращает тот же результат', async () => {
     const { contour, collector } = makeCollector();
     await collector.start();

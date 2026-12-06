@@ -62,6 +62,11 @@
  * физические подписки. Затем закрывается общий PM source и его shared
  * realtime, и лишь после этого очередь шины дренируется В recorder. Каждый
  * шаг best-effort.
+ *
+ * `pmController.close` и `client.closeSubscriptions` отсоединяемые: они ждут
+ * неотменяемых вызовов SDK без срока (зависшее рукопожатие), поэтому получают
+ * четверть оставшегося бюджета, после чего лестница идёт к `bus.drain` и
+ * `recorder.close` без них.
  */
 import type { ILogger } from '@polymarket/logger';
 import type { IClock } from '@polymarket/time';
@@ -254,7 +259,27 @@ export interface DataCollectorStatus {
 interface ShutdownStep {
   readonly name: string;
   readonly run: () => Promise<void>;
+  /**
+   * Шаг ждёт сетевых операций SDK, у которых нет собственного срока
+   * (`subscribe()` на зависшем рукопожатии), и отменить их нельзя. Такой шаг
+   * получает лишь долю оставшегося бюджета ({@link DETACHED_STEP_BUDGET_DIVISOR}),
+   * после чего лестница идёт дальше без него, а сам шаг доживает в фоне.
+   */
+  readonly detachable?: boolean;
 }
+
+/**
+ * Какую долю оставшегося бюджета остановки получает отсоединяемый шаг.
+ *
+ * @remarks
+ * Четверть: при бюджете 30 с и трети, ушедшей на ожидание проходов циклов,
+ * два отсоединяемых PM-шага забирают в худшем случае ~5 + ~3.75 с, и на
+ * `bus.drain` → `recorder.close` → `bus.close` остаётся больше 10 с. Без
+ * ограничения зависшее приобретение рынка (`subscribeMarket()` ждёт
+ * рукопожатия до ~301 с) съедало весь бюджет, и буферы recorder-а не
+ * сбрасывались вовсе.
+ */
+const DETACHED_STEP_BUDGET_DIVISOR = 4;
 
 /** Независимый цикл control-тика. */
 export type ControlLaneName = 'polymarket' | 'cex' | 'finalization';
@@ -787,12 +812,24 @@ export class DataCollector {
       // 4. Снимаем спрос-владение: CEX-контроллер закрывает СВОИ источники,
       // PM-контроллер снимает claim-ы и RTDS-ссылки (source он НЕ закрывает).
       { name: 'cexController.close', run: async () => this._components.cexController.close() },
-      { name: 'polymarketController.close', run: async () => this._components.polymarketController.close() },
+      // PM-контроллер дожидается идущих приобретений рынков, а приобретение
+      // ждёт `subscribeMarket()` без срока: на зависшем рукопожатии это до
+      // ~301 с, и ни закрытие source, ни `closeSubscriptions()` его не
+      // прерывают. Поэтому шаг отсоединяемый: не уложился в долю бюджета —
+      // лестница идёт к сбросу данных без него.
+      {
+        name: 'polymarketController.close',
+        run: async () => this._components.polymarketController.close(),
+        detachable: true,
+      },
       // 5. Затем общий PM source (принадлежит контуру) и его shared realtime.
       { name: 'polymarketSource.close', run: async () => this._components.polymarketSource.close() },
+      // `closeSubscriptions()` SDK ждёт идущее рукопожатие (`close()` при
+      // CONNECTING дожидается его исхода) — та же причина отсоединения.
       {
         name: 'polymarketClient.closeSubscriptions',
         run: async () => this._components.polymarketClient.closeSubscriptions(),
+        detachable: true,
       },
       // 6. Дренаж очереди В recorder, затем закрытие recorder и самой шины.
       {
@@ -816,6 +853,7 @@ export class DataCollector {
       },
     ];
 
+    const detachedSteps: string[] = [];
     const ladder = (async () => {
       for (const step of steps) {
         // Истёкший бюджет останавливает ЗАПУСК следующих шагов: продолжать
@@ -824,7 +862,13 @@ export class DataCollector {
         if (expired) {
           return;
         }
-        await this._runStep(step);
+        if (step.detachable === true) {
+          if (!(await this._runDetachableStep(step, deadlineAtMs))) {
+            detachedSteps.push(step.name);
+          }
+        } else {
+          await this._runStep(step);
+        }
       }
     })();
     const outcome = await Promise.race([ladder.then(() => 'done' as const), deadline]);
@@ -844,7 +888,49 @@ export class DataCollector {
     this._logger.info('Data collector stopped', {
       elapsedMs: Date.now() - startedAtMs,
       completedLadder: outcome === 'done',
+      detachedSteps,
     });
+  }
+
+  /**
+   * Выполняет отсоединяемый шаг остановки в пределах доли оставшегося бюджета.
+   *
+   * @param step - Шаг с `detachable: true`
+   * @param deadlineAtMs - Момент истечения всего бюджета остановки (epoch ms)
+   * @returns `true`, если шаг завершился в своей доле; `false`, если лестница
+   *   пошла дальше без него
+   *
+   * @remarks
+   * Доля — `остаток / {@link DETACHED_STEP_BUDGET_DIVISOR}`, считается в
+   * момент начала шага. Не уложившийся шаг не отменяется (отменять нечем:
+   * ждёт он неотменяемого вызова SDK) и доживает в фоне; его поздний отказ
+   * поглощает {@link DataCollector._runStep}, поэтому unhandled rejection не
+   * возникает. Последующие шаги рассчитаны на это: source закрывается рядом с
+   * идущим приобретением, и поздно пришедшая подписка отвергается им самим.
+   *
+   * @example
+   * ```typescript
+   * const finished = await this._runDetachableStep(step, deadlineAtMs);
+   * if (!finished) detachedSteps.push(step.name);
+   * ```
+   */
+  private async _runDetachableStep(step: ShutdownStep, deadlineAtMs: number): Promise<boolean> {
+    const sliceMs = Math.floor(Math.max(0, deadlineAtMs - Date.now()) / DETACHED_STEP_BUDGET_DIVISOR);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const slice = new Promise<'detached'>((resolve) => {
+      timer = setTimeout(() => resolve('detached'), sliceMs);
+      timer.unref?.();
+    });
+    const outcome = await Promise.race([this._runStep(step).then(() => 'done' as const), slice]);
+    clearTimeout(timer);
+    if (outcome === 'detached') {
+      this._logger.warn('Shutdown step did not finish within its budget slice; continuing the ladder without it', {
+        step: step.name,
+        sliceMs,
+      });
+      return false;
+    }
+    return true;
   }
 
   /** Выполняет шаг остановки, поглощая и логируя его отказ. */

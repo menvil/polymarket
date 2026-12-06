@@ -273,6 +273,11 @@ CEX controller close → PM controller close → PM source close
 (иначе истёкший рынок остался бы без архива, а его незавершённый `.jsonl`
 забрал бы startup cleanup), и только потом снимаются физические подписки.
 
+`PM controller close` и `client.closeSubscriptions` ждут неотменяемых вызовов
+SDK без срока (приобретение рынка на зависшем рукопожатии). Поэтому каждый из них
+получает четверть оставшегося бюджета, после чего лестница идёт к `bus.drain` и
+`recorder.close` без него. Подробно — в `apps/collect-data/docs/collect-data.md`.
+
 ## CEX не привязан к PM lifecycle
 
 Истёкший BTC 5m рынок Polymarket НЕ означает остановку Binance/Bybit/OKX. CEX
