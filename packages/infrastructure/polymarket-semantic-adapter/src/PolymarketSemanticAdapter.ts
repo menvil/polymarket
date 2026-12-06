@@ -591,21 +591,37 @@ export class PolymarketSemanticAdapter {
 
     // Группировка по токену: применяем ВСЕ изменения токена и только потом
     // публикуем его итоговое состояние
+    // Изменение, которое площадка применила, а мы отбросили, делает книгу
+    // рассинхронизированной: остаток батча применился бы поверх книги, в
+    // которой не хватает этого изменения, и ушёл бы в публикацию как
+    // актуальная глубина. Такие книги помечаются DESYNC до следующего `book`.
     const batches = new Map<InstrumentId, TokenDeltaBatch>();
+    const rejected = new Set<InstrumentId>();
     for (const change of payload.priceChanges) {
       const instrumentId = asInstrumentId(String(change.tokenId));
       if (instrumentId === undefined) {
         this._invalidPayloads++;
-        this._logger.warn('Rejected Polymarket price change with invalid token id');
+        // Чью книгу задело изменение, неизвестно — любую книгу рынка.
+        const marked = this._state.markMarketDesynced(marketId);
+        this._desyncs += marked.length;
+        this._logger.warn('Rejected Polymarket price change with invalid token id; market books paused until next book', {
+          marketId: String(marketId),
+          desynced: marked.length,
+        });
         continue;
       }
       const side = toBookSide(change.side);
       if (side === undefined) {
         this._invalidPayloads++;
-        this._logger.warn('Rejected Polymarket price change with unknown side', {
+        rejected.add(instrumentId);
+        if (this._state.markDesynced(instrumentId)) this._desyncs++;
+        this._logger.warn('Rejected Polymarket price change with unknown side; book paused until next book', {
           instrumentId: String(instrumentId),
         });
         continue;
+      }
+      if (rejected.has(instrumentId)) {
+        continue; // книга уже рассинхронизирована этим же событием
       }
       const best: VendorBestPrices = {
         bestBid: change.bestBid ?? undefined,
@@ -695,8 +711,11 @@ export class PolymarketSemanticAdapter {
         return;
       case 'INVALID_LEVEL':
       default:
+        // Состояние книги не изменено, но площадка батч применила: книга
+        // помечена DESYNC и не публикуется до следующего `book`.
         this._invalidPayloads++;
-        this._logger.warn('Rejected Polymarket price change level, book state unchanged', {
+        if (this._state.isDesynced(instrumentId)) this._desyncs++;
+        this._logger.warn('Rejected Polymarket price change level; book paused until next book', {
           instrumentId: String(instrumentId),
           detail: detail ?? '',
         });

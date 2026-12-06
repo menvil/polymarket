@@ -238,10 +238,14 @@ export class OrderbookReconstructionState {
   ): ApplyOutcome {
     const parsedBids = this._parseLevels(bids);
     if (parsedBids === undefined) {
+      // Площадка заменила книгу целиком, мы — нет: прежнее состояние больше
+      // не описывает venue, и дельты к нему применять нельзя.
+      this.markDesynced(instrumentId);
       return { ok: false, reason: 'INVALID_LEVEL', detail: 'bids' };
     }
     const parsedAsks = this._parseLevels(asks);
     if (parsedAsks === undefined) {
+      this.markDesynced(instrumentId);
       return { ok: false, reason: 'INVALID_LEVEL', detail: 'asks' };
     }
 
@@ -314,12 +318,18 @@ export class OrderbookReconstructionState {
     const asks = new Map(current.asks);
 
     for (const delta of deltas) {
+      // Батч не применяется частично, но площадка его применила: состояние
+      // разошлось с venue (например, удаление уровня соседним изменением
+      // потеряно), и следующая корректная дельта опубликовала бы книгу со
+      // старым уровнем. Поэтому отказ батча — DESYNC до следующего `book`.
       const price = this._parsePrice(delta.price);
       if (price === undefined) {
+        current.desynced = true;
         return { ok: false, reason: 'INVALID_LEVEL', detail: 'price' };
       }
       const quantity = this._parseQuantity(delta.size);
       if (quantity === undefined) {
+        current.desynced = true;
         return { ok: false, reason: 'INVALID_LEVEL', detail: 'size' };
       }
 
@@ -450,6 +460,57 @@ export class OrderbookReconstructionState {
     }
     this._marketIndex.delete(marketId);
     return forgotten;
+  }
+
+  /**
+   * Помечает инициализированную книгу инструмента рассинхронизированной.
+   *
+   * @param instrumentId - Токен/инструмент
+   * @returns `true`, если книга была и теперь помечена
+   * @throws Не бросает
+   *
+   * @remarks
+   * Для изменений, которые площадка применила, а мы — нет (невалидный
+   * уровень, неизвестная сторона): публикация книги приостанавливается до
+   * следующего полного `book`. Неинициализированную книгу помечать нечем —
+   * её и так не публикуют до снапшота.
+   *
+   * @example
+   * ```typescript
+   * state.markDesynced(instrumentId); // до следующего applySnapshot
+   * ```
+   */
+  public markDesynced(instrumentId: InstrumentId): boolean {
+    const book = this._books.get(instrumentId);
+    if (book === undefined || !book.initialized) {
+      return false;
+    }
+    book.desynced = true;
+    return true;
+  }
+
+  /**
+   * Помечает рассинхронизированными все книги рынка.
+   *
+   * @param marketId - Рынок
+   * @returns Инструменты, которые были помечены
+   * @throws Не бросает
+   *
+   * @remarks
+   * Для изменения, инструмент которого не определить (невалидный token id):
+   * затронута может быть любая книга рынка.
+   *
+   * @example
+   * ```typescript
+   * state.markMarketDesynced(marketId);
+   * ```
+   */
+  public markMarketDesynced(marketId: MarketId): readonly InstrumentId[] {
+    const marked: InstrumentId[] = [];
+    for (const instrumentId of this._marketIndex.get(marketId) ?? []) {
+      if (this.markDesynced(instrumentId)) marked.push(instrumentId);
+    }
+    return marked;
   }
 
   /** Полностью очищает состояние (вызывается при `close()` адаптера). */

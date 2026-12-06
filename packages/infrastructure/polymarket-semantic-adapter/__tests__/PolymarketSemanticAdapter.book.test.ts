@@ -459,12 +459,18 @@ describe('невалидные payload', () => {
     expect(h.eventsOfType('BOOK_DEPTH')).toHaveLength(0);
     expect(h.adapter.getStats().invalidPayloads).toBe(1);
 
-    // Состояние осталось прежним — следующая корректная дельта видит size 10
+    // Площадка изменение применила, мы — нет: книга приостановлена, и
+    // следующая корректная дельта не публикует устаревшую глубину.
     await publishPriceChange(h, {
       changes: [{ tokenId: TOKEN_A, price: '0.49', size: '1', side: 'BUY' }],
     });
+    expect(h.eventsOfType('BOOK_DEPTH')).toHaveLength(0);
+    expect(h.adapter.getStats().desyncedBookStates).toBe(1);
+
+    // Полный book восстанавливает публикацию.
+    await publishBook(h, { tokenId: TOKEN_A, bids: [{ price: '0.50', size: '7' }], asks: [] });
     const snapshot = h.eventsOfType('BOOK_DEPTH')[0]!.payload.snapshot;
-    expect(snapshot.bids.map((l) => l.quantity.value().toString())).toEqual(['10', '1']);
+    expect(snapshot.bids.map((l) => l.quantity.value().toString())).toEqual(['7']);
   });
 
   it('цена вне домена рынка предсказаний отвергается без падения', async () => {
