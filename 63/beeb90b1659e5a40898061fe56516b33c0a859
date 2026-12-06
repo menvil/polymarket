@@ -1,0 +1,52 @@
+apps/collect-data/__tests__/helpers/fakes.ts
+  s_229ddb4e5aa529::t_3386431e967113 214-215,222-224
+docs/guides/collector-market-lifecycle.md
+  s_229ddb4e5aa529::t_477cbdbcff815a 304
+apps/collect-data/src/runtime/processBootstrap.ts
+  s_229ddb4e5aa529::t_0e8a5be07ec863 104-111,115-116,118,127-138,150,153,178-188,190-195,200
+apps/collect-data/src/runtime/DataCollector.ts
+  s_229ddb4e5aa529::t_17e9b3d3391190 552-553,555,558,561-563,566-576,578-596,599,602-603,605,618-632,697-704,707-715,727,843-860,864-892,896-897,901-903,905-906,910,916-942
+  s_229ddb4e5aa529::t_39d625abab48e8 861-863
+  s_229ddb4e5aa529::t_0f547389dbfdc0 103
+  s_229ddb4e5aa529::t_b2b1106369ac93 337-340,372-380,386,388,408-411,436-455,460-464,474-475,479-485,487-507,513,536-541
+  s_229ddb4e5aa529::t_66df9f52e2f274 236-239,259-297,319-322,326-327,343-348
+apps/collect-data/__tests__/DataCollectorConfig.test.ts
+  s_229ddb4e5aa529::t_0b03fe3eb95e3a 394-424,426-431,434-449
+  s_229ddb4e5aa529::t_ad0b75813ff1a8 425,432-433
+apps/collect-data/__tests__/processBootstrap.test.ts
+  s_229ddb4e5aa529::t_23b3efa3cd6589 57,79
+  s_229ddb4e5aa529::t_67c7b718028b50 1-56,58-78,80-82
+apps/collect-data/__tests__/createDataCollector.clock.test.ts
+  s_229ddb4e5aa529::t_f31cb1b41a45df 1-36,38-60
+  s_229ddb4e5aa529::t_2f52ab49bab628 37
+apps/collect-data/src/runtime/createDataCollector.ts
+  s_229ddb4e5aa529::t_9a41a5e279ac90 47,116-129,140-141,250-251,254,404
+apps/collect-data/__tests__/DataCollector.test.ts
+  s_229ddb4e5aa529::t_766055503a8f65 297-298
+  s_229ddb4e5aa529::t_3386431e967113 106-108,113-114,142-144,262,269-296,299-348
+apps/collect-data/src/runtime/DataCollectorConfig.ts
+  s_229ddb4e5aa529::t_7c9832a0553098 260-311,667-668,688,703-707,709-711,723
+apps/collect-data/src/config.ts
+  s_229ddb4e5aa529::t_7e4c3e5a95318a 2,148-149,220,223,229-283,364-365,381,386,390
+apps/collect-data/docs/collect-data.md
+  s_229ddb4e5aa529::t_6b2fedb348a873 79-98
+  s_229ddb4e5aa529::t_477cbdbcff815a 104-112,115-133,169-173,176-182,240-241,249-260
+apps/collect-data/src/runtime/index.ts
+  s_229ddb4e5aa529::t_15fe6e870e800b 25-26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "63beeb90b1659e5a40898061fe56516b33c0a859",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
