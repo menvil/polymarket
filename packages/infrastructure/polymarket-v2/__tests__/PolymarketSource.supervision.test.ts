@@ -565,7 +565,7 @@ describe('зависший reopen не держит остановку', () => {
 });
 
 describe('переподписка, повисшая на рукопожатии, не оставляет фид молчать', () => {
-  it('попытка дольше срока — неудача: повтор, сброс соединения, broken, а поздние handles закрываются', async () => {
+  it('попытка дольше срока — неудача: повтор и broken без сброса соединения, а поздние handles закрываются', async () => {
     // `subscribe()` SDK ждёт рукопожатия общего сокета без таймаута: на сокете,
     // который принял соединение и молчит, попытка висела бы ~5 минут без
     // повтора, без broken и без строки в логе.
@@ -582,11 +582,14 @@ describe('переподписка, повисшая на рукопожатии
 
     // Повтор вместо бесконечного ожидания первой попытки.
     await waitFor(() => client.subscribeCalls.length >= 3);
-    // Два таймаута подряд — дело в общем соединении: эскалация.
-    await waitFor(() => client.closeSubscriptionsCalls === 1);
-    expect(source.connectionResets).toBe(1);
     // Лестница пройдена — фид диагностирован как сломанный, а не «жив».
     await waitFor(() => source.getSubscriptionHealth()[0]?.broken === true);
+    // Таймаут — это идущее рукопожатие SDK. Сброс в этот момент бросил бы его,
+    // а позднее открытие брошенного сокета оставило бы новый ничейным. Поэтому
+    // сколько бы таймаутов ни шло подряд, общее соединение не сбрасывается.
+    await waitFor(() => client.subscribeCalls.length >= 5);
+    expect(client.closeSubscriptionsCalls).toBe(0);
+    expect(source.connectionResets).toBe(0);
     expect(logger.entries.some((entry) => entry.message === 'Polymarket subscription re-subscribe failed')).toBe(true);
     expect(logger.entries.some((entry) => entry.message.includes('is broken'))).toBe(true);
 
