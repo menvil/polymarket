@@ -1,0 +1,51 @@
+packages/infrastructure/persistence/data-collection/src/DataRecorder.ts
+  s_229ddb4e5aa529::t_7adbff0dc4e6bf 63
+  s_229ddb4e5aa529::t_883d683ad564c3 112-119,121-122,220-221,233,890-895,897-898,900-908,914,1110-1112
+  s_229ddb4e5aa529::t_9f9d072b13b4ba 13-14,795-796,804,856,952-953,955,959-960,962-965,993,1033,1064,1071,1073,1077
+apps/collect-data/__tests__/DataCollectorConfig.test.ts
+  ai_agent 397-414
+packages/infrastructure/persistence/data-collection/__tests__/CexWindowRecorder.test.ts
+  s_229ddb4e5aa529::t_68c0031c868836 113-115
+  s_229ddb4e5aa529::t_5afd3da08a9721 231,235,297-298,442,474,477-483,485-492,498-500,502-505,738,740,941,943
+apps/collect-data/docs/collect-data.md
+  s_229ddb4e5aa529::t_e6a70d55eb6f55 160,163-169,184
+scripts/checkpoint-raw-live.mts
+  s_229ddb4e5aa529::t_8166659a09197a 1492-1494
+docs/architecture/data-collection.md
+  s_229ddb4e5aa529::t_e6a70d55eb6f55 73,124,173-192
+packages/infrastructure/persistence/data-collection/src/compression/GzipCompressor.ts
+  s_229ddb4e5aa529::t_883d683ad564c3 29-32,35-39,41-42
+packages/infrastructure/persistence/data-collection/src/stagingFiles.ts
+  s_229ddb4e5aa529::t_7adbff0dc4e6bf 1-23
+packages/infrastructure/persistence/data-collection/src/CexWindowRecorder.ts
+  s_229ddb4e5aa529::t_e5b4e581c313bb 1103,1127-1128,1130-1133
+  s_229ddb4e5aa529::t_1ef0e52e496bb4 88,185,187-188,203-208,536,542-547,582-585,740-742,745-746,748,758-768,773,801-812,831,1094,1098-1102,1104-1126,1129
+  s_229ddb4e5aa529::t_206446e815ebdb 33-34,69-73,228,239
+  s_229ddb4e5aa529::t_9f9d072b13b4ba 112,165,719,723
+  s_229ddb4e5aa529::t_8166659a09197a 246,248-251,295-296,473
+packages/infrastructure/persistence/data-collection/__tests__/completedFilesSafety.test.ts
+  s_229ddb4e5aa529::t_136f34d8f5433e 227-228,235
+  s_229ddb4e5aa529::t_b27ff7cf779b33 1-226,229-234,236-242
+apps/collect-data/src/config.ts
+  s_229ddb4e5aa529::t_8166659a09197a 299-308,310
+packages/infrastructure/persistence/data-collection/__tests__/DataRecorder.test.ts
+  s_229ddb4e5aa529::t_5afd3da08a9721 757-758
+packages/infrastructure/persistence/data-collection/__tests__/integration/DataCollectionFlow.integration.test.ts
+  s_229ddb4e5aa529::t_5afd3da08a9721 229,231,236-238
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "4efdd31a3bbb64bd7744040254b04b5acd3d13f2",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
