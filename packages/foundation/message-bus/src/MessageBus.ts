@@ -349,11 +349,16 @@ export class MessageBus<TMessage extends TypedMessage> implements IMessageBus<TM
             maxMessagesPerDrain: this._policy.queuePolicy.maxMessagesPerDrain,
             clearedCount,
           };
-          this._notifyObserver(() => this._observer?.onDrainLimitExceeded?.(context));
+          // Владение drain снимается ДО уведомления observer'а: публикация
+          // из callback (например, ALERT о петле) иначе видела бы ещё
+          // записанный `_activeDrain`, получала Ok за enqueue — и зависала в
+          // очереди до постороннего publish, потому что этот drain очередь
+          // больше не читает.
           this._activeDrain = undefined;
           settle(Err(new MessageBusDrainLimitError({
             maxMessagesPerDrain: this._policy.queuePolicy.maxMessagesPerDrain,
           })));
+          this._notifyObserver(() => this._observer?.onDrainLimitExceeded?.(context));
           return;
         }
         const message = this._queue.dequeue() as TMessage;
@@ -433,20 +438,33 @@ export class MessageBus<TMessage extends TypedMessage> implements IMessageBus<TM
   /**
    * Best-effort уведомление observer'а.
    *
-   * @param notify - Замыкание вызова конкретного callback
-   *
    * @remarks
    * Исключение observer'а перехватывается и игнорируется: telemetry-hook не имеет
    * права влиять на доставку, Result операций или состояние очереди. Контракт
    * callback'ов — `void`, но async-функция assignable к нему — поэтому если
    * observer вернул Promise, его rejection тоже проглатывается (иначе получился
    * бы process-level unhandled rejection из недр движка).
+   *
+   * Promise распознаётся как thenable, а не через `instanceof Promise`: Promise
+   * из другого JS realm (`node:vm`, worker-обёртки) не проходит `instanceof`, и
+   * его rejection уходил на уровень процесса. `Promise.resolve` ассимилирует
+   * thenable, вызывая его `then` ровно один раз; бросающий геттер `then`
+   * превращается в rejection и тоже проглатывается.
+   *
+   * @param notify - Замыкание вызова конкретного callback
+   * @returns Ничего
+   * @throws Не бросает
+   *
+   * @example
+   * ```typescript
+   * this._notifyObserver(() => this._observer?.onDrainLimitExceeded?.(context));
+   * ```
    */
   private _notifyObserver(notify: () => void): void {
     try {
       const result = notify() as unknown;
-      if (result instanceof Promise) {
-        void result.catch(() => {
+      if (isThenable(result)) {
+        void Promise.resolve(result).then(undefined, () => {
           // Async-observer изолирован так же, как sync: rejection не покидает движок
         });
       }
@@ -454,4 +472,24 @@ export class MessageBus<TMessage extends TypedMessage> implements IMessageBus<TM
       // Observer изолирован: его падение не должно ломать движок доставки
     }
   }
+}
+
+/**
+ * Похоже ли значение на Promise (thenable) — независимо от JS realm.
+ *
+ * @param value - Результат вызова observer'а
+ * @returns `true`, если у значения есть метод `then`
+ * @throws Бросает, только если бросает геттер `then` (вызывающий ловит)
+ *
+ * @example
+ * ```typescript
+ * isThenable(vm.runInNewContext('Promise.reject(1)')); // true
+ * ```
+ */
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
 }
