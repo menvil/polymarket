@@ -28,6 +28,22 @@
  * Публичной ленте эта нормализация не нужна: она отдаёт события уже от лица
  * кошелька.
  *
+ * ### Только сделки с доказанным владением
+ * Сделки `/data/trades` ограничены API-ключом, а не кошельком, поэтому
+ * каждая сделка проверяется: TAKER — верхний `makerAddress` равен нашему
+ * кошельку; MAKER — есть наш `makerOrders[i]` с `matchedAmount > 0`. Раньше
+ * MAKER-строка без нашей заявки достраивалась из верхнего уровня, и чужая
+ * сторона сделки (BUY 100 тейкера) записывалась нам; TAKER не проверялся
+ * вовсе. Сделка без доказательства пропускается и считается, итог виден в
+ * предупреждении лога.
+ *
+ * ### Суммы — после комиссии, как на публичном пути
+ * `usdcSize` — фактически перемещённый USDC: BUY тейкера — номинал плюс
+ * комиссия, SELL тейкера — номинал минус комиссия, мейкер — ровно номинал.
+ * Комиссия по документированной ставке кладётся в `feeUsdc`. Раньше здесь
+ * был номинал до комиссии, и выручка и денежный поток расходились с
+ * публичным путём на величину комиссии.
+ *
  * @example
  * ```typescript
  * const fetcher = new TradesFetcher(secureClient, logger);
@@ -37,6 +53,7 @@
 
 import type { ILogger } from '@polymarket/logger';
 import type { ClobTrade } from '@polymarket/bindings/clob';
+import { POLYMARKET_CRYPTO_TAKER_FEE_RATE, calculatePolymarketTakerFeeNumber } from '@polymarket/fill/polymarket-fee';
 import { money, price, quantity, timestamp } from './vo.js';
 import type { NormalizedFill } from '../types.js';
 
@@ -74,6 +91,14 @@ export class TradesFetcher {
     private readonly _client: AccountTradesClient,
     private readonly _logger: ILogger
   ) {}
+
+  /** Сделки последней загрузки, пропущенные без доказательства владения. */
+  private _skippedWithoutOwnership = 0;
+
+  /** Сколько сделок последней загрузки пропущено без доказательства владения. */
+  get skippedWithoutOwnership(): number {
+    return this._skippedWithoutOwnership;
+  }
 
   /**
    * Загружает и нормализует все сделки за период.
@@ -115,6 +140,7 @@ export class TradesFetcher {
       return status === '' || EXECUTED_STATUSES.has(status.replace('TRADE_STATUS_', ''));
     });
 
+    this._skippedWithoutOwnership = 0;
     const fills: NormalizedFill[] = [];
     for (const trade of confirmed) {
       fills.push(...this._normalizeTrade(trade, params.makerAddress));
@@ -124,6 +150,9 @@ export class TradesFetcher {
     this._logger.info(
       `Fetched ${confirmed.length} trades (${all.length} total) → ${fills.length} fills`
     );
+    if (this._skippedWithoutOwnership > 0) {
+      this._logger.warn(`Skipped ${this._skippedWithoutOwnership} trades without ownership proof`);
+    }
     return fills;
   }
 
@@ -135,16 +164,22 @@ export class TradesFetcher {
    * @returns Обычно один fill, при мультипартийном матче — несколько
    */
   private _normalizeTrade(trade: ClobTrade, ourAddress: string): NormalizedFill[] {
+    const ours = ourAddress.toLowerCase();
     if (trade.traderSide === 'TAKER') {
-      return [this._topLevelFill(trade)];
+      // Тейкер — владелец верхнего уровня: его кошелёк в `makerAddress`.
+      if (typeof trade.makerAddress !== 'string' || trade.makerAddress.toLowerCase() !== ours) {
+        this._skippedWithoutOwnership += 1;
+        this._logger.debug(`Trade ${trade.id}: TAKER side belongs to another wallet, skipped`);
+        return [];
+      }
+      return [this._topLevelTakerFill(trade)];
     }
 
-    const ours = ourAddress.toLowerCase();
     const fromMakerOrders: NormalizedFill[] = [];
     for (const mo of trade.makerOrders ?? []) {
       if (mo.makerAddress.toLowerCase() !== ours) continue;
       const matched = Number(mo.matchedAmount);
-      if (matched <= 0) continue;
+      if (!(matched > 0)) continue;
       const executionPrice = Number(mo.price);
 
       fromMakerOrders.push({
@@ -154,39 +189,53 @@ export class TradesFetcher {
         side: mo.side as NormalizedFill['side'],
         size: quantity(matched),
         price: price(executionPrice),
+        // Мейкер комиссии не платит: перемещён ровно номинал.
         usdcSize: money(matched * executionPrice),
+        feeUsdc: money(0),
         matchedAt: timestamp(Date.parse(trade.matchedAt)),
         outcome: mo.outcome,
         liquidityRole: 'MAKER',
       });
     }
 
-    if (fromMakerOrders.length > 0) return fromMakerOrders;
-
-    this._logger.debug(`Trade ${trade.id}: our address not in makerOrders, using top-level`);
-    return [this._topLevelFill(trade)];
+    if (fromMakerOrders.length === 0) {
+      // Верхний уровень MAKER-строки — сторона ТЕЙКЕРА: достраивать из него
+      // «нашу» сделку значило бы записать себе чужую.
+      this._skippedWithoutOwnership += 1;
+      this._logger.debug(`Trade ${trade.id}: no own maker order with a matched amount, skipped`);
+    }
+    return fromMakerOrders;
   }
 
   /**
-   * Строит fill из верхнего уровня сделки.
+   * Строит fill тейкера из верхнего уровня сделки.
    *
-   * @param trade - Сделка из SDK
-   * @returns Fill с данными верхнего уровня
+   * @param trade - Сделка, где мы — тейкер (владение уже проверено)
+   * @returns Fill с суммой после комиссии
+   *
+   * @remarks
+   * Комиссия — по документированной ставке crypto-рынков (поле `feeRateBps`
+   * эндпоинт не заполняет). `usdcSize` — фактически перемещённый USDC: BUY
+   * платит номинал плюс комиссию, SELL получает номинал минус комиссию.
    */
-  private _topLevelFill(trade: ClobTrade): NormalizedFill {
+  private _topLevelTakerFill(trade: ClobTrade): NormalizedFill {
     const size = Number(trade.size);
     const executionPrice = Number(trade.price);
+    const gross = size * executionPrice;
+    const fee = calculatePolymarketTakerFeeNumber(size, executionPrice, POLYMARKET_CRYPTO_TAKER_FEE_RATE);
+    const side = trade.side as NormalizedFill['side'];
     return {
       transactionHash: trade.transactionHash,
       market: trade.conditionId,
       asset_id: trade.tokenId,
-      side: trade.side as NormalizedFill['side'],
+      side,
       size: quantity(size),
       price: price(executionPrice),
-      usdcSize: money(size * executionPrice),
+      usdcSize: money(side === 'BUY' ? gross + fee : gross - fee),
+      feeUsdc: money(fee),
       matchedAt: timestamp(Date.parse(trade.matchedAt)),
       outcome: trade.outcome,
-      liquidityRole: trade.traderSide === 'TAKER' ? 'TAKER' : 'MAKER',
+      liquidityRole: 'TAKER',
     };
   }
 }

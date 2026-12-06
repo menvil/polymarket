@@ -112,7 +112,7 @@ async function main(): Promise<void> {
   }
 
   // ── Шаг 2: Позиции с реализованным PnL ──────────────────────────────────────
-  const closedPositions = await positions.fetchAll({
+  const { positions: closedPositions, skipped: skippedPositions } = await positions.fetchAll({
     wallet: config.wallet,
     includeOpen: config.includeOpen,
     ...period,
@@ -129,7 +129,7 @@ async function main(): Promise<void> {
   const calc     = new PnlCalculator(logger);
   const fromDate = new Date(config.fromTs * 1000).toISOString().slice(0, 10);
   const toDate   = new Date(config.toTs   * 1000).toISOString().slice(0, 10);
-  const report   = calc.compute({ positions: closedPositions, fills, fromDate, toDate });
+  const report   = calc.compute({ positions: closedPositions, fills, fromDate, toDate, skippedPositions });
 
   // ── Шаг 4: Вывод ─────────────────────────────────────────────────────────────
   if (config.jsonOutput) {

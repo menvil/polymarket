@@ -96,8 +96,9 @@ export interface NormalizedFill {
    * документированной формулой до пятого знака, но измерение не сломается,
    * если Polymarket поменяет тариф.
    *
-   * Отсутствует на аутентифицированном пути: `listAccountTrades` поля
-   * `amount` не отдаёт.
+   * На аутентифицированном пути `listAccountTrades` поля `amount` не
+   * отдаёт: там это МОДЕЛЬ по документированной ставке, тот же расчёт, что
+   * лёг в `usdcSize` (мейкер — 0).
    */
   feeUsdc?: Money;
 }
@@ -190,10 +191,18 @@ export interface PositionPnl {
   conditionId: string;
   /** Заголовок рынка */
   title: string;
+  /**
+   * Токен нашего исхода — ключ, по которому позиции сопоставляются сделки.
+   *
+   * @remarks
+   * `conditionId` для этого не годится: у рынка два исхода, и группировка
+   * по нему отдавала строке UP и сделки DOWN (и наоборот).
+   */
+  tokenId: string;
   /** Название нашего исхода */
   outcome: string;
-  /** Индекс исхода */
-  outcomeIndex: number;
+  /** Индекс исхода; `undefined`, если площадка его не дала (не 0) */
+  outcomeIndex: number | undefined;
   /** Средняя цена входа */
   avgPrice: OutcomePrice;
   /** Сколько токенов куплено суммарно */
@@ -216,8 +225,11 @@ export interface FillRecord {
   id: string;
   /** Наша сторона */
   side: 'BUY' | 'SELL';
-  /** Роль по ликвидности */
-  liquidityRole: 'MAKER' | 'TAKER';
+  /**
+   * Роль по ликвидности; `UNKNOWN` — источник её не сообщил (публичная
+   * лента), а не «по умолчанию тейкер»
+   */
+  liquidityRole: 'MAKER' | 'TAKER' | 'UNKNOWN';
   /** Название исхода */
   outcomeName: string;
   /** Размер в токенах */
@@ -257,15 +269,18 @@ export interface MarketPnl {
   /** Выручка от досрочного выхода */
   sellProceeds: Money;
   /**
-   * Остаток токенов на резолюции.
+   * Остаток токенов на резолюции; `null` — история позиции не целиком внутри
+   * окна отчёта, и остаток по сделкам окна не определить.
    *
    * @remarks
-   * `SignedQuantity`, а не `Quantity`: величина знаковая. Если внутри окна
-   * отчёта продали больше, чем купили, остаток уходит в минус.
+   * `SignedQuantity`, а не `Quantity`: величина знаковая. Считается по
+   * сделкам окна, поэтому только когда ВСЕ покупки позиции (`totalBought`)
+   * в окне. Иначе это изменение инвентаря за период, а не остаток: лот,
+   * купленный до окна, давал «0 токенов, $0 выплаты» при реальных $10.
    */
-  netShares: SignedQuantity;
-  /** Выплата по резолюции */
-  redeemValue: Money;
+  netShares: SignedQuantity | null;
+  /** Выплата по резолюции; `null` — по той же причине, что `netShares` */
+  redeemValue: Money | null;
   /** Комиссия; `null` — недоступна */
   fees: Money | null;
   /** Итоговый PnL — `realizedPnl` площадки */
@@ -335,4 +350,11 @@ export interface PnlReport {
   dailyBreakdown: DailyPnl[];
   /** Все рынки */
   markets: MarketPnl[];
+  /**
+   * Позиции, пропущенные из-за неполных данных площадки.
+   *
+   * @remarks
+   * Ненулевое значение значит, что итоги неполны, — рендер это показывает.
+   */
+  skippedPositions: number;
 }

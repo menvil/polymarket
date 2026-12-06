@@ -115,6 +115,11 @@ export class DetailedRenderer {
       lines.push(`  Worst day:    ${wd.date}  ${fmtPnl(wd.netPnl)}  (${wd.wins}W/${wd.losses}L)`);
     }
 
+    if (report.skippedPositions > 0) {
+      // Итоги не должны выглядеть полными, когда часть позиций выпала.
+      lines.push(`  ${report.skippedPositions} positions skipped: missing data`);
+    }
+
     lines.push('');
     console.log(lines.join('\n'));
   }
@@ -223,10 +228,16 @@ export class DetailedRenderer {
           ? '(token won)'
           : '(token lost)'
         : '(open position)';
-    lines.push(
-      `  Redeem:  ${fmtNum(market.netShares.isPositive() ? market.netShares.toNumber() : 0, 1)} shares` +
-      ` × $${fmtNum(redemptionPrice(market.valuation), 2)}      =  ${fmtPnl(market.redeemValue)}  ${redeemLabel}`
-    );
+    if (market.netShares === null || market.redeemValue === null) {
+      // Покупки позиции не все в окне: остаток по сделкам окна — это
+      // изменение инвентаря за период, а не выплата. Нет данных — не $0.
+      lines.push(`  Redeem:  —  (entry before period)  ${redeemLabel}`);
+    } else {
+      lines.push(
+        `  Redeem:  ${fmtNum(market.netShares.isPositive() ? market.netShares.toNumber() : 0, 1)} shares` +
+        ` × $${fmtNum(redemptionPrice(market.valuation), 2)}      =  ${fmtPnl(market.redeemValue)}  ${redeemLabel}`
+      );
+    }
 
     lines.push(`  Fees:    ${' '.repeat(37)}${fmtOptional(market.fees, (v) => fmtCost(v))}`);
     lines.push(`  ${hline(FILL_TABLE_WIDTH + 2)}`);

@@ -109,6 +109,10 @@ export class DailyRenderer {
     }
 
     lines.push(`  Total fees: ${fmtOptional(report.fees, fmtMoney)}`);
+    if (report.skippedPositions > 0) {
+      // Итоги не должны выглядеть полными, когда часть позиций выпала.
+      lines.push(`  ${report.skippedPositions} positions skipped: missing data`);
+    }
     lines.push('');
 
     console.log(lines.join('\n'));
