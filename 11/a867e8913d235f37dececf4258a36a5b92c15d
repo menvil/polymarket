@@ -1,0 +1,9 @@
+apps/collect-data/__tests__/DataCollectorConfig.test.ts
+  ai_agent 334-351
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "11a867e8913d235f37dececf4258a36a5b92c15d",
+  "prompts": {}
+}
