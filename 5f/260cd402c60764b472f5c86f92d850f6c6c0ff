@@ -1,0 +1,39 @@
+apps/pnl/src/renderers/DetailedRenderer.ts
+  s_229ddb4e5aa529::t_4f54425e0b0135 118-122,231-240
+apps/pnl/src/core/PositionsFetcher.ts
+  s_229ddb4e5aa529::t_38a15484bd3c5b 25,43-84,115-118,122-123,128,132,139-140,146-151,153,163-167,169,175-180,183-245
+apps/pnl/src/main.ts
+  s_229ddb4e5aa529::t_08f0a2907bef32 115,132
+apps/pnl/__tests__/PnlReportBreakdown.test.ts
+  s_229ddb4e5aa529::t_556c8f6bed152a 1-281,283-289,292-317
+  s_229ddb4e5aa529::t_3571805bbe0566 282,290-291
+apps/pnl/src/core/PnlCalculator.ts
+  s_229ddb4e5aa529::t_4217600d922916 237,240-250,255
+  s_229ddb4e5aa529::t_c4d76475153a6c 19-20,85-86,110-114,116-117,122,159-167,217-218,334
+apps/pnl/src/renderers/DailyRenderer.ts
+  s_229ddb4e5aa529::t_4f54425e0b0135 112-115
+docs/guides/pnl-analytics.md
+  s_229ddb4e5aa529::t_bbca7831d1b71a 39,41,83-84,89-109,129-130,133-146
+apps/pnl/src/core/TradesFetcher.ts
+  s_229ddb4e5aa529::t_4217600d922916 56
+  s_229ddb4e5aa529::t_6b2a7bed73170a 31-46,95-102,143,153-155,167,169-175,182,192,194,201-207,211,213-219,221,224-226,231,234-235,238
+apps/pnl/src/types.ts
+  s_229ddb4e5aa529::t_4217600d922916 99-101
+  s_229ddb4e5aa529::t_0056d6cc7afed3 194-201,204-205,228-232,272-273,276-279,281-283,353-359
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "5f260cd402c60764b472f5c86f92d850f6c6c0ff",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
