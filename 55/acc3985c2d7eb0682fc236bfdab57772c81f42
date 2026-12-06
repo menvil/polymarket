@@ -1,0 +1,25 @@
+packages/infrastructure/persistence/snapshot-readers/src/RawArchiveObservationReader.ts
+  s_229ddb4e5aa529::t_7f5c5723b212d5 111-126
+  s_229ddb4e5aa529::t_edfdca7a5705d7 72-75,173-178
+  s_229ddb4e5aa529::t_be60a154e834f1 161-162
+packages/infrastructure/persistence/snapshot-readers/docs/snapshot-readers.md
+  ai_agent 67-74
+packages/infrastructure/persistence/snapshot-readers/__tests__/RawArchiveObservationReader.concurrency.test.ts
+  s_229ddb4e5aa529::t_71e3e1cc6122d0 1-110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "55acc3985c2d7eb0682fc236bfdab57772c81f42",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
