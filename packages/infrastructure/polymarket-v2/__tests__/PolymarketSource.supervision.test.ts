@@ -69,7 +69,7 @@ interface Harness {
 }
 
 /** Собирает источник с коротким порогом надзора. */
-function createHarness(stallAfterMs = STALL_MS): Harness {
+function createHarness(stallAfterMs = STALL_MS, reopenTimeoutMs?: number): Harness {
   const client = new FakePolymarketClient();
   const bus = new ExternalMessageBus<PolymarketExternalMessage>();
   const logger = new CapturingLogger();
@@ -80,6 +80,7 @@ function createHarness(stallAfterMs = STALL_MS): Harness {
     logger,
     rtdsStallAfterMs: stallAfterMs,
     rtdsResubscribeBackoffMs: BACKOFF_MS,
+    ...(reopenTimeoutMs === undefined ? {} : { rtdsReopenTimeoutMs: reopenTimeoutMs }),
   });
   const received: PolymarketExternalMessage[] = [];
   bus.subscribe('POLYMARKET_CRYPTO_BINANCE', (m) => void received.push(m));
@@ -560,6 +561,95 @@ describe('зависший reopen не держит остановку', () => {
     await waitFor(() => (client.cryptoHandles[1]?.closeCalls ?? 0) >= 1);
 
     await source.close();
+  });
+});
+
+describe('переподписка, повисшая на рукопожатии, не оставляет фид молчать', () => {
+  it('попытка дольше срока — неудача: повтор и broken без сброса соединения, а поздние handles закрываются', async () => {
+    // `subscribe()` SDK ждёт рукопожатия общего сокета без таймаута: на сокете,
+    // который принял соединение и молчит, попытка висела бы ~5 минут без
+    // повтора, без broken и без строки в логе.
+    const { client, logger, source, received } = createHarness(10_000, 50);
+    await source.subscribeCryptoPrices('prices.crypto.binance', ['btcusdt']);
+    client.cryptoHandles[0]?.emit(createBinanceEvent());
+    await waitFor(() => received.length === 1);
+
+    let releaseHold!: () => void;
+    client.subscribeHold = new Promise<void>((resolve) => {
+      releaseHold = resolve;
+    });
+    client.cryptoHandles[0]?.endFromServer();
+
+    // Повтор вместо бесконечного ожидания первой попытки.
+    await waitFor(() => client.subscribeCalls.length >= 3);
+    // Лестница пройдена — фид диагностирован как сломанный, а не «жив».
+    await waitFor(() => source.getSubscriptionHealth()[0]?.broken === true);
+    // Таймаут — это идущее рукопожатие SDK. Сброс в этот момент бросил бы его,
+    // а позднее открытие брошенного сокета оставило бы новый ничейным. Поэтому
+    // сколько бы таймаутов ни шло подряд, общее соединение не сбрасывается.
+    await waitFor(() => client.subscribeCalls.length >= 5);
+    expect(client.closeSubscriptionsCalls).toBe(0);
+    expect(source.connectionResets).toBe(0);
+    expect(logger.entries.some((entry) => entry.message === 'Polymarket subscription re-subscribe failed')).toBe(true);
+    expect(logger.entries.some((entry) => entry.message.includes('is broken'))).toBe(true);
+
+    // Соединение ожило: брошенные попытки разрешаются поздно, свежая — сразу.
+    client.subscribeHold = undefined;
+    releaseHold();
+    await waitFor(() => source.getSubscriptionHealth()[0]?.broken === false);
+    const health = source.getSubscriptionHealth()[0];
+    expect(health?.restarts).toBe(1);
+
+    // Активен ровно один новый handle; поздние закрыты и не качают.
+    await waitFor(() => client.cryptoHandles.slice(1).filter((handle) => handle.closeCalls === 0).length === 1);
+    const late = client.cryptoHandles.slice(1).filter((handle) => handle.closeCalls > 0);
+    expect(late.length).toBeGreaterThanOrEqual(2);
+    const active = client.cryptoHandles.slice(1).find((handle) => handle.closeCalls === 0);
+    active?.emit(createBinanceEvent());
+    await waitFor(() => received.length === 2);
+    for (const handle of late) handle.emit(createBinanceEvent());
+    await flushAsync();
+    expect(received).toHaveLength(2);
+
+    await source.close();
+  });
+});
+
+describe('ожидание закрытия не копится с числом сообщений', () => {
+  it('подписка на сигнал закрытия снимается после каждого сообщения', async () => {
+    // Гонка publish с ОДНИМ долгоживущим промисом закрытия оставляла на нём
+    // реакцию на каждое сообщение: память росла с трафиком, пока жива
+    // подписка (~250 Б на сообщение), до лимита памяти супервизора.
+    const added = { count: 0 };
+    const removed = { count: 0 };
+    const originalAdd = EventTarget.prototype.addEventListener;
+    const originalRemove = EventTarget.prototype.removeEventListener;
+    EventTarget.prototype.addEventListener = function (this: EventTarget, type: string, ...rest: unknown[]) {
+      if (this instanceof AbortSignal && type === 'abort') added.count += 1;
+      return (originalAdd as (...args: unknown[]) => void).call(this, type, ...rest);
+    } as typeof EventTarget.prototype.addEventListener;
+    EventTarget.prototype.removeEventListener = function (this: EventTarget, type: string, ...rest: unknown[]) {
+      if (this instanceof AbortSignal && type === 'abort') removed.count += 1;
+      return (originalRemove as (...args: unknown[]) => void).call(this, type, ...rest);
+    } as typeof EventTarget.prototype.removeEventListener;
+    try {
+      const { client, source, received } = createHarness(10_000);
+      await source.subscribeCryptoPrices('prices.crypto.binance', ['btcusdt']);
+      const messages = 500;
+      for (let index = 0; index < messages; index += 1) {
+        client.cryptoHandles[0]?.emit(createBinanceEvent());
+      }
+      await waitFor(() => received.length === messages);
+      await flushAsync();
+
+      expect(added.count).toBeGreaterThanOrEqual(messages);
+      // Между сообщениями ни одной висящей подписки на сигнал.
+      expect(added.count - removed.count).toBe(0);
+      await source.close();
+    } finally {
+      EventTarget.prototype.addEventListener = originalAdd;
+      EventTarget.prototype.removeEventListener = originalRemove;
+    }
   });
 });
 
