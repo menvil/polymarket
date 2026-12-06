@@ -1,0 +1,20 @@
+apps/pnl/__tests__/PositionValuation.test.ts
+  s_229ddb4e5aa529::t_c1257e37631ffa 26,71-81,84,91-92
+  ai_agent 11
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "4196c71d0011c1cc4bc286e24874ef2ce1a9e243",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
