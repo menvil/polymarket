@@ -1,0 +1,42 @@
+packages/domain/entities/order/src/Order.ts
+  s_229ddb4e5aa529::t_2ba0c014abcc95 86-106
+  s_229ddb4e5aa529::t_f159eeb45896dc 296-297,299-300,304-308,345-351,353
+packages/domain/entities/portfolio/src/Portfolio.ts
+  s_229ddb4e5aa529::t_0e728bb6dcd36e 186,190-192,194-199,851-860,862-863,869-873,876
+  s_229ddb4e5aa529::t_fc605702c665cd 761,764-765,769-774,809,839-842,845-846
+packages/infrastructure/polymarket-v2/__tests__/PolymarketAccountVenueStateSource.test.ts
+  s_229ddb4e5aa529::t_ca043ea03c6db6 335-367
+packages/infrastructure/polymarket-v2/src/PolymarketAccountVenueStateSource.ts
+  s_229ddb4e5aa529::t_971daad9db4e55 522-525,565,567,601-628
+packages/domain/entities/order/__tests__/unit/Order.test.ts
+  s_229ddb4e5aa529::t_03334b5d0dbf2a 7
+  s_229ddb4e5aa529::t_109216daef696b 382-384,386-393,395-410
+packages/domain/entities/order/docs/order.md
+  s_229ddb4e5aa529::t_d4b6bb4337abac 151-152,155-170
+packages/domain/entities/portfolio/docs/portfolio-entity.md
+  s_229ddb4e5aa529::t_d4b6bb4337abac 236,313-314,321-327
+docs/guides/account-correction-plan.md
+  s_229ddb4e5aa529::t_9d9d2683c02ca1 593-601
+packages/application/account-reconciliation/__tests__/planAccountCorrection.test.ts
+  s_229ddb4e5aa529::t_e468f47391bef8 383-396
+packages/domain/entities/portfolio/__tests__/unit/Portfolio.revertFill.test.ts
+  s_229ddb4e5aa529::t_350a26de8b2551 281-320
+docs/guides/account-venue-state.md
+  s_229ddb4e5aa529::t_3c97a4db606776 256-269
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "ac08e4dd2dfe161c48ab7dca3c16dbaf5cbdb7f3",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
