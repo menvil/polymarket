@@ -36,7 +36,18 @@
  *   в пределах текущего торгового контура (account-wide collateral и живые
  *   заявки, балансы активов scope, свежий хвост сделок). Сверка его
  *   пока НЕ вызывает: она работает через transitional
- *   `IAccountReconciliationSource`, а переход — отдельный миграционный шаг.
+ *   `IAccountReconciliationSource`, а переход — отдельный миграционный шаг;
+ * - {@link matchAccountState} — чистая диагностика: локальный снимок против
+ *   одного прохода площадки, класс каждого расхождения;
+ * - {@link planAccountCorrection} — чистый план: что из найденного matcher-ом
+ *   безопасно применить одной мутацией (payload `TRADING_ACCOUNT_RECONCILED`)
+ *   и что отложить с причиной.
+ *
+ * ```text
+ * AccountStateSnapshot + AuthoritativeAccountState
+ *         ↓ matchAccountState → planAccountCorrection
+ * TRADING_ACCOUNT_RECONCILED → AccountStateProjector (CAS + один commit)
+ * ```
  *
  * ### Чего нет
  *
@@ -113,6 +124,16 @@ export type {
   OrderMismatch,
   ReserveEvidence,
 } from './accountStateComparison.js';
+export {
+  planAccountCorrection,
+  type AccountCorrectionPlanResult,
+} from './planAccountCorrection.js';
+export type {
+  AccountCorrection,
+  AccountCorrectionDeferral,
+  AccountCorrectionDeferralReason,
+  AccountCorrectionPlan,
+} from './accountCorrectionPlan.js';
 export {
   AccountStateMatchError,
   type AccountStateMatchErrorReason,

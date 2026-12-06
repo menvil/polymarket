@@ -13,6 +13,7 @@
  */
 import type { Fill, TradeStatus } from '@polymarket/fill';
 import type { Order } from '@polymarket/order';
+import type { Position } from '@polymarket/position';
 import type { Timestamp } from '@polymarket/timestamp';
 
 /**
@@ -37,18 +38,20 @@ import type { Timestamp } from '@polymarket/timestamp';
  *
  * ### Вход через authoritative-сверку
  *
- * `TRADING_ACCOUNT_RECONCILED` подтверждает исполнения самим фактом их
- * присутствия на площадке:
+ * `TRADING_ACCOUNT_RECONCILED` несёт два списка: исполнения, которые площадка
+ * подтвердила (`fills`), и исполнения, которые она назвала `FAILED`
+ * (`revertedFills`):
  *
  * ```text
- * исполнения нет локально    → запись сразу CONFIRMED (appliedAt = confirmedAt)
- * APPLIED                    → CONFIRMED
- * CONFIRMED                  → no-op
- * REVERTED                   → отказ: противоречие нашего отката и площадки
+ *                      fills (подтверждено)           revertedFills (FAILED)
+ * нет локально         CONFIRMED (appliedAt = confirmedAt)   отказ: откатывать нечего
+ * APPLIED              → CONFIRMED                    → REVERTED
+ * CONFIRMED            no-op                          отказ: финальность
+ * REVERTED             отказ: наш откат против площадки  no-op
  * ```
  *
  * Искусственного промежуточного `APPLIED` у нового исполнения нет: его
- * экономика уже внутри authoritative-портфеля, и симулировать для неё живой
+ * экономика уже внутри портфеля коррекции, и симулировать для неё живой
  * жизненный цикл незачем.
  *
  * `CONFIRMED → REVERTED` запрещён: финальность на то и финальность.
@@ -173,6 +176,7 @@ export function classifyFillTransition(
  * record?.status;        // → 'APPLIED'
  * record?.fill.price;    // canonical OutcomePrice исполнения
  * record?.appliedAt;     // metadata.createdAt события APPLIED
+ * record?.appliedVersion; // версия аккаунта, на которой исполнение применено
  * ```
  */
 export interface AccountFillRecord {
@@ -206,6 +210,29 @@ export interface AccountFillRecord {
    */
   readonly appliedAt: Timestamp;
   /**
+   * Версия аккаунта, которую произвела мутация, впервые внёсшая экономику
+   * исполнения в портфель, — достоверный порядок локального применения.
+   *
+   * @remarks
+   * Каждая принятая мутация увеличивает версию аккаунта ровно на единицу, а
+   * живое `TRADING_ACCOUNT_FILL_APPLIED` несёт ровно одно исполнение. Поэтому
+   * у записей `APPLIED` версии различны и упорядочены так, как рантайм их
+   * применял, — независимо от порядка массива, в котором записи кто-то
+   * передал, и от времени исполнений на площадке (порядок получения событий
+   * может от него отличаться).
+   *
+   * Ни `fill.timestamp` (время площадки), ни `appliedAt` (время события
+   * producer-а) этот порядок не задают: первое не описывает локальные
+   * мутации, второе не обязано расти монотонно.
+   *
+   * Исполнения, впервые принятые через `TRADING_ACCOUNT_RECONCILED`, получают
+   * версию этой коррекции — общую для всех её новых записей. Они сразу
+   * финальны и откату не подлежат, поэтому взаимный порядок им не нужен.
+   *
+   * Переходы статуса (`CONFIRMED`, `REVERTED`, venue-ось) значение не меняют.
+   */
+  readonly appliedVersion: number;
+  /**
    * `metadata.createdAt` принятого `TRADING_ACCOUNT_FILL_CONFIRMED` либо
    * `TRADING_ACCOUNT_RECONCILED`, подтвердившего исполнение.
    */
@@ -222,6 +249,27 @@ export interface AccountFillRecord {
    * доставка того же события — no-op, а не переписывание причины.
    */
   readonly revertReason?: string;
+  /**
+   * Позиция инструмента непосредственно ПЕРЕД применением исполнения —
+   * FIFO-провенанс, без которого откат невозможен.
+   *
+   * @remarks
+   * Записывается при принятии `TRADING_ACCOUNT_FILL_APPLIED` из текущего
+   * портфеля аккаунта: это собственное состояние, а не расчёт. Для записи
+   * `APPLIED` значение всегда известно, и `undefined` означает «позиции не
+   * было — её открыло это исполнение».
+   *
+   * Зачем: откат SELL обязан вернуть те лоты, которые FIFO тогда закрыл, с
+   * их ценами входа и комиссиями. Из позиции ПОСЛЕ продажи их не восстановить
+   * — полностью закрытых лотов в ней уже нет, — а встречная покупка создала
+   * бы новый лот по цене продажи. `Portfolio.revertFill` принимает эту
+   * позицию и сам доказывает повтором, что исполнение из неё получается.
+   *
+   * Исполнения, впервые принятые через `TRADING_ACCOUNT_RECONCILED`, сразу
+   * финальны и откату не подлежат, поэтому провенанс им не нужен и не
+   * записывается.
+   */
+  readonly positionBefore?: Position;
 }
 
 /**

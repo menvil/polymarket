@@ -59,7 +59,14 @@ export interface AccountStateSnapshot {
   readonly portfolio: Portfolio;
   /** Все заявки аккаунта той же версии */
   readonly orders: readonly AccountOrderRecord[];
-  /** Все исполнения аккаунта той же версии */
+  /**
+   * Все исполнения аккаунта той же версии.
+   *
+   * @remarks
+   * Порядок элементов смысла не несёт: потребитель, которому нужен порядок
+   * применения (откат нескольких исполнений), берёт его из
+   * {@link AccountFillRecord.appliedVersion}, а не из индекса.
+   */
   readonly fills: readonly AccountFillRecord[];
 }
 

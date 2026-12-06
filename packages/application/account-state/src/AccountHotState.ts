@@ -185,6 +185,20 @@ interface PendingMutation {
 }
 
 /**
+ * Исполнение, которое коррекция откатывает.
+ *
+ * @remarks
+ * Экономика отката уже внутри портфеля коррекции (`Portfolio.revertFill`);
+ * здесь — только факт и причина для записи.
+ */
+export interface AccountFillRevert {
+  /** Тот же canonical факт, что был применён */
+  readonly fill: Fill;
+  /** Причина отката для диагностики (попадает в `revertReason`) */
+  readonly reason: string;
+}
+
+/**
  * Authoritative-коррекция аккаунта — payload `TRADING_ACCOUNT_RECONCILED`.
  *
  * @remarks
@@ -199,12 +213,14 @@ export interface AccountCorrection {
   readonly accountId: AccountId;
   /** Версия аккаунта, на которой основан снимок (CAS) */
   readonly expectedAccountVersion: number;
-  /** Authoritative-портфель; принимается целиком */
+  /** Портфель после коррекции; принимается целиком */
   readonly portfolio: Portfolio;
-  /** Authoritative-заявки; upsert */
+  /** Заявки после коррекции; upsert */
   readonly orders: readonly Order[];
   /** Исполнения, существование которых подтвердил источник; upsert */
   readonly fills: readonly Fill[];
+  /** Применённые исполнения, которые площадка назвала `FAILED`: APPLIED → REVERTED */
+  readonly revertedFills: readonly AccountFillRevert[];
 }
 
 /**
@@ -328,7 +344,9 @@ class AccountRuntimeState implements AccountRuntimeStateView {
    * мутация, а не двадцать.
    *
    * Запись по ключу, уже присутствующему в `Map`, сохраняет его позицию: порядок
-   * перечисления остаётся порядком ПЕРВОГО принятия записи.
+   * перечисления остаётся порядком ПЕРВОГО принятия записи. Контрактом этот
+   * порядок не является — порядок применения исполнений несёт сама запись
+   * ({@link AccountFillRecord.appliedVersion}).
    */
   public commit(mutation: PendingMutation, at: Timestamp): void {
     if (mutation.portfolio !== undefined) {
@@ -548,6 +566,13 @@ export class AccountHotState implements AccountHotStateView {
    * состояние на мгновение показало бы исполнение без соответствующего
    * `filledSize` — ровно в тот момент, когда по нему принимается решение.
    *
+   * Запись получает {@link AccountFillRecord.positionBefore} — позицию
+   * инструмента из текущего портфеля аккаунта до этой мутации: по ней
+   * сверка позже сможет точно откатить исполнение, — и
+   * {@link AccountFillRecord.appliedVersion} — версию аккаунта, которую
+   * производит эта мутация: по ней сверка откатывает несколько исполнений
+   * в обратном порядке применения.
+   *
    * @example
    * ```typescript
    * state.applyFill(fill, portfolioAfter, orderAfter, createdAt);
@@ -568,11 +593,26 @@ export class AccountHotState implements AccountHotStateView {
     // нельзя, иначе повторный старый event откатил бы состояние назад.
     if (account.getFill(fill.id) !== undefined) return Ok(undefined);
 
+    // FIFO-провенанс: позиция ДО исполнения — собственное состояние аккаунта,
+    // а не расчёт. Без неё откат SELL не восстановит закрытые лоты.
+    // Инструмент разрешим: это проверено в `_prepareFillEconomicEvent`.
+    const instrumentId = assetIdToInstrumentId(fill.tokenId);
+    const positionBefore = instrumentId === undefined ? undefined : account.portfolio.getPosition(instrumentId);
+
     account.commit(
       {
         portfolio,
         ...(order === undefined ? {} : { orders: [order] }),
-        fills: [{ fill, status: 'APPLIED', appliedAt: at }],
+        fills: [
+          {
+            fill,
+            status: 'APPLIED',
+            appliedAt: at,
+            // commit() увеличивает версию ровно на единицу: это версия этой мутации.
+            appliedVersion: account.version + 1,
+            ...(positionBefore === undefined ? {} : { positionBefore }),
+          },
+        ],
       },
       at,
     );
@@ -798,6 +838,7 @@ export class AccountHotState implements AccountHotStateView {
    * 3. портфель принадлежит этому аккаунту на этой площадке
    * 4. каждая заявка — владелец, инструмент, неизменяемая идентичность
    * 5. каждое исполнение — владелец, площадка, инструмент, факт, переход
+   *    (подтверждённые → CONFIRMED, откатываемые → REVERTED)
    *        ↓ (ни одной записи в Map до этого места)
    * 6. ничего не изменилось → Ok, версии и lastMutationAt не трогаются
    * 7. иначе ОДИН commit → account.version += 1, global version += 1
@@ -823,10 +864,19 @@ export class AccountHotState implements AccountHotStateView {
    * Order      нет локально → вставить; та же идентичность и состояние → no-op;
    *            та же идентичность, другое состояние → заменить;
    *            другая идентичность под тем же OrderId → Err
-   * Fill       нет локально → CONFIRMED (appliedAt = confirmedAt = at);
-   *            APPLIED → CONFIRMED (appliedAt сохраняется); CONFIRMED → no-op;
+   * Fill       нет локально → CONFIRMED (appliedAt = confirmedAt = at,
+   *            appliedVersion = версия этой коррекции);
+   *            APPLIED → CONFIRMED (appliedAt и appliedVersion сохраняются);
+   *            CONFIRMED → no-op;
    *            REVERTED → Err; другой факт под тем же FillId → Err
+   * Revert     APPLIED → REVERTED (revertedAt = at, revertReason из коррекции,
+   *            appliedVersion сохраняется);
+   *            REVERTED → no-op; CONFIRMED → Err; нет локально → Err;
+   *            тот же FillId в обоих списках → Err
    * ```
+   *
+   * Экономику отката здесь не считают, как и экономику исполнения: она уже
+   * внутри портфеля коррекции (`Portfolio.revertFill`).
    *
    * Заявки и исполнения, которых нет в коррекции, остаются в состоянии: это
    * upsert, а не замена истории. Venue-ось исполнения (`venueStatus`,
@@ -839,7 +889,7 @@ export class AccountHotState implements AccountHotStateView {
    * @example
    * ```typescript
    * const applied = state.reconcileAccount(
-   *   { venueId, accountId, expectedAccountVersion: 5, portfolio, orders, fills },
+   *   { venueId, accountId, expectedAccountVersion: 5, portfolio, orders, fills, revertedFills: [] },
    *   createdAt,
    * );
    * ```
@@ -880,8 +930,12 @@ export class AccountHotState implements AccountHotStateView {
     const fills = prepareReconciledFills(account, correction.fills, portfolio, at);
     if (!fills.ok) return fills;
 
+    const reverted = prepareRevertedFills(account, correction, at);
+    if (!reverted.ok) return reverted;
+
+    const changedFills = [...fills.value, ...reverted.value];
     const portfolioChanged = !samePortfolioState(account.portfolio, portfolio);
-    if (!portfolioChanged && orders.value.length === 0 && fills.value.length === 0) {
+    if (!portfolioChanged && orders.value.length === 0 && changedFills.length === 0) {
       // Снимок совпал с состоянием: мутации нет, и версии это обязаны
       // показывать. Успех сверки — забота её собственного health, а не
       // приватного состояния.
@@ -892,7 +946,7 @@ export class AccountHotState implements AccountHotStateView {
       {
         ...(portfolioChanged ? { portfolio } : {}),
         orders: orders.value,
-        fills: fills.value,
+        fills: changedFills,
       },
       at,
     );
@@ -1118,31 +1172,28 @@ function prepareReconciledOrders(
  *
  * @param account - Аккаунт, к которому применяется коррекция
  * @param fills - Исполнения, существование которых подтвердил источник
- * @param portfolio - Authoritative-портфель коррекции (его валюта уже сверена
- *   с валютой аккаунта)
+ * @param portfolio - Портфель коррекции (его валюта уже сверена с валютой
+ *   аккаунта)
  * @param at - `metadata.createdAt` коррекции
  * @returns Записи для записи (новые и перешедшие в CONFIRMED) либо первая ошибка
  *
  * @remarks
  * Коррекция работает с осью РАНТАЙМА (`APPLIED/CONFIRMED/REVERTED`), а не с
- * venue-осью (`TradeStatus`). Присутствие исполнения у источника означает,
- * что сделка на площадке существует, — на нашей оси это подтверждение:
+ * venue-осью (`TradeStatus`). Присутствие исполнения в этом списке означает,
+ * что сделка на площадке финальна, — на нашей оси это подтверждение:
  *
  * ```text
- * нет локально   → { status: CONFIRMED, appliedAt: at, confirmedAt: at }
- * APPLIED        → CONFIRMED, appliedAt исходный, confirmedAt = at
+ * нет локально   → { status: CONFIRMED, appliedAt: at, confirmedAt: at,
+ *                    appliedVersion: версия этой коррекции }
+ * APPLIED        → CONFIRMED, appliedAt и appliedVersion исходные, confirmedAt = at
  * CONFIRMED      → no-op
  * REVERTED       → AccountFillTransitionError (REVERTED → CONFIRMED)
  * ```
  *
  * Переход вычисляет тот же `classifyFillTransition`, что и у live
- * `FILL_CONFIRMED`: у двух входов в `CONFIRMED` одно правило.
- *
- * Валюта расчёта каждого исполнения сверяется с валютой портфеля коррекции
- * тем же `validateFillSettlementCurrency`, что и у live `FILL_APPLIED`/
- * `FILL_REVERTED`, и до различения «новое / известное»: иначе USDC-исполнение
- * вошло бы в pUSD-аккаунт как `CONFIRMED` через сверку, в обход инварианта
- * валюты, который live-путь соблюдает.
+ * `FILL_CONFIRMED`: у двух входов в `CONFIRMED` одно правило. Владелец,
+ * площадка, инструмент и валюта расчёта проверяются
+ * {@link validateCorrectionFill} — так же, как у откатываемых исполнений.
  */
 function prepareReconciledFills(
   account: AccountRuntimeState,
@@ -1160,44 +1211,15 @@ function prepareReconciledFills(
     }
     seen.add(fill.id);
 
-    // У live-событий владельца задаёт сам Fill. Коррекция же адресует аккаунт
-    // полями payload, и каждое исполнение обязано им соответствовать.
-    if (fill.venueId !== venueId) {
-      return Err(
-        new AccountIdentityMismatchError('FILL_VENUE', venueId, accountId, venueId, fill.venueId),
-      );
-    }
-    if (!accountIdEquals(fill.accountId, accountId)) {
-      return Err(
-        new AccountIdentityMismatchError(
-          'FILL_ACCOUNT',
-          venueId,
-          accountId,
-          accountIdToString(accountId),
-          accountIdToString(fill.accountId),
-        ),
-      );
-    }
-
-    if (assetIdToInstrumentId(fill.tokenId) === undefined) {
-      return Err(
-        new AccountInstrumentResolutionError(
-          'FILL_TOKEN',
-          venueId,
-          accountId,
-          assetIdToString(fill.tokenId),
-        ),
-      );
-    }
-
-    const settlementCurrency = validateFillSettlementCurrency(venueId, accountId, fill, portfolio);
-    if (settlementCurrency !== undefined) return Err(settlementCurrency);
+    const invalid = validateCorrectionFill(account, fill, portfolio);
+    if (invalid !== undefined) return Err(invalid);
 
     const stored = account.getFill(fill.id);
     if (stored === undefined) {
-      // Промежуточного APPLIED нет: экономика уже внутри authoritative-портфеля,
+      // Промежуточного APPLIED нет: экономика уже внутри портфеля коррекции,
       // и симулировать для неё живой жизненный цикл незачем.
-      changed.push({ fill, status: 'CONFIRMED', appliedAt: at, confirmedAt: at });
+      // Версия — та, которую произведёт commit() этой коррекции.
+      changed.push({ fill, status: 'CONFIRMED', appliedAt: at, appliedVersion: account.version + 1, confirmedAt: at });
       continue;
     }
 
@@ -1216,13 +1238,125 @@ function prepareReconciledFills(
           new AccountFillTransitionError(venueId, accountId, fill.id, stored.status, 'CONFIRMED'),
         );
       case 'ACCEPT':
-        // `...stored` переносит appliedAt и venue-ось как есть.
+        // `...stored` переносит appliedAt, appliedVersion, провенанс и venue-ось как есть.
         changed.push({ ...stored, status: 'CONFIRMED', confirmedAt: at });
         break;
     }
   }
 
   return Ok(changed);
+}
+
+/**
+ * Проверяет откатываемые исполнения коррекции и строит их итоговые записи.
+ *
+ * @param account - Аккаунт, к которому применяется коррекция
+ * @param correction - Коррекция целиком: откаты и список подтверждённых
+ *   (тот же `FillId` в обоих списках — противоречие)
+ * @param at - `metadata.createdAt` коррекции
+ * @returns Записи, перешедшие в REVERTED, либо первая ошибка
+ *
+ * @remarks
+ * ```text
+ * нет локально   → AccountFillNotFoundError: откатывать нечего
+ * APPLIED        → REVERTED, revertedAt = at, revertReason из коррекции
+ * REVERTED       → no-op (причина первого отката сохраняется)
+ * CONFIRMED      → AccountFillTransitionError: финальность не откатывается
+ * ```
+ *
+ * Тот же `classifyFillTransition`, что у live `FILL_REVERTED`, и те же
+ * проверки владельца, инструмента и валюты, что у подтверждённых
+ * исполнений коррекции.
+ */
+function prepareRevertedFills(
+  account: AccountRuntimeState,
+  correction: AccountCorrection,
+  at: Timestamp,
+): Result<readonly AccountFillRecord[], AccountStateError> {
+  const { venueId, accountId } = account;
+  const seen = new Set<FillId>(correction.fills.map((fill) => fill.id));
+  const changed: AccountFillRecord[] = [];
+
+  for (const { fill, reason } of correction.revertedFills) {
+    if (seen.has(fill.id)) {
+      return Err(new AccountReconciliationDuplicateEntryError('FILL', venueId, accountId, fill.id));
+    }
+    seen.add(fill.id);
+
+    const invalid = validateCorrectionFill(account, fill, correction.portfolio);
+    if (invalid !== undefined) return Err(invalid);
+
+    const stored = account.getFill(fill.id);
+    if (stored === undefined) {
+      return Err(new AccountFillNotFoundError(venueId, accountId, fill.id, 'RECONCILE'));
+    }
+
+    const difference = findFillFactDifference(stored.fill, fill);
+    if (difference !== undefined) {
+      return Err(
+        new AccountFillIdentityConflictError(venueId, accountId, fill.id, 'RECONCILE', difference),
+      );
+    }
+
+    switch (classifyFillTransition(stored.status, 'REVERTED')) {
+      case 'DUPLICATE':
+        continue;
+      case 'CONFLICT':
+        return Err(
+          new AccountFillTransitionError(venueId, accountId, fill.id, stored.status, 'REVERTED'),
+        );
+      case 'ACCEPT':
+        changed.push({ ...stored, status: 'REVERTED', revertedAt: at, revertReason: reason });
+        break;
+    }
+  }
+
+  return Ok(changed);
+}
+
+/**
+ * Проверки исполнения коррекции, не зависящие от его перехода.
+ *
+ * @param account - Аккаунт, к которому применяется коррекция
+ * @param fill - Исполнение из коррекции
+ * @param portfolio - Портфель коррекции
+ * @returns Первая ошибка либо `undefined`
+ *
+ * @remarks
+ * У live-событий владельца задаёт сам `Fill`. Коррекция же адресует аккаунт
+ * полями payload, и каждое исполнение обязано им соответствовать. Валюта
+ * расчёта сверяется с портфелем коррекции тем же
+ * `validateFillSettlementCurrency`, что и у live `FILL_APPLIED`/
+ * `FILL_REVERTED`: иначе USDC-исполнение вошло бы в pUSD-аккаунт через
+ * сверку в обход инварианта валюты.
+ */
+function validateCorrectionFill(
+  account: AccountRuntimeState,
+  fill: Fill,
+  portfolio: Portfolio,
+): AccountStateError | undefined {
+  const { venueId, accountId } = account;
+  if (fill.venueId !== venueId) {
+    return new AccountIdentityMismatchError('FILL_VENUE', venueId, accountId, venueId, fill.venueId);
+  }
+  if (!accountIdEquals(fill.accountId, accountId)) {
+    return new AccountIdentityMismatchError(
+      'FILL_ACCOUNT',
+      venueId,
+      accountId,
+      accountIdToString(accountId),
+      accountIdToString(fill.accountId),
+    );
+  }
+  if (assetIdToInstrumentId(fill.tokenId) === undefined) {
+    return new AccountInstrumentResolutionError(
+      'FILL_TOKEN',
+      venueId,
+      accountId,
+      assetIdToString(fill.tokenId),
+    );
+  }
+  return validateFillSettlementCurrency(venueId, accountId, fill, portfolio);
 }
 
 /**

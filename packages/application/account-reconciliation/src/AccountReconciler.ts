@@ -242,6 +242,9 @@ export class AccountReconciler {
       portfolio: portfolio.value,
       orders: orders.value,
       fills: fills.value,
+      // Старый источник сообщает только существующие исполнения: откатов в
+      // его снимке нет. Откаты строит `planAccountCorrection`.
+      revertedFills: [],
     });
   }
 

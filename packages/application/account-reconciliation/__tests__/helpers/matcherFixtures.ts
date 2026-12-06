@@ -162,6 +162,8 @@ export interface OrderFixture {
   readonly size?: string;
   readonly filled?: string;
   readonly status?: 'PENDING' | 'OPEN' | 'CANCELED';
+  /** Момент приёма площадкой (только для заявки площадки) */
+  readonly createdAtMs?: number;
 }
 
 /**
@@ -217,6 +219,7 @@ export function venueOrder(
     size: qty(params.size ?? '50'),
     filledSize: qty(filled),
     status: params.status ?? (filled === '0' ? 'OPEN' : 'PARTIALLY_FILLED'),
+    createdAt: ts(params.createdAtMs ?? 1_700_000_000_000),
   };
 }
 
@@ -241,6 +244,8 @@ export interface FillFixture {
   readonly size?: string;
   readonly fee?: string;
   readonly settlement?: AssetId;
+  /** Момент исполнения, мс (по умолчанию 1_700_000_100_000) */
+  readonly at?: number;
 }
 
 /**
@@ -263,18 +268,38 @@ export function fill(params: FillFixture): Fill {
       price: must(OutcomePriceService.create(params.price ?? '0.6')),
       size: qty(params.size ?? '20'),
       side: params.side ?? 'BUY',
-      timestamp: ts(1_700_000_100_000),
+      timestamp: ts(params.at ?? 1_700_000_100_000),
       fee: must(FeeService.create(settlement, params.fee ?? '0')),
     }),
   );
 }
 
-/** Локальная запись исполнения в заданном runtime-статусе. */
-export function record(value: Fill, status: AccountFillStatus): AccountFillRecord {
+/**
+ * Локальная запись исполнения в заданном runtime-статусе.
+ *
+ * @param value - Исполнение
+ * @param status - Статус на нашей оси
+ * @param appliedVersion - Версия аккаунта, на которой исполнение применено
+ * @returns Запись в форме `AccountHotState`
+ * @throws Не бросает
+ *
+ * @remarks
+ * Версия по умолчанию одна на все записи — matcher-у порядок применения не
+ * нужен. Несколько записей `APPLIED` одной версии `AccountHotState` не
+ * производит, и планировщик откажет их откатывать (`REVERT_NOT_PROVABLE`):
+ * для откатов историю строит `history()` из `planFixtures.ts`.
+ *
+ * @example
+ * ```typescript
+ * const local = record(fill({ id: 'f1' }), 'APPLIED', 3);
+ * ```
+ */
+export function record(value: Fill, status: AccountFillStatus, appliedVersion = 2): AccountFillRecord {
   return {
     fill: value,
     status,
     appliedAt: ts(1_700_000_200_000),
+    appliedVersion,
     ...(status === 'CONFIRMED' ? { confirmedAt: ts(1_700_000_300_000) } : {}),
     ...(status === 'REVERTED' ? { revertedAt: ts(1_700_000_300_000), revertReason: 'test' } : {}),
   };

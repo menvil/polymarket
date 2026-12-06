@@ -187,11 +187,11 @@ describe('Сценарий: отмена пользователем', () => {
     expect(canceled.reason).toBe('User request');
   });
 
-  it('OPEN → CANCELED без причины (дефолтная)', () => {
+  it('OPEN → CANCELED без причины: причина остаётся пустой', () => {
     const order = unwrap(makePendingOrder().accept());
     const canceled = unwrap(order.cancel());
     expect(canceled.status).toBe('CANCELED');
-    expect(canceled.reason).toBe('User cancelled');
+    expect(canceled.reason).toBeUndefined();
   });
 
   it('PARTIALLY_FILLED → CANCELED, fill данные сохранились', () => {

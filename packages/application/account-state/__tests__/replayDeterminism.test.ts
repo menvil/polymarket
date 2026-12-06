@@ -179,6 +179,7 @@ function fingerprint(view: AccountHotStateView): unknown {
               id: r.fill.id,
               status: r.status,
               appliedAt: r.appliedAt.toISO(),
+              appliedVersion: r.appliedVersion,
               confirmedAt: r.confirmedAt?.toISO() ?? null,
               revertedAt: r.revertedAt?.toISO() ?? null,
               revertReason: r.revertReason ?? null,

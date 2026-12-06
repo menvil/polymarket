@@ -608,6 +608,7 @@ export class EventFactory {
         portfolio: params.portfolio,
         orders: params.orders ?? [],
         fills: params.fills ?? [],
+        revertedFills: params.revertedFills ?? [],
       },
       metadata: this._envelope(),
     };
@@ -628,6 +629,7 @@ export interface ReconciledParams {
   readonly portfolio: Portfolio;
   readonly orders?: readonly Order[];
   readonly fills?: readonly Fill[];
+  readonly revertedFills?: readonly { readonly fill: Fill; readonly reason: string }[];
 }
 
 /**

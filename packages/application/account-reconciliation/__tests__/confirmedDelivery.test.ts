@@ -85,6 +85,7 @@ function staleCorrection(
       portfolio: portfolio({ accountId, available: 1 }),
       orders: [],
       fills: [],
+      revertedFills: [],
     },
     metadata: runtime.metadata.nextRoot(),
   };
