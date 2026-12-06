@@ -1,0 +1,32 @@
+packages/infrastructure/persistence/external-message-recorder/__tests__/recording-persistence.integration.test.ts
+  s_229ddb4e5aa529::t_7ca42d756c0f77 140,235,259,294,439,494,498
+packages/infrastructure/persistence/external-message-recorder/__tests__/shared-ordering.integration.test.ts
+  s_229ddb4e5aa529::t_7ca42d756c0f77 162,201
+packages/infrastructure/persistence/external-message-recorder/__tests__/one-bus-one-recorder.integration.test.ts
+  s_229ddb4e5aa529::t_d5f32946e00966 56
+  s_229ddb4e5aa529::t_7ca42d756c0f77 204,218,290-291,359,385,412,442
+packages/infrastructure/collector/README.md
+  ai_agent 200
+packages/infrastructure/collector/docs/collector.md
+  ai_agent 127,212
+packages/infrastructure/persistence/external-message-recorder/docs/cex-compatibility-audit.md
+  ai_agent 42
+docs/guides/collector-market-lifecycle.md
+  ai_agent 273
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "6391c815ea4ba8c12d334677c3b23122c34cb172",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
