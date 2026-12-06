@@ -162,12 +162,87 @@ export interface PolymarketSourceDependencies {
    * полминуты реального времени на каждом прогоне CI.
    */
   readonly rtdsResubscribeBackoffMs?: readonly number[];
+
+  /**
+   * Сколько ждать одну попытку переподписки RTDS (мс).
+   *
+   * @defaultValue 15_000
+   *
+   * @remarks
+   * `subscribe()` SDK на мёртвом сокете может не разрешиться минутами (рукопожатие
+   * без собственного таймаута). Попытка, не уложившаяся в срок, считается
+   * неудачной: следует новая ступень лестницы, а подряд идущие таймауты
+   * эскалируют на сброс общего соединения. Инъецируется ради тестов.
+   */
+  readonly rtdsReopenTimeoutMs?: number;
 }
 
 /**
  * Sentinel гонки pump-цикла: подписка закрыта, пока `publish` ждал drain.
  */
 const PUMP_CLOSED: unique symbol = Symbol('polymarket-source-pump-closed');
+
+/**
+ * Sentinel гонки переподписки: попытка не уложилась в срок.
+ */
+const REOPEN_TIMED_OUT: unique symbol = Symbol('polymarket-source-reopen-timed-out');
+
+/**
+ * Снимаемое ожидание сигнала отмены.
+ *
+ * @remarks
+ * Возвращает промис, который разрешается при отмене сигнала (сразу, если он
+ * уже отменён), и функцию, снимающую слушатель.
+ */
+interface AbortWait {
+  /** Разрешается при отмене сигнала */
+  readonly aborted: Promise<void>;
+  /** Снимает слушатель; после неё промис больше ничто не удерживает */
+  readonly dispose: () => void;
+}
+
+/**
+ * Ожидание отмены сигнала, которое можно снять после использования.
+ *
+ * @param signal - Сигнал отмены (закрытие handle, release владельца)
+ * @returns Промис отмены и функция снятия слушателя
+ * @throws Не бросает
+ *
+ * @remarks
+ * Гонка `Promise.race([работа, долгоживущийПромис])` на каждом сообщении
+ * вешает на долгоживущий промис новую реакцию, и снять её нельзя: пока
+ * подписка жива, реакции (и всё, что они удерживают) копятся с числом
+ * сообщений. Здесь у каждой операции своя подписка на сигнал, и `dispose`
+ * в `finally` снимает её при любом исходе — память больше не растёт с
+ * трафиком.
+ *
+ * Слушатель ставится ДО начала операции: `publish` шины может синхронно
+ * запустить обработчик, а тот — закрыть source; отмена, случившаяся до
+ * установки слушателя, иначе прошла бы незамеченной.
+ *
+ * @example
+ * ```typescript
+ * const wait = abortWait(signal);
+ * try {
+ *   await Promise.race([work(), wait.aborted]);
+ * } finally {
+ *   wait.dispose();
+ * }
+ * ```
+ */
+function abortWait(signal: AbortSignal): AbortWait {
+  let dispose = (): void => undefined;
+  const aborted = new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = (): void => resolve();
+    signal.addEventListener('abort', onAbort, { once: true });
+    dispose = () => signal.removeEventListener('abort', onAbort);
+  });
+  return { aborted, dispose };
+}
 
 /**
  * Открытая подписка Source: позволяет завершить её независимо от остальных.
@@ -342,6 +417,16 @@ const CONNECTION_RESET_COOLDOWN_MS = 30_000;
 const CONNECTION_RESET_TIMEOUT_MS = 5_000;
 
 /**
+ * Сколько ждать одну попытку переподписки RTDS (мс), если не задано иное.
+ *
+ * @remarks
+ * Нормальное рукопожатие занимает доли секунды. Рукопожатие на мёртвом сокете
+ * у нативного WebSocket Node заканчивается ошибкой только через ~5 минут —
+ * всё это время фид молчал бы без повтора и без записи в лог.
+ */
+const REOPEN_ATTEMPT_TIMEOUT_MS = 15_000;
+
+/**
  * Диагностика непрерывности одной надзираемой подписки.
  */
 export interface PolymarketSubscriptionHealth {
@@ -452,6 +537,8 @@ export class PolymarketSource {
   private readonly _rtdsStallAfterMs: number;
   /** Лестница задержек переподписки (мс); последняя ступень повторяется. */
   private readonly _rtdsBackoffMs: readonly number[];
+  /** Срок одной попытки переподписки (мс). */
+  private readonly _rtdsReopenTimeoutMs: number;
 
   private _closed = false;
   /** true после терминального отказа (bus rejection / падение итератора). */
@@ -470,6 +557,12 @@ export class PolymarketSource {
     this._rtdsStallAfterMs = deps.rtdsStallAfterMs ?? RTDS_STALL_AFTER_MS;
     const backoff = deps.rtdsResubscribeBackoffMs ?? RESUBSCRIBE_BACKOFF_MS;
     this._rtdsBackoffMs = backoff.length > 0 ? backoff : RESUBSCRIBE_BACKOFF_MS;
+    const reopenTimeoutMs = deps.rtdsReopenTimeoutMs;
+    // Невалидный срок таймер Node превратил бы в 1 мс — попытки шли бы без ожидания.
+    this._rtdsReopenTimeoutMs =
+      reopenTimeoutMs !== undefined && Number.isInteger(reopenTimeoutMs) && reopenTimeoutMs > 0 && reopenTimeoutMs <= 2_147_483_647
+        ? reopenTimeoutMs
+        : REOPEN_ATTEMPT_TIMEOUT_MS;
   }
 
   /** true, если source закрыт (`close()`) и новые подписки запрещены. */
@@ -748,10 +841,8 @@ export class PolymarketSource {
      * ждал бы конца текущей ступени (до 10 с) на каждой подписке, а лестница
      * остановки контура ограничена по времени.
      */
-    let signalReleased!: () => void;
-    const released = new Promise<void>((resolve) => {
-      signalReleased = resolve;
-    });
+    const release = new AbortController();
+    const signalReleased = (): void => release.abort();
     this._releaseSignals.add(signalReleased);
     /**
      * Подписку больше нельзя поднимать: отпустил владелец ЛИБО source ушёл
@@ -766,11 +857,10 @@ export class PolymarketSource {
         const activeHandle = current;
         state.streamStartedAtMs = Date.now();
         this._handles.add(activeHandle);
-        let resolveClosed!: () => void;
-        const closed = new Promise<void>((resolve) => {
-          resolveClosed = resolve;
-        });
-        this._handleCloseSignals.set(activeHandle, resolveClosed);
+        // Сигнал «handle этого поколения закрыт» — отменяемый, а не промис:
+        // pump подписывается на него на каждое сообщение и снимает подписку.
+        const generation = new AbortController();
+        this._handleCloseSignals.set(activeHandle, () => generation.abort());
 
         const stallAfterMs = supervision.stallAfterMs;
         const watchdog =
@@ -781,7 +871,7 @@ export class PolymarketSource {
           // Состояние надзора — ТОЛЬКО надзираемым: для `_pump` его наличие
           // и есть признак «этот поток восстановим». Передать его CLOB-у
           // значило бы молча превратить терминальный отказ в перезапуск.
-          await this._pump(subscription, activeHandle, toMessage, closed, state);
+          await this._pump(subscription, activeHandle, toMessage, generation.signal, state);
         } finally {
           if (watchdog !== undefined) {
             clearInterval(watchdog);
@@ -820,7 +910,7 @@ export class PolymarketSource {
           state,
           supervision,
           abandoned,
-          released,
+          release.signal,
         );
         if (reopened === undefined) {
           return; // подписку отпустили во время восстановления
@@ -986,6 +1076,29 @@ export class PolymarketSource {
    * ожидания, после ожидания и после того, как handle уже открыт — в
    * последнем случае handle немедленно закрывается и не становится активным.
    *
+   * ### Почему у попытки есть срок
+   *
+   * `subscribe()` SDK ждёт рукопожатия общего сокета без собственного
+   * таймаута. На сокете, который принял соединение и молчит, попытка висела
+   * бы ~5 минут: watchdog к этому моменту уже снят (поток кончился), повтора
+   * нет, `broken` не выставлен, в логе тишина. Поэтому попытка дольше
+   * {@link PolymarketSourceDependencies.rtdsReopenTimeoutMs} считается
+   * неудачной так же, как отказ SDK:
+   *
+   * ```text
+   * попытка не уложилась в срок → failures++ (broken после всей лестницы)
+   *                              → поздний handle закрывается, когда придёт
+   * N таймаутов подряд           → сброс общего соединения (single-flight,
+   *                                 cooldown), затем следующая ступень
+   * ```
+   *
+   * Отказ SDK обнуляет счёт таймаутов: соединение живо настолько, чтобы
+   * ответить, и сбрасывать его незачем.
+   *
+   * Ожидания ступени и попытки подписываются на `released` отдельно и
+   * снимают подписку в `finally`: попытки бесконечны, и реакции на одном
+   * долгоживущем промисе копились бы весь срок аварии.
+   *
    * @example
    * ```typescript
    * // owner released во время 10-секундной ступени:
@@ -997,58 +1110,100 @@ export class PolymarketSource {
     state: SupervisionState,
     supervision: SubscriptionSupervision<TEvent>,
     abandoned: () => boolean,
-    released: Promise<void>,
+    released: AbortSignal,
   ): Promise<PolymarketSubscriptionHandle<TEvent> | undefined> {
     let failures = 0;
+    /** Попытки подряд, не уложившиеся в срок: признак мёртвого общего соединения. */
+    let timeoutsInARow = 0;
     for (let attempt = 1; ; attempt += 1) {
       if (abandoned()) {
         return undefined;
       }
       const ladder = this._rtdsBackoffMs;
       const backoffMs = ladder[Math.min(attempt, ladder.length) - 1] ?? ladder[ladder.length - 1];
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, backoffMs);
-          timer.unref?.();
-        }),
-        released,
-      ]);
+      const backoffRelease = abortWait(released);
+      let backoffTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          new Promise<void>((resolve) => {
+            backoffTimer = setTimeout(resolve, backoffMs);
+            backoffTimer.unref?.();
+          }),
+          backoffRelease.aborted,
+        ]);
+      } finally {
+        clearTimeout(backoffTimer);
+        backoffRelease.dispose();
+      }
       if (abandoned()) {
         return undefined;
       }
+      // `subscribe()` SDK неотменяем и на мёртвом соединении может не
+      // разрешиться вовсе. Ждать его безусловно значило бы подвесить
+      // `close()` владельца и всю лестницу остановки на неопределённый
+      // срок, а сам фид — оставить молчать без повтора. Поэтому попытка
+      // гоняется и с release, и со сроком.
+      // Синхронное исключение `reopen()` — такой же отказ попытки, как
+      // отклонённый промис: обёртка переводит его в rejection гонки.
+      const reopening = (async () => supervision.reopen())();
+      const attemptRelease = abortWait(released);
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      let outcome: { readonly handle: PolymarketSubscriptionHandle<TEvent> } | typeof REOPEN_TIMED_OUT | undefined;
       try {
-        // `subscribe()` SDK неотменяем и на мёртвом соединении может не
-        // разрешиться вовсе. Ждать его безусловно значило бы подвесить
-        // `close()` владельца и всю лестницу остановки на неопределённый
-        // срок — тот же бюджет, ради которого прерывается ожидание ступени.
-        const reopening = supervision.reopen();
-        const opened = await Promise.race([
+        outcome = await Promise.race([
           reopening.then((value) => ({ handle: value })),
-          released.then(() => undefined),
+          attemptRelease.aborted.then(() => undefined),
+          new Promise<typeof REOPEN_TIMED_OUT>((resolve) => {
+            deadline = setTimeout(() => resolve(REOPEN_TIMED_OUT), this._rtdsReopenTimeoutMs);
+            deadline.unref?.();
+          }),
         ]);
-        if (opened === undefined || abandoned()) {
-          // Release победил гонку либо случился, пока handle открывался:
-          // поздний handle не должен стать активным ни на секунду.
-          void reopening.then(
-            async (late) => this._closeHandle(subscription, late),
-            () => undefined, // отказ поздней переподписки уже никого не волнует
-          );
+      } catch (error) {
+        // SDK ответил отказом — соединение живо настолько, чтобы отказать.
+        failures += 1;
+        timeoutsInARow = 0;
+        this._reportReopenFailure(subscription, state, failures, error);
+        continue;
+      } finally {
+        clearTimeout(deadline);
+        attemptRelease.dispose();
+      }
+      if (outcome === undefined || outcome === REOPEN_TIMED_OUT || abandoned()) {
+        // Release, срок или release во время открытия: поздний handle не
+        // должен стать активным ни на секунду — закрываем его, когда придёт.
+        void reopening.then(
+          async (late) => this._closeHandle(subscription, late),
+          () => undefined, // отказ брошенной попытки уже никого не волнует
+        );
+        if (outcome !== REOPEN_TIMED_OUT || abandoned()) {
           return undefined;
         }
-        const handle = opened.handle;
-        state.restarts += 1;
-        state.lastEventAtMs = undefined;
-        state.broken = false;
-        this._logger.info('Polymarket subscription re-established', {
-          subscription,
-          attempt,
-          restarts: state.restarts,
-        });
-        return handle;
-      } catch (error) {
         failures += 1;
-        this._reportReopenFailure(subscription, state, failures, error);
+        timeoutsInARow += 1;
+        this._reportReopenFailure(
+          subscription,
+          state,
+          failures,
+          new Error(`re-subscribe did not complete within ${this._rtdsReopenTimeoutMs} ms`),
+        );
+        // Попытки повисают подряд — дело не в подписке, а в общем
+        // соединении SDK (рукопожатие одно на все RTDS-фиды): та же
+        // эскалация, что для фида, умирающего сразу после перезапуска.
+        if (timeoutsInARow >= ESCALATE_AFTER_RESTARTS) {
+          await this._resetSharedConnection(subscription, timeoutsInARow);
+        }
+        continue;
       }
+      const handle = outcome.handle;
+      state.restarts += 1;
+      state.lastEventAtMs = undefined;
+      state.broken = false;
+      this._logger.info('Polymarket subscription re-established', {
+        subscription,
+        attempt,
+        restarts: state.restarts,
+      });
+      return handle;
     }
   }
 
@@ -1220,6 +1375,9 @@ export class PolymarketSource {
    *
    * @param closed - Сигнал «handle этой подписки закрыт» — будит pump,
    *   ждущий publish
+   * @param supervisionState - Состояние надзора (живость потока для watchdog)
+   * @returns Промис завершения цикла; никогда не reject-ится
+   * @throws Не бросает
    *
    * @remarks
    * Инварианты:
@@ -1238,16 +1396,27 @@ export class PolymarketSource {
    *   await-ить `close()` этого source. Без гонки возник бы цикл
    *   handler → close → pump → publish → handler (deadlock). При закрытии
    *   pump выходит немедленно; сообщение уже enqueue-нуто движком и будет
-   *   доставлено текущим drain-ом, его Result дологируется асинхронно.
+   *   доставлено текущим drain-ом, его Result дологируется асинхронно;
+   * - подписка на сигнал закрытия — СВОЯ на каждое сообщение и снимается
+   *   после него ({@link abortWait}). Гонка с одним долгоживущим промисом
+   *   оставляла бы на нём реакцию на каждое сообщение: память росла бы с
+   *   трафиком, пока жива подписка (~250 Б на сообщение), и процесс
+   *   упирался бы в лимит памяти супервизора. Слушатель ставится до
+   *   `publish`: обработчик, синхронно запущенный публикацией, может закрыть
+   *   source сразу.
+   *
+   * @example
+   * ```typescript
+   * await this._pump(subscription, handle, toMessage, generation.signal, state);
+   * ```
    */
   private async _pump<TEvent>(
     subscription: string,
     handle: PolymarketSubscriptionHandle<TEvent>,
     toMessage: (event: TEvent) => PolymarketExternalMessage,
-    closed: Promise<void>,
+    closed: AbortSignal,
     supervisionState?: SupervisionState,
   ): Promise<void> {
-    const closedMarker = closed.then((): typeof PUMP_CLOSED => PUMP_CLOSED);
     try {
       for await (const event of handle) {
         // Момент ПОЛУЧЕНИЯ события, а не публикации: watchdog следит за
@@ -1259,8 +1428,15 @@ export class PolymarketSource {
           supervisionState.consecutiveRestarts = 0;
         }
         const message = toMessage(event);
-        const publishPromise = this._bus.publish(message);
-        const outcome = await Promise.race([publishPromise, closedMarker]);
+        const closing = abortWait(closed);
+        let outcome: Awaited<ReturnType<PolymarketExternalMessagePublisher['publish']>> | typeof PUMP_CLOSED;
+        let publishPromise: ReturnType<PolymarketExternalMessagePublisher['publish']>;
+        try {
+          publishPromise = this._bus.publish(message);
+          outcome = await Promise.race([publishPromise, closing.aborted.then((): typeof PUMP_CLOSED => PUMP_CLOSED)]);
+        } finally {
+          closing.dispose();
+        }
         if (outcome === PUMP_CLOSED) {
           void publishPromise.then(
             (result) => {
