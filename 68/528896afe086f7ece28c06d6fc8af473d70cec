@@ -1,0 +1,25 @@
+docs/guides/rtds-liveness-supervision.md
+  s_229ddb4e5aa529::t_7e99c68bfd1d3a 426
+  s_229ddb4e5aa529::t_efe63aa93c4914 170,176-211
+packages/infrastructure/polymarket-v2/src/PolymarketSource.ts
+  s_229ddb4e5aa529::t_5f1edebc62d0f9 174-175,1091,1094-1112,1200-1203
+  s_229ddb4e5aa529::t_153c71eac68623 1251-1261
+packages/infrastructure/polymarket-v2/__tests__/PolymarketSource.supervision.test.ts
+  s_229ddb4e5aa529::t_08ec820ec383f3 568,587-592
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "68528896afe086f7ece28c06d6fc8af473d70cec",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "unknown"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
