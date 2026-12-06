@@ -1,0 +1,26 @@
+packages/application/policy/src/parsePolicyConfig.ts
+  s_229ddb4e5aa529::t_c3f21677a5c0d1 584
+  s_229ddb4e5aa529::t_7b487d8e2e45cd 562-563,570-577,596-640
+  s_229ddb4e5aa529::t_62b098d40fcf8b 581-583,585-586
+packages/application/policy/__tests__/parsePolicyConfig.test.ts
+  s_229ddb4e5aa529::t_7b05ecc2f8a653 862,867
+  s_229ddb4e5aa529::t_c3f21677a5c0d1 838-861,863-866,868-869
+packages/application/policy/docs/policy-config.md
+  ai_agent 95,110-118,133-134
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "fcc65f26888e3b4703b2874002868e2acfc25dc1",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
