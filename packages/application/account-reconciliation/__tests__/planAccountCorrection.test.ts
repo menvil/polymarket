@@ -8,7 +8,9 @@
  * строками `Decimal`.
  */
 import { describe, expect, it } from '@jest/globals';
+import type { Fill } from '@polymarket/fill';
 import { assetIdToString } from '@polymarket/ids';
+import type { Order } from '@polymarket/order';
 import { Portfolio } from '@polymarket/portfolio';
 import { samePositionState } from '@polymarket/position';
 import {
@@ -1494,6 +1496,517 @@ describe('порядок сделок одного момента', () => {
     expect(beyond.kind).toBe('DEFERRED');
     expect(beyond.deferred.every((item) => item.reason === 'FIFO_NOT_PROVABLE')).toBe(true);
     expect(beyond.deferred[0]?.detail).toContain('too many fills of');
+  });
+});
+
+describe('прогресс заявки: откат и импорт вместе с заявкой', () => {
+  /** Заявка, исполненная этими исполнениями: `fillIds` — их `FillId`. */
+  function orderFilledBy(params: { readonly id: string; readonly price: string; readonly size: string; readonly side?: 'BUY' | 'SELL' }, fills: readonly Fill[]): Order {
+    let order = localOrder(params);
+    for (const item of fills) {
+      const next = order.applyFill({ id: item.id, orderId: item.orderId, asset: item.tokenId, side: item.side, size: item.size, price: item.price });
+      if (!next.ok) throw next.error;
+      order = next.value;
+    }
+    return order;
+  }
+
+  /** Заявка коррекции по строке `OrderId`. */
+  function orderIn(correction: AccountCorrection, id: string): Order | undefined {
+    return correction.orders.find((order) => String(order.id) === id);
+  }
+
+  it('площадка оставила прогресс заявки после FAILED: прогресс прежний, но уже без записи; резерв по остатку площадки', () => {
+    const f = fill({ id: 'f', orderId: 'o', price: '0.6', size: '5' });
+    const o = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f]);
+    const local = history(reserved(cash('100'), '9'), [{ fill: f, status: 'APPLIED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [o], fills: local.records }),
+        venue({
+          collateral: '100',
+          balances: [[UP, '0'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', price: '0.6', size: '20', filled: '5' })],
+          fills: [venueFill(f, 'FAILED')],
+        }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(correction.revertedFills.map(({ fill: item }) => String(item.id))).toEqual(['f']);
+    expect(money(correction.portfolio)).toEqual({ available: '91', reserved: '9', up: '0', upReserved: '0' });
+    // Откатанное исполнение уходит из fillIds: прогресс 5 остаётся как прогресс
+    // без записи — его снимет следующий проход, если площадка снимет.
+    const kept = orderIn(correction, 'o');
+    expect([kept?.status, kept?.filledSize.value().toString(), kept?.fillIds.map(String)]).toEqual(['PARTIALLY_FILLED', '5', []]);
+    expect(result.deferred).toEqual([]);
+
+    // Прогресс тот же, но площадка заявку отменила: заявка доходит до её статуса.
+    const canceled = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [o], fills: local.records }),
+        venue({ collateral: '100', balances: [[UP, '0'], [DOWN, '0']], fills: [venueFill(f, 'FAILED')] }),
+        { resolvedOrders: [venueOrder({ id: 'o', price: '0.6', size: '20', filled: '5', status: 'CANCELED' })] },
+      ),
+    );
+    const moved = orderIn(correctionOf(canceled), 'o');
+    expect([moved?.status, moved?.filledSize.value().toString(), moved?.fillIds.map(String)]).toEqual(['CANCELED', '5', []]);
+  });
+
+  it('прогресс площадки не равен ни прежнему, ни прежнему без отката → отказ всей коррекции, а не откат одних денег', () => {
+    const f = fill({ id: 'f', orderId: 'o', price: '0.6', size: '5' });
+    const o = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f]);
+    const local = history(reserved(cash('100'), '9'), [{ fill: f, status: 'APPLIED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [o], fills: local.records }),
+        venue({
+          collateral: '100',
+          balances: [[UP, '0'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', price: '0.6', size: '20', filled: '2' })],
+          fills: [venueFill(f, 'FAILED')],
+        }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toContain('FILL:f:REVERT_NOT_PROVABLE');
+    expect(result.deferred.find((item) => item.reason === 'REVERT_NOT_PROVABLE')?.detail).toContain(
+      'order o filled 5, venue reports 2: reverted fills f and its other known fills do not explain the difference',
+    );
+  });
+
+  it('исполненная (FILLED) заявка, её исполнение FAILED: сначала getOrderState, затем откат заявки и возврат резерва живой заявки', () => {
+    const f = fill({ id: 'f', orderId: 'o', price: '0.6', size: '20' });
+    const o = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f]);
+    expect(o.status).toBe('FILLED');
+    const local = history(cash('100'), [{ fill: f, status: 'APPLIED' }]);
+    const state = venue({ collateral: '100', balances: [[UP, '0'], [DOWN, '0']], fills: [venueFill(f, 'FAILED')] });
+    const local_ = snapshot({ portfolio: local.portfolio, orders: [o], fills: local.records });
+
+    const blind = plan(input(local_, state));
+    expect(blind.comparison.ordersToLookUp.map(String)).toEqual(['o']);
+    expect(deferred(blind)).toContain('FILL:f:ORDER_STATE_UNKNOWN');
+    expect(blind.deferred.find((item) => item.reason === 'ORDER_STATE_UNKNOWN')?.detail).toContain('order o changed by this package was not reported by the venue');
+
+    const answered = plan(input(local_, state, { resolvedOrders: [venueOrder({ id: 'o', price: '0.6', size: '20', filled: '0', status: 'OPEN' })] }));
+    const correction = correctionOf(answered);
+    const order = orderIn(correction, 'o');
+    expect([order?.status, order?.filledSize.value().toString(), order?.fillIds.map(String)]).toEqual(['OPEN', '0', []]);
+    expect(money(correction.portfolio)).toEqual({ available: '88', reserved: '12', up: '0', upReserved: '0' });
+  });
+
+  it('отменённая заявка, её исполнение FAILED: статус и причина отмены сохраняются, резерв мёртвой заявке не возвращается', () => {
+    const f = fill({ id: 'f', orderId: 'o', price: '0.6', size: '5' });
+    const canceled = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f]).cancel('strategy stopped');
+    if (!canceled.ok) throw canceled.error;
+    const local = history(cash('100'), [{ fill: f, status: 'APPLIED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [canceled.value], fills: local.records }),
+        venue({ collateral: '100', balances: [[UP, '0'], [DOWN, '0']], fills: [venueFill(f, 'FAILED')] }),
+        { resolvedOrders: [venueOrder({ id: 'o', price: '0.6', size: '20', filled: '0', status: 'CANCELED' })] },
+      ),
+    );
+
+    const correction = correctionOf(result);
+    const order = orderIn(correction, 'o');
+    expect([order?.status, order?.reason, order?.filledSize.value().toString(), order?.fillIds.map(String)]).toEqual([
+      'CANCELED',
+      'strategy stopped',
+      '0',
+      [],
+    ]);
+    expect(money(correction.portfolio)).toEqual({ available: '100', reserved: '0', up: '0', upReserved: '0' });
+  });
+
+  it('внешняя заявка с прогрессом без записи: откат её исполнения оставляет прогресс площадки, а не обнуляет его', () => {
+    const open = venueOpenOrder({ id: 'x', price: '0.6', size: '20', filled: '5' });
+    const imported = orderIn(correctionOf(plan(input(snapshot({ portfolio: cash('100') }), venue({ collateral: '100', openOrders: [open] })))), 'x');
+    if (imported === undefined) throw new Error('fixture failed: external order was not imported');
+    const g = fill({ id: 'g', orderId: 'x', price: '0.6', size: '5' });
+    const grown = imported.applyFill({ id: g.id, orderId: g.orderId, asset: g.tokenId, side: g.side, size: g.size, price: g.price });
+    if (!grown.ok) throw grown.error;
+    const local = history(reserved(cash('100'), '6'), [{ fill: g, status: 'APPLIED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [grown.value], fills: local.records }),
+        venue({ collateral: '100', balances: [[UP, '0'], [DOWN, '0']], openOrders: [open], fills: [venueFill(g, 'FAILED')] }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    const order = orderIn(correction, 'x');
+    expect([order?.status, order?.filledSize.value().toString(), order?.fillIds.map(String)]).toEqual(['PARTIALLY_FILLED', '5', []]);
+    expect(money(correction.portfolio)).toEqual({ available: '91', reserved: '9', up: '0', upReserved: '0' });
+  });
+
+  it('пересборка заявки повтором оставшихся исполнений: прогресс, fillIds и VWAP — без откатываемого', () => {
+    const f1 = fill({ id: 'f1', orderId: 'o', price: '0.55', size: '5', at: T0 });
+    const f2 = fill({ id: 'f2', orderId: 'o', price: '0.6', size: '5', at: T1 });
+    const o = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f1, f2]);
+    const local = history(reserved(cash('100'), '6'), [
+      { fill: f1, status: 'CONFIRMED' },
+      { fill: f2, status: 'APPLIED' },
+    ]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [o], fills: local.records }),
+        venue({
+          collateral: '97.25',
+          balances: [[UP, '5'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', price: '0.6', size: '20', filled: '5' })],
+          fills: [venueFill(f1, 'CONFIRMED'), venueFill(f2, 'FAILED')],
+        }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    const order = orderIn(correction, 'o');
+    expect([order?.status, order?.filledSize.value().toString(), order?.fillIds.map(String), order?.averagePrice?.value().toString()]).toEqual([
+      'PARTIALLY_FILLED',
+      '5',
+      ['f1'],
+      '0.55',
+    ]);
+    expect(money(correction.portfolio)).toEqual({ available: '88.25', reserved: '9', up: '5', upReserved: '0' });
+  });
+
+  it('SELL-заявка: откат её исполнения возвращает токены и их резерв под заявку', () => {
+    const b0 = fill({ id: 'b0', price: '0.5', size: '20', at: T0 });
+    const s = fill({ id: 's', orderId: 'o', side: 'SELL', price: '0.7', size: '5', at: T1 });
+    const o = orderFilledBy({ id: 'o', side: 'SELL', price: '0.7', size: '10' }, [s]);
+    const bought = history(cash('100'), [{ fill: b0, status: 'CONFIRMED' }]);
+    const sold = history(reserved(bought.portfolio, '0', [[UP, '5']]), [{ fill: s, status: 'APPLIED' }]);
+    const records = [...bought.records, { ...sold.records[0]!, appliedVersion: 3 }];
+    expect(money(sold.portfolio)).toEqual({ available: '93.5', reserved: '0', up: '15', upReserved: '5' });
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: sold.portfolio, orders: [o], fills: records }),
+        venue({
+          collateral: '90',
+          balances: [[UP, '20'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', side: 'SELL', price: '0.7', size: '10', filled: '0' })],
+          fills: [venueFill(b0, 'CONFIRMED'), venueFill(s, 'FAILED')],
+        }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect([orderIn(correction, 'o')?.status, orderIn(correction, 'o')?.filledSize.value().toString()]).toEqual(['OPEN', '0']);
+    expect(money(correction.portfolio)).toEqual({ available: '90', reserved: '0', up: '20', upReserved: '10' });
+
+    // Заявку площадка назвала живой только ответом getOrderState: резерв
+    // стороны не подтверждён, и возврат считает сам откат.
+    const looked = plan(
+      input(
+        snapshot({ portfolio: sold.portfolio, orders: [o], fills: records }),
+        venue({ collateral: '90', balances: [[UP, '20'], [DOWN, '0']], fills: [venueFill(b0, 'CONFIRMED'), venueFill(s, 'FAILED')] }),
+        { resolvedOrders: [venueOrder({ id: 'o', side: 'SELL', price: '0.7', size: '10', filled: '0', status: 'OPEN' })] },
+      ),
+    );
+    expect(money(correctionOf(looked).portfolio)).toEqual({ available: '90', reserved: '0', up: '20', upReserved: '10' });
+  });
+
+  it('пакет с откатом заблокирован: расхождение заявки откладывается с причиной пакета, заявка не меняется', () => {
+    const f = fill({ id: 'f', orderId: 'o', price: '0.6', size: '5', at: T0 });
+    const h = fill({ id: 'h', orderId: 'other', price: '0.4', size: '5', at: T1 });
+    const o = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f]);
+    const local = history(reserved(cash('100'), '9'), [
+      { fill: f, status: 'APPLIED' },
+      { fill: h, status: 'CONFIRMED' },
+    ]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [o], fills: local.records }),
+        venue({
+          collateral: '98',
+          balances: [[UP, '5'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', price: '0.6', size: '20' })],
+          fills: [venueFill(f, 'FAILED'), venueFill(h, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toContain('ORDER:o:REVERT_NOT_PROVABLE');
+    expect(deferred(result)).toContain('FILL:f:REVERT_NOT_PROVABLE');
+  });
+
+  it('прогресс заявки принадлежит исполнению без записи: новое исполнение к нему не относится', () => {
+    // localOrder(filled) — прогресс 5 исполнения o-fill, записи которого нет.
+    const o = localOrder({ id: 'o', price: '0.6', size: '20', filled: '5' });
+    const g = fill({ id: 'g', orderId: 'o', price: '0.6', size: '5' });
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '9'), orders: [o] }),
+        venue({
+          collateral: '97',
+          balances: [[UP, '5'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', price: '0.6', size: '20', filled: '5' })],
+          fills: [venueFill(g, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(result.deferred.find((item) => item.reason === 'ORDER_PROGRESS_UNEXPLAINED')?.detail).toContain('order o filled 10 after confirmed fills, venue reports 5');
+  });
+
+  it('повтор сделки: у заявки в одном пакете откат f1 и подтверждённое f2 — площадка сняла f1 и прибавила f2', () => {
+    const f1 = fill({ id: 'f1', orderId: 'o', price: '0.6', size: '5', at: T0 });
+    const f2 = fill({ id: 'f2', orderId: 'o', price: '0.6', size: '5', at: T1 });
+    const o = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f1]);
+    const local = history(reserved(cash('100'), '9'), [{ fill: f1, status: 'APPLIED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [o], fills: local.records }),
+        venue({
+          collateral: '97',
+          balances: [[UP, '5'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', price: '0.6', size: '20', filled: '5' })],
+          fills: [venueFill(f1, 'FAILED'), venueFill(f2, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect(correction.revertedFills.map(({ fill: item }) => String(item.id))).toEqual(['f1']);
+    expect(correction.fills.map((item) => String(item.id))).toEqual(['f2']);
+    const order = orderIn(correction, 'o');
+    expect([order?.status, order?.filledSize.value().toString(), order?.fillIds.map(String)]).toEqual(['PARTIALLY_FILLED', '5', ['f2']]);
+    expect(money(correction.portfolio)).toEqual({ available: '88', reserved: '9', up: '5', upReserved: '0' });
+    expect(result.deferred).toEqual([]);
+  });
+
+  it('отменённая заявка: откат f1 и запоздалое подтверждённое g — прогресс площадки, статус и резерв отменённой', () => {
+    const f1 = fill({ id: 'f1', orderId: 'o', price: '0.6', size: '5', at: T0 });
+    const g = fill({ id: 'g', orderId: 'o', price: '0.6', size: '5', at: T1 });
+    const canceled = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f1]).cancel();
+    if (!canceled.ok) throw canceled.error;
+    const local = history(cash('100'), [{ fill: f1, status: 'APPLIED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [canceled.value], fills: local.records }),
+        venue({ collateral: '97', balances: [[UP, '5'], [DOWN, '0']], fills: [venueFill(f1, 'FAILED'), venueFill(g, 'CONFIRMED')] }),
+        { resolvedOrders: [venueOrder({ id: 'o', price: '0.6', size: '20', filled: '10', status: 'CANCELED' })] },
+      ),
+    );
+
+    // Площадка оставила f1 и прибавила g. Заявка терминальна: импорт её
+    // fillIds не дополняет, прогресс без записи — 10; резерв мёртвой заявки
+    // не потребляется.
+    const correction = correctionOf(result);
+    const order = orderIn(correction, 'o');
+    expect([order?.status, order?.filledSize.value().toString(), order?.fillIds.map(String)]).toEqual(['CANCELED', '10', []]);
+    expect(money(correction.portfolio)).toEqual({ available: '97', reserved: '0', up: '5', upReserved: '0' });
+  });
+
+  it('заявка учитывает исполнение без записи: её откат не пересобрать → отказ всей коррекции', () => {
+    const f = fill({ id: 'f', orderId: 'o', price: '0.6', size: '5' });
+    const withUnknown = localOrder({ id: 'o', price: '0.6', size: '20', filled: '5' });
+    const counted = withUnknown.applyFill({ id: f.id, orderId: f.orderId, asset: f.tokenId, side: f.side, size: f.size, price: f.price });
+    if (!counted.ok) throw counted.error;
+    const local = history(reserved(cash('100'), '6'), [{ fill: f, status: 'APPLIED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [counted.value], fills: local.records }),
+        venue({
+          collateral: '100',
+          balances: [[UP, '0'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', price: '0.6', size: '20', filled: '5' })],
+          fills: [venueFill(f, 'FAILED')],
+        }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(result.deferred.find((item) => item.reason === 'REVERT_NOT_PROVABLE')?.detail).toContain('counts a fill without a local record');
+  });
+
+  it('заявка, у которой площадка впереди без подтверждённых исполнений, не держит пакет: ждёт отдельно', () => {
+    const o = { id: 'o', price: '0.6', size: '20' };
+    const u = fill({ id: 'u', orderId: 'other', asset: DOWN, price: '0.5', size: '10' });
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '12'), orders: [localOrder(o)] }),
+        venue({
+          collateral: '95',
+          balances: [[UP, '0'], [DOWN, '10']],
+          openOrders: [venueOpenOrder({ ...o, filled: '5' })],
+          fills: [venueFill(u, 'CONFIRMED')],
+        }),
+      ),
+    );
+
+    expect(result.kind).toBe('CORRECTION');
+    expect(correctionOf(result).fills.map((item) => String(item.id))).toEqual(['u']);
+    expect(deferred(result)).toContain('ORDER:o:ORDER_PROGRESS_UNEXPLAINED');
+  });
+
+  it('FILLED-заявка, все исполнения которой FAILED, а площадка прогресс оставила: деньги откачены, заявка FILLED без записей', () => {
+    for (const side of ['BUY', 'SELL'] as const) {
+      const b0 = fill({ id: 'b0', price: '0.5', size: '20', at: T0 });
+      const f = fill({ id: 'f', orderId: 'o', side, price: '0.6', size: '20', at: T1 });
+      const o = orderFilledBy({ id: 'o', side, price: '0.6', size: '20' }, [f]);
+      expect(o.status).toBe('FILLED');
+      const local = history(cash('100'), side === 'BUY' ? [{ fill: f, status: 'APPLIED' }] : [{ fill: b0, status: 'CONFIRMED' }, { fill: f, status: 'APPLIED' }]);
+      // BUY: $88, UP 20 → без f $100, UP 0. SELL: $102, UP 0 → без f $90, UP 20.
+      const truth = side === 'BUY' ? { collateral: '100', up: '0' } : { collateral: '90', up: '20' };
+
+      const result = plan(
+        input(
+          snapshot({ portfolio: local.portfolio, orders: [o], fills: local.records }),
+          venue({
+            collateral: truth.collateral,
+            balances: [[UP, truth.up], [DOWN, '0']],
+            fills: [...(side === 'SELL' ? [venueFill(b0, 'CONFIRMED')] : []), venueFill(f, 'FAILED')],
+          }),
+          { resolvedOrders: [venueOrder({ id: 'o', side, price: '0.6', size: '20', filled: '20', status: 'FILLED' })] },
+        ),
+      );
+
+      const correction = correctionOf(result);
+      expect(correction.revertedFills.map(({ fill: item }) => String(item.id))).toEqual(['f']);
+      const order = orderIn(correction, 'o');
+      expect([order?.status, order?.filledSize.value().toString(), order?.fillIds.map(String)]).toEqual(['FILLED', '20', []]);
+      expect(money(correction.portfolio)).toEqual({ available: truth.collateral, reserved: '0', up: truth.up, upReserved: '0' });
+    }
+  });
+
+  it('много пропущенных исполнений живой заявки разного размера: очевидное назначение без перебора — импорт, а не отказ', () => {
+    const fills = Array.from({ length: 13 }, (_, index) =>
+      fill({ id: `f${String(index).padStart(2, '0')}`, orderId: 'o', price: '0.01', size: String(2 ** index), at: T0 + index * 10_000 }),
+    );
+    const result = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '81.91'), orders: [localOrder({ id: 'o', price: '0.01', size: '8191' })] }),
+        venue({
+          collateral: '18.09',
+          balances: [[UP, '8191'], [DOWN, '0']],
+          fills: fills.map((item) => venueFill(item, 'CONFIRMED')),
+        }),
+        { resolvedOrders: [venueOrder({ id: 'o', price: '0.01', size: '8191', filled: '8191', status: 'FILLED' })] },
+      ),
+    );
+
+    const correction = correctionOf(result);
+    expect([orderIn(correction, 'o')?.status, orderIn(correction, 'o')?.filledSize.value().toString()]).toEqual(['FILLED', '8191']);
+    expect(money(correction.portfolio)).toEqual({ available: '18.09', reserved: '0', up: '8191', upReserved: '0' });
+  });
+
+  it('старые данные: откаченная запись ещё в fillIds, площадка сняла её прогресс → заявка и резерв возвращаются', () => {
+    const f = fill({ id: 'f', orderId: 'o', price: '0.6', size: '5' });
+    const o = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f]);
+    // Живой FILL_REVERTED вернул деньги, но заявку не обновил.
+    const local = snapshot({ portfolio: reserved(cash('100'), '9'), orders: [o], fills: [record(f, 'REVERTED', 3)] });
+
+    const result = plan(
+      input(
+        local,
+        venue({
+          collateral: '100',
+          balances: [[UP, '0'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', price: '0.6', size: '20', filled: '0' })],
+          fills: [venueFill(f, 'FAILED')],
+        }),
+      ),
+    );
+
+    const correction = correctionOf(result);
+    const order = orderIn(correction, 'o');
+    expect([order?.status, order?.filledSize.value().toString(), order?.fillIds.map(String)]).toEqual(['OPEN', '0', []]);
+    expect(money(correction.portfolio)).toEqual({ available: '88', reserved: '12', up: '0', upReserved: '0' });
+  });
+
+  it('истёкшая заявка, которую площадка называет отменённой: откат её исполнения проходит, статус остаётся своим', () => {
+    const f = fill({ id: 'f', orderId: 'o', price: '0.6', size: '5' });
+    const expired = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f]).expire();
+    if (!expired.ok) throw expired.error;
+    const local = history(cash('100'), [{ fill: f, status: 'APPLIED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [expired.value], fills: local.records }),
+        venue({ collateral: '100', balances: [[UP, '0'], [DOWN, '0']], fills: [venueFill(f, 'FAILED')] }),
+        { resolvedOrders: [venueOrder({ id: 'o', price: '0.6', size: '20', filled: '0', status: 'CANCELED' })] },
+      ),
+    );
+
+    expect(result.kind).toBe('CORRECTION');
+    expect(correctionOf(result).revertedFills.map(({ fill: item }) => String(item.id))).toEqual(['f']);
+    const order = orderIn(correctionOf(result), 'o');
+    expect([order?.status, order?.filledSize.value().toString()]).toEqual(['EXPIRED', '0']);
+    expect(money(correctionOf(result).portfolio)).toEqual({ available: '100', reserved: '0', up: '0', upReserved: '0' });
+  });
+
+  it('откат исполнения заявки с конфликтом идентичности → ORDER_CONFLICT: заявка не меняется, резерв по её цене не считается', () => {
+    const f = fill({ id: 'f', orderId: 'o', price: '0.6', size: '5' });
+    const o = orderFilledBy({ id: 'o', price: '0.6', size: '20' }, [f]);
+    const local = history(reserved(cash('100'), '9'), [{ fill: f, status: 'APPLIED' }]);
+
+    const result = plan(
+      input(
+        snapshot({ portfolio: local.portfolio, orders: [o], fills: local.records }),
+        venue({
+          collateral: '100',
+          balances: [[UP, '0'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'o', price: '0.5', size: '20' })],
+          fills: [venueFill(f, 'FAILED')],
+        }),
+      ),
+    );
+
+    expect(result.kind).toBe('DEFERRED');
+    expect(deferred(result)).toContain('FILL:f:ORDER_CONFLICT');
+    expect(result.deferred.find((item) => item.reason === 'ORDER_CONFLICT')?.detail).toContain('order o changed by this package has an identity that conflicts');
+  });
+
+  it('внешняя заявка: подтверждённое исполнение при выросшем прогрессе площадки прибавляется, а не относится к прежнему', () => {
+    const open = venueOpenOrder({ id: 'x', price: '0.6', size: '20', filled: '5' });
+    const imported = orderIn(correctionOf(plan(input(snapshot({ portfolio: cash('100') }), venue({ collateral: '100', openOrders: [open] })))), 'x');
+    if (imported === undefined) throw new Error('fixture failed: external order was not imported');
+    expect([imported.filledSize.value().toString(), imported.fillIds]).toEqual(['5', []]);
+
+    const g = fill({ id: 'g', orderId: 'x', price: '0.6', size: '5' });
+    const grown = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '9'), orders: [imported] }),
+        venue({
+          collateral: '97',
+          balances: [[UP, '5'], [DOWN, '0']],
+          openOrders: [venueOpenOrder({ id: 'x', price: '0.6', size: '20', filled: '10' })],
+          fills: [venueFill(g, 'CONFIRMED')],
+        }),
+      ),
+    );
+    const correction = correctionOf(grown);
+    expect([orderIn(correction, 'x')?.filledSize.value().toString(), orderIn(correction, 'x')?.fillIds.map(String)]).toEqual(['10', ['g']]);
+    expect(money(correction.portfolio)).toEqual({ available: '91', reserved: '6', up: '5', upReserved: '0' });
+
+    // Исполнение больше прогресса без записи: отнести некуда — прибавлено,
+    // и несовпадение с площадкой ловит проверка кандидата.
+    const big = fill({ id: 'g', orderId: 'x', price: '0.6', size: '7' });
+    const bigger = plan(
+      input(
+        snapshot({ portfolio: reserved(cash('100'), '9'), orders: [imported] }),
+        venue({ collateral: '95.8', balances: [[UP, '7'], [DOWN, '0']], openOrders: [open], fills: [venueFill(big, 'CONFIRMED')] }),
+      ),
+    );
+    expect(bigger.kind).toBe('DEFERRED');
+    expect(bigger.deferred.find((item) => item.reason === 'ORDER_PROGRESS_UNEXPLAINED')?.detail).toContain('order x filled 12 after confirmed fills, venue reports 5');
   });
 });
 

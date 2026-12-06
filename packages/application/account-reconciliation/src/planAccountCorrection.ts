@@ -62,7 +62,7 @@ import {
   type InstrumentId,
   type SupportedCurrency,
 } from '@polymarket/ids';
-import { OPEN_ORDER_STATUSES, Order } from '@polymarket/order';
+import { OPEN_ORDER_STATUSES, Order, TERMINAL_STATUSES, type OrderState } from '@polymarket/order';
 import { samePortfolioState, type Portfolio } from '@polymarket/portfolio';
 import { Err, Ok, type Result } from '@polymarket/result';
 import { MoneyService, Quantity, QuantityService, type Money, type OutcomePrice } from '@polymarket/value-objects';
@@ -85,6 +85,7 @@ import type {
 import type { AuthoritativeOrderState, AuthoritativeOrderStatus } from './AuthoritativeAccountState.js';
 import { AccountStateMatchError } from './errors.js';
 import { matchAccountState, type AccountStateMatchInput } from './matchAccountState.js';
+import { orderProgressEvidence, progressExplained, unattributedProgress, type VenueFillState } from './orderProgress.js';
 
 /** Исход планирования. */
 export type AccountCorrectionPlanResult = Result<AccountCorrectionPlan, AccountStateMatchError>;
@@ -114,9 +115,10 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  *    конфликтна и известна) → резервы портфеля сняты → откаты (revertFill,
  *    в обратном порядке appliedVersion) → импорт подтверждённых только в
  *    конец истории инструмента и только если порядок сделок одного момента
- *    не меняет учёт (иначе FIFO_NOT_PROVABLE; резерв ровно под
- *    исполнение + applyFill) → заполнение локальных живых заявок
- *    (Order.applyFill) → проверка кандидата
+ *    не меняет учёт (иначе FIFO_NOT_PROVABLE; резерв ровно под исполнение +
+ *    applyFill) → заявки пакета к прогрессу площадки, если его объясняют их
+ *    исполнения (settleOrders), резерв — на разницу прогресса → проверка
+ *    кандидата
  * 4. заявки: импорт внешних (Order.rehydrate с фактами площадки),
  *    переходы статуса без денег (accept / cancel / expire)
  * 5. резервы сторон: подтверждённые → из openOrders; иначе — локальные минус
@@ -141,6 +143,8 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  *   инструмента — повтора истории (replay) план не строит;
  * - не выбирает порядок сделок одного момента, если от него зависит учёт
  *   (`FillId` — не время сделки);
+ * - не откатывает деньги исполнения без прогресса и резерва заявки, которая
+ *   его учла, и не считает прогресс внешней заявки дважды;
  * - не берёт порядок из позиции элемента во входном массиве.
  *
  * @example
@@ -207,6 +211,8 @@ interface PlanContext {
   /** Состояние заявки на площадке: `openOrders` и ответы `getOrderState` */
   readonly venueOrders: ReadonlyMap<string, AuthoritativeOrderState>;
   readonly venueFills: ReadonlyMap<string, Fill>;
+  /** Исполнения площадки со статусом сделки — свидетельства прогресса заявок */
+  readonly venueFillStates: ReadonlyMap<string, VenueFillState>;
   readonly localFills: ReadonlyMap<string, AccountFillRecord>;
   /** Заявки, идентичность которых matcher назвал конфликтной (`CONFLICT`) */
   readonly conflictingOrders: ReadonlySet<string>;
@@ -284,6 +290,9 @@ function planContext(input: AccountStateMatchInput, comparison: AccountStateComp
     localOrders: new Map(input.local.orders.map((record) => [String(record.order.id), record.order])),
     venueOrders,
     venueFills: new Map(input.venue.recentFills.map(({ fill }) => [String(fill.id), fill])),
+    venueFillStates: new Map(
+      input.venue.recentFills.map(({ fill, metadata }) => [String(fill.id), { fill, tradeStatus: metadata.tradeStatus }]),
+    ),
     localFills: new Map(input.local.fills.map((record) => [String(record.fill.id), record])),
     conflictingOrders: new Set(
       orderMismatches.filter((mismatch) => mismatch.classification === 'CONFLICT').map((mismatch) => String(mismatch.orderId)),
@@ -474,6 +483,10 @@ type Economics =
       readonly collateralConsumed: Money;
       /** Резерв токенов локальных живых SELL, потреблённый их исполнениями */
       readonly tokensConsumed: ReadonlyMap<InstrumentId, Quantity>;
+      /** Резерв живых BUY, возвращённый откатом их исполнений */
+      readonly collateralRestored: Money;
+      /** Резерв токенов живых SELL, возвращённый откатом их исполнений */
+      readonly tokensRestored: ReadonlyMap<InstrumentId, Quantity>;
       /** Расхождения пакета — исправлены */
       readonly mismatches: readonly AccountMismatch[];
     };
@@ -486,6 +499,13 @@ interface EconomicsPackage {
   readonly mismatches: readonly AccountMismatch[];
   /** Активы исполнений пакета, по строке актива */
   readonly assets: ReadonlySet<string>;
+  /**
+   * Заявки, прогресс которых площадка сняла без исполнений пакета, а matcher
+   * это объяснил (`STATE_DIFFERS CONFIRMED`, площадка позади): например,
+   * несостоявшееся исполнение внешней заявки. Денег пакет им не меняет —
+   * только прогресс и резерв.
+   */
+  readonly settles: ReadonlySet<string>;
 }
 
 /**
@@ -497,8 +517,10 @@ interface EconomicsPackage {
  * @remarks
  * В пакет входят: исполнения `DISCOVERED CONFIRMED` (импорт), `VENUE_FAILED`
  * (откат), подтверждённые разницы полного collateral и количества активов
- * этих исполнений, и подтверждённое заполнение локальных заявок, к которым
- * относятся импортируемые исполнения.
+ * этих исполнений, и подтверждённые расхождения заявок, которые пакет
+ * приводит к площадке: локальных живых заявок импортируемых исполнений,
+ * заявок, в прогрессе которых есть откатываемое, и заявок, прогресс которых площадка сняла
+ * (`settles`).
  */
 function economicsPackage(ctx: PlanContext): EconomicsPackage {
   const imports: { mismatch: FillMismatch; fill: Fill }[] = [];
@@ -519,7 +541,25 @@ function economicsPackage(ctx: PlanContext): EconomicsPackage {
     ...imports.map(({ fill }) => assetIdToString(fill.tokenId)),
     ...reverts.map(({ record }) => assetIdToString(record.fill.tokenId)),
   ]);
-  const orderIds = new Set(imports.map(({ fill }) => String(fill.orderId)));
+  // Заявка импорта — в пакете, только если она локально живая; заявка
+  // отката — только если учла откатываемое в прогрессе: иначе пакет её не
+  // трогает. Прогресс, снятый площадкой без исполнений пакета, — тоже пакет.
+  const settles = new Set<string>();
+  for (const mismatch of ctx.orderMismatches) {
+    if (mismatch.kind !== 'STATE_DIFFERS' || mismatch.classification !== 'CONFIRMED') continue;
+    const { venue, local } = mismatch;
+    if (venue !== undefined && local !== undefined && venue.filledSize.isLessThan(local.filledSize)) settles.add(String(mismatch.orderId));
+  }
+  const orderIds = new Set([
+    ...imports
+      .filter(({ fill }) => {
+        const order = ctx.localOrders.get(String(fill.orderId));
+        return order !== undefined && OPEN_ORDER_STATUSES.has(order.status);
+      })
+      .map(({ fill }) => String(fill.orderId)),
+    ...reverts.filter(({ record }) => countsFill(ctx, record.fill)).map(({ record }) => String(record.fill.orderId)),
+    ...settles,
+  ]);
   const mismatches: AccountMismatch[] = [...imports.map(({ mismatch }) => mismatch), ...reverts.map(({ mismatch }) => mismatch)];
   if (ctx.collateralTotal?.classification === 'CONFIRMED') mismatches.push(ctx.collateralTotal);
   for (const key of assets) {
@@ -531,7 +571,7 @@ function economicsPackage(ctx: PlanContext): EconomicsPackage {
       mismatches.push(mismatch);
     }
   }
-  return { imports, reverts, mismatches, assets };
+  return { imports, reverts, mismatches, assets, settles };
 }
 
 /**
@@ -544,7 +584,7 @@ function economicsPackage(ctx: PlanContext): EconomicsPackage {
  */
 function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralReason, detail: string): Economics {
   const pkg = economicsPackage(ctx);
-  if (pkg.imports.length === 0 && pkg.reverts.length === 0) return { kind: 'NONE' };
+  if (pkg.imports.length === 0 && pkg.reverts.length === 0 && pkg.settles.size === 0) return { kind: 'NONE' };
   return { kind: 'BLOCKED', reason, detail, mismatches: pkg.mismatches };
 }
 
@@ -585,8 +625,13 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  *             учёт (см. «FIFO» ниже):
  *             BUY  reserveForOrder(номинал) → applyFill(reservedNotional = номинал)
  *             SELL reserveTokens(size)      → applyFill
- *             локальная живая заявка: accept (если PENDING) → Order.applyFill;
- *             её резерв потреблён: BUY size × цена заявки, SELL size
+ * заявки      заявки пакета (локальные живые заявки импорта, заявки, в
+ *             прогрессе которых есть откатываемое, и заявки, прогресс
+ *             которых площадка сняла) получают filledSize площадки, если
+ *             разницу объясняют их известные исполнения, и собираются
+ *             повтором исполнений (см. {@link settleOrders}); резерв живой
+ *             заявки меняется на разницу прогресса × цена (BUY) или на
+ *             разницу в токенах (SELL)
  * ```
  *
  * Резерв «ровно под исполнение» — тот же нормальный путь `applyFill`, что у
@@ -649,7 +694,7 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  */
 function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics, AccountStateMatchError> {
   const pkg = economicsPackage(ctx);
-  if (pkg.imports.length === 0 && pkg.reverts.length === 0) return Ok({ kind: 'NONE' });
+  if (pkg.imports.length === 0 && pkg.reverts.length === 0 && pkg.settles.size === 0) return Ok({ kind: 'NONE' });
   const block = (reason: AccountCorrectionDeferralReason, detail: string): Result<Economics, AccountStateMatchError> =>
     Ok({ kind: 'BLOCKED', reason, detail, mismatches: pkg.mismatches });
 
@@ -706,11 +751,6 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
     portfolio = reverted.value;
   }
 
-  // Импорт.
-  const orders = new Map<string, Order>();
-  let collateralConsumed = MoneyService.create(0, ctx.currency);
-  if (!collateralConsumed.ok) return arithmetic(ctx, 'zero collateral', collateralConsumed.error);
-  const tokensConsumed = new Map<InstrumentId, Quantity>();
   // Одного момента — сначала покупки: продажа берёт самые старые лоты, а лот
   // того же момента могла взять, только если покупка была раньше неё.
   const imports = [...pkg.imports].sort(
@@ -719,6 +759,8 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
       sideRank(left.fill) - sideRank(right.fill) ||
       byString(String(left.fill.id), String(right.fill.id)),
   );
+
+  // Импорт: деньги и позиция. Заявки — ниже, целиком.
   const checkedMoments = new Set<string>();
   for (const { fill } of imports) {
     const preceded = laterHistory(ctx, portfolio, fill, reverting);
@@ -734,26 +776,37 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
     const applied = applyImportedFill(ctx, portfolio, fill);
     if (!applied.ok) return block('DOMAIN_REJECTED', applied.error);
     portfolio = applied.value;
+  }
 
-    const key = String(fill.orderId);
-    const order = orders.get(key) ?? ctx.localOrders.get(key);
-    if (order === undefined || !OPEN_ORDER_STATUSES.has(order.status)) continue;
-    const filled = fillOrder(order, fill);
-    if (!filled.ok) return block('DOMAIN_REJECTED', filled.error);
-    orders.set(key, filled.value);
-
-    if (fill.side === 'BUY') {
-      const consumed = buyReservation(ctx, order.price, fill.size);
-      if (!consumed.ok) return consumed;
-      const sum = MoneyService.add(collateralConsumed.value, consumed.value);
-      if (!sum.ok) return arithmetic(ctx, `fill ${fill.id}: consumed reservation`, sum.error);
-      collateralConsumed = sum;
+  // Заявки пакета — к прогрессу площадки; резерв — на разницу прогресса.
+  const settled = settleOrders(ctx, pkg, imports);
+  if (!settled.ok) return block(settled.error.reason, settled.error.detail);
+  const orders = new Map<string, Order>();
+  let collateralConsumed = MoneyService.create(0, ctx.currency);
+  if (!collateralConsumed.ok) return arithmetic(ctx, 'zero collateral', collateralConsumed.error);
+  let collateralRestored = collateralConsumed;
+  const tokensConsumed = new Map<InstrumentId, Quantity>();
+  const tokensRestored = new Map<InstrumentId, Quantity>();
+  for (const { key, before, order, change, venueLive } of settled.value) {
+    orders.set(key, order);
+    const grew = change.isPositive();
+    if (grew ? !OPEN_ORDER_STATUSES.has(before.status) : !venueLive || change.isZero()) continue;
+    const size = Quantity.of(change.abs());
+    if (before.side === 'BUY') {
+      const amount = buyReservation(ctx, before.price, size);
+      if (!amount.ok) return amount;
+      const target = grew ? collateralConsumed : collateralRestored;
+      const sum = MoneyService.add(target.value, amount.value);
+      if (!sum.ok) return arithmetic(ctx, `order ${key}: reservation change`, sum.error);
+      if (grew) collateralConsumed = sum;
+      else collateralRestored = sum;
     } else {
-      const instrumentId = assetIdToInstrumentId(fill.tokenId);
-      if (instrumentId === undefined) return block('ASSET_NOT_CONFIRMED', `fill ${fill.id} token has no instrument`);
-      const sum = QuantityService.add(tokensConsumed.get(instrumentId) ?? Quantity.ZERO, fill.size);
-      if (!sum.ok) return arithmetic(ctx, `fill ${fill.id}: consumed tokens`, sum.error);
-      tokensConsumed.set(instrumentId, sum.value);
+      const instrumentId = assetIdToInstrumentId(before.asset);
+      if (instrumentId === undefined) return block('ASSET_NOT_CONFIRMED', `order ${key} asset has no instrument`);
+      const target = grew ? tokensConsumed : tokensRestored;
+      const sum = QuantityService.add(target.get(instrumentId) ?? Quantity.ZERO, size);
+      if (!sum.ok) return arithmetic(ctx, `order ${key}: token reservation change`, sum.error);
+      target.set(instrumentId, sum.value);
     }
   }
 
@@ -786,6 +839,10 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
         `order ${key} filled ${order.filledSize.value().toString()} after confirmed fills, venue reports ${venue.filledSize.value().toString()}`,
       );
     }
+    // Терминальная заявка, которую площадка зовёт другим терминальным
+    // статусом, остаётся своей: перехода между ними нет, а их расхождение —
+    // отдельное (matcher: NEEDS_FRESH_PASS) и деньги не держит.
+    if (order.isTerminal && TERMINAL_STATUSES.has(venue.status)) continue;
     const moved = transitionTo(order, venue.status);
     if (!moved.ok) return block(moved.error.reason, `order ${key}: ${moved.error.detail}`);
     orders.set(key, moved.value);
@@ -815,6 +872,8 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
     orders,
     collateralConsumed: collateralConsumed.value,
     tokensConsumed,
+    collateralRestored: collateralRestored.value,
+    tokensRestored,
     mismatches: pkg.mismatches,
   });
 }
@@ -1244,15 +1303,288 @@ function fillOrder(order: Order, fill: Fill): Result<Order, string> {
     if (!accepted.ok) return Err(accepted.error.message);
     current = accepted.value;
   }
-  const filled = current.applyFill({
-    id: fill.id,
-    orderId: fill.orderId,
-    asset: fill.tokenId,
-    side: fill.side,
-    size: fill.size,
-    price: fill.price,
-  });
+  const filled = current.applyFill(fillData(fill));
   return filled.ok ? filled : Err(filled.error.message);
+}
+
+/**
+ * Данные исполнения в форме `Order.applyFill`.
+ *
+ * @param fill - Canonical исполнение
+ * @returns `FillData` заявки
+ * @throws Не бросает
+ *
+ * @example
+ * ```typescript
+ * order.applyFill(fillData(fill));
+ * ```
+ */
+function fillData(fill: Fill): Parameters<Order['applyFill']>[0] {
+  return { id: fill.id, orderId: fill.orderId, asset: fill.tokenId, side: fill.side, size: fill.size, price: fill.price };
+}
+
+/**
+ * Полное состояние заявки — вход `Order.rehydrate`.
+ *
+ * @param order - Заявка
+ * @returns Её состояние без изменений
+ * @throws Не бросает
+ *
+ * @example
+ * ```typescript
+ * Order.rehydrate({ ...orderState(order), fill: rebuilt });
+ * ```
+ */
+function orderState(order: Order): OrderState {
+  return {
+    id: order.id,
+    asset: order.asset,
+    side: order.side,
+    price: order.price,
+    size: order.size,
+    status: order.status,
+    timestamp: order.timestamp,
+    fill: order.fill,
+    ...(order.reason === undefined ? {} : { reason: order.reason }),
+    ...(order.strategyId === undefined ? {} : { strategyId: order.strategyId }),
+    ...(order.accountId === undefined ? {} : { accountId: order.accountId }),
+  };
+}
+
+/**
+ * Учла ли локальная заявка исполнения это исполнение в своём прогрессе.
+ *
+ * @param ctx - Контекст планирования
+ * @param fill - Исполнение
+ * @returns `true`, если заявка исполнения есть локально и её `fillIds`
+ *   содержит его
+ * @throws Не бросает
+ *
+ * @example
+ * ```typescript
+ * countsFill(ctx, record.fill); // true — o.fillIds содержит f
+ * ```
+ */
+function countsFill(ctx: PlanContext, fill: Fill): boolean {
+  const order = ctx.localOrders.get(String(fill.orderId));
+  return order !== undefined && order.fillIds.some((fillId) => String(fillId) === String(fill.id));
+}
+
+/** Заявка пакета, приведённая к прогрессу площадки. */
+interface SettledOrder {
+  readonly key: string;
+  /** Локальная заявка до пакета */
+  readonly before: Order;
+  /** Заявка после пакета */
+  readonly order: Order;
+  /** `filledSize` площадки минус локальный */
+  readonly change: Amount;
+  /** Площадка называет заявку живой (`OPEN` / `PARTIALLY_FILLED`) */
+  readonly venueLive: boolean;
+}
+
+/**
+ * Заявки пакета: приводит их прогресс к площадке, если известные исполнения
+ * это объясняют.
+ *
+ * @param ctx - Контекст планирования
+ * @param pkg - Пакет экономики
+ * @param imports - Импорты пакета в порядке применения
+ * @returns Заявки после пакета либо причина отложить пакет
+ * @throws Не бросает
+ *
+ * @remarks
+ * Заявка в пакете, если её касается пакет:
+ *
+ * ```text
+ * импорт исполнения локальной живой заявки
+ * откат исполнения, которое заявка учла (fillIds)
+ * площадка сняла прогресс, и matcher это объяснил (STATE_DIFFERS CONFIRMED)
+ * ```
+ *
+ * Прогресс НЕ складывается из шагов «прибавить импорт, вычесть откат»: так
+ * он ломался, когда шаги пересекались — внешняя заявка пришла с прогрессом
+ * площадки, а исполнение за ним подтвердилось позже (прибавлено дважды),
+ * или площадка сняла долю несостоявшегося исполнения через проход после его
+ * отката. Вместо этого заявка получает `filledSize` площадки, если разницу
+ * объясняют её известные исполнения ({@link progressExplained}); от того,
+ * какое из объяснений верно, итог не зависит. Иначе:
+ *
+ * ```text
+ * заявка конфликтна (IDENTITY_CONFLICT)    ORDER_CONFLICT
+ * площадка заявку не сообщила              ORDER_STATE_UNKNOWN (matcher
+ *                                          попросит getOrderState)
+ * разница не объяснена, есть откат         REVERT_NOT_PROVABLE
+ * разница не объяснена, откатов нет        ORDER_PROGRESS_UNEXPLAINED
+ * ```
+ *
+ * Заявка собирается заново {@link rebuildOrder}; резерв меняется на разницу
+ * прогресса (см. вызывающий `planEconomics`).
+ *
+ * @example
+ * ```typescript
+ * const settled = settleOrders(ctx, pkg, imports);
+ * if (!settled.ok) return block(settled.error.reason, settled.error.detail);
+ * ```
+ */
+function settleOrders(
+  ctx: PlanContext,
+  pkg: EconomicsPackage,
+  imports: readonly { readonly fill: Fill }[],
+): Result<readonly SettledOrder[], { readonly reason: AccountCorrectionDeferralReason; readonly detail: string }> {
+  const imported = new Map<string, Fill[]>();
+  for (const { fill } of imports) {
+    const key = String(fill.orderId);
+    const order = ctx.localOrders.get(key);
+    if (order === undefined || !OPEN_ORDER_STATUSES.has(order.status)) continue;
+    imported.set(key, [...(imported.get(key) ?? []), fill]);
+  }
+  const reverted = new Map<string, string[]>();
+  for (const { record } of pkg.reverts) {
+    if (!countsFill(ctx, record.fill)) continue;
+    const key = String(record.fill.orderId);
+    reverted.set(key, [...(reverted.get(key) ?? []), String(record.fill.id)]);
+  }
+
+  const settled: SettledOrder[] = [];
+  const keys = new Set([...imported.keys(), ...reverted.keys(), ...pkg.settles]);
+  for (const key of [...keys].sort(byString)) {
+    const before = ctx.localOrders.get(key);
+    if (before === undefined) continue;
+    const fills = imported.get(key) ?? [];
+    const removed = [...(reverted.get(key) ?? [])].sort(byString);
+    if (ctx.conflictingOrders.has(key)) {
+      return Err({ reason: 'ORDER_CONFLICT', detail: `order ${key} changed by this package has an identity that conflicts with the venue` });
+    }
+    const venue = ctx.venueOrders.get(key);
+    if (venue === undefined) {
+      return Err({ reason: 'ORDER_STATE_UNKNOWN', detail: `order ${key} changed by this package was not reported by the venue` });
+    }
+    const evidence = orderProgressEvidence(before, ctx.localFills, ctx.venueFillStates.values());
+    if (!progressExplained(before.filledSize, venue.filledSize, evidence)) {
+      if (removed.length > 0) {
+        return Err({
+          reason: 'REVERT_NOT_PROVABLE',
+          detail:
+            `order ${key} filled ${before.filledSize.value().toString()}, venue reports ${venue.filledSize.value().toString()}: ` +
+            `reverted fills ${removed.join(', ')} and its other known fills do not explain the difference`,
+        });
+      }
+      const after = fills.reduce((sum, fill) => sum.plus(fill.size.value()), before.filledSize.value());
+      const detail = after.equals(venue.filledSize.value())
+        ? `order ${key}: venue reports ${after.toString()}, but its fills in flight or their number do not let the plan prove it`
+        : `order ${key} filled ${after.toString()} after confirmed fills, venue reports ${venue.filledSize.value().toString()}`;
+      return Err({ reason: 'ORDER_PROGRESS_UNEXPLAINED', detail });
+    }
+    const rebuilt = rebuildOrder(ctx, before, venue.filledSize, new Set(removed), fills);
+    if (!rebuilt.ok) return Err({ reason: removed.length > 0 ? 'REVERT_NOT_PROVABLE' : 'DOMAIN_REJECTED', detail: rebuilt.error });
+    settled.push({
+      key,
+      before,
+      order: rebuilt.value,
+      change: venue.filledSize.value().minus(before.filledSize.value()),
+      venueLive: venue.status === 'OPEN' || venue.status === 'PARTIALLY_FILLED',
+    });
+  }
+  return Ok(settled);
+}
+
+/**
+ * Заявка с прогрессом площадки — повтором её исполнений.
+ *
+ * @param ctx - Контекст планирования
+ * @param order - Локальная заявка
+ * @param venueFilled - `filledSize` площадки
+ * @param removed - `FillId` откатываемых исполнений
+ * @param imported - Импортированные исполнения заявки в порядке применения
+ * @returns Заявка после пакета либо текст отказа
+ * @throws Не бросает
+ *
+ * @remarks
+ * Прогресс, VWAP и статус не вычитаются, а собираются тем же шагом, что у
+ * живого контура: заявка с прогрессом без записи (что площадка учла сверх
+ * известных исполнений) и без исполнений, затем `Order.applyFill` оставшихся
+ * исполнений по порядку `fillIds` и импортированных:
+ *
+ * ```text
+ * без записи = filledSize площадки − Σ оставшихся − Σ импортированных  (≥ 0)
+ * ```
+ *
+ * VWAP известен, только если прогресса без записи нет. Отменённая, истёкшая
+ * или отвергнутая заявка сохраняет статус и причину; `FILLED` получает статус
+ * по новому прогрессу, а к статусу площадки её ведёт проверка кандидата.
+ *
+ * Если у какого-то `fillId` записи нет, разделить прогресс нельзя: откат
+ * отказывает, а импорт прибавляется прежним `Order.applyFill`, и
+ * несовпадение с площадкой ловит проверка кандидата.
+ *
+ * @example
+ * ```typescript
+ * rebuildOrder(ctx, order, qty('0'), new Set(['f']), []); // OPEN, filled 0
+ * ```
+ */
+function rebuildOrder(
+  ctx: PlanContext,
+  order: Order,
+  venueFilled: Quantity,
+  removed: ReadonlySet<string>,
+  imported: readonly Fill[],
+): Result<Order, string> {
+  if (unattributedProgress(order, ctx.localFills) === undefined) {
+    if (removed.size > 0) return Err(`order ${order.id} counts a fill without a local record: its progress cannot be rebuilt`);
+    let current = order;
+    for (const fill of imported) {
+      const filled = fillOrder(current, fill);
+      if (!filled.ok) return filled;
+      current = filled.value;
+    }
+    return Ok(current);
+  }
+
+  const kept: Fill[] = [];
+  for (const fillId of order.fillIds) {
+    if (removed.has(String(fillId))) continue;
+    const record = ctx.localFills.get(String(fillId));
+    if (record === undefined) return Err(`order ${order.id} counts fill ${fillId} without a local record`);
+    // Уже откаченное исполнение в fillIds — не живое: его прогресс, если
+    // площадка его оставила, переходит в прогресс без записи.
+    if (record.status !== 'REVERTED') kept.push(record.fill);
+  }
+  const replayed = [...kept, ...imported];
+  const base = replayed.reduce((left, fill) => left.minus(fill.size.value()), venueFilled.value());
+  if (base.isNegative()) {
+    return Err(`order ${order.id}: venue progress ${venueFilled.value().toString()} is below its known fills`);
+  }
+
+  // Статус базы — по её прогрессу: весь прогресс без записи может оказаться
+  // и полным (FILLED-заявка, все исполнения которой откачены, а площадка
+  // прогресс оставила).
+  let start: Result<Order, Error> = Err(new Error('no status fits'));
+  for (const status of base.isZero() ? (['OPEN'] as const) : (['PARTIALLY_FILLED', 'FILLED'] as const)) {
+    start = Order.rehydrate({
+      id: order.id,
+      asset: order.asset,
+      side: order.side,
+      price: order.price,
+      size: order.size,
+      status,
+      timestamp: order.timestamp,
+      fill: { filledSize: Quantity.of(base), averagePrice: undefined, fillIds: [] },
+      ...(order.strategyId === undefined ? {} : { strategyId: order.strategyId }),
+      ...(order.accountId === undefined ? {} : { accountId: order.accountId }),
+    });
+    if (start.ok) break;
+  }
+  if (!start.ok) return Err(`order ${order.id}: ${start.error.message}`);
+  let current = start.value;
+  for (const fill of replayed) {
+    const next = current.applyFill(fillData(fill));
+    if (!next.ok) return Err(`order ${order.id}: ${next.error.message}`);
+    current = next.value;
+  }
+  if (order.status !== 'CANCELED' && order.status !== 'EXPIRED' && order.status !== 'REJECTED') return Ok(current);
+  const terminal = Order.rehydrate({ ...orderState(order), fill: current.fill });
+  return terminal.ok ? terminal : Err(`order ${order.id}: ${terminal.error.message}`);
 }
 
 // ────────────────────────────────────────────────────────────
@@ -1451,7 +1783,9 @@ function planReserves(
     const local = ctx.local.portfolio.balance.reserved();
     const left = applied === undefined ? Ok(local) : MoneyService.subtract(local, applied.collateralConsumed);
     if (!left.ok) return arithmetic(ctx, 'collateral reservation left after fills', left.error);
-    collateral = left.value;
+    const back = applied === undefined ? left : MoneyService.add(left.value, applied.collateralRestored);
+    if (!back.ok) return arithmetic(ctx, 'collateral reservation returned by reverts', back.error);
+    collateral = back.value;
     const why = frozen ?? 'collateral reservation is not confirmed against the venue open orders';
     for (const item of buyImports) decisions.defer(item.mismatch, frozen === undefined ? 'RESERVE_NOT_CONFIRMED' : 'CANDIDATE_DIVERGES', why);
     if (reserved !== undefined) decisions.defer(reserved, frozen === undefined ? 'DEPENDS_ON_DEFERRED' : 'CANDIDATE_DIVERGES', why);
@@ -1490,7 +1824,10 @@ function planReserves(
     const consumed = applied?.tokensConsumed.get(scoped.instrumentId);
     const left = consumed === undefined ? Ok(local) : QuantityService.subtract(local, consumed);
     if (!left.ok) return arithmetic(ctx, `reserved tokens of ${key} left after fills`, left.error);
-    tokens.set(scoped.instrumentId, left.value);
+    const restored = applied?.tokensRestored.get(scoped.instrumentId);
+    const back = restored === undefined ? left : QuantityService.add(left.value, restored);
+    if (!back.ok) return arithmetic(ctx, `reserved tokens of ${key} returned by reverts`, back.error);
+    tokens.set(scoped.instrumentId, back.value);
     const why = frozen ?? `token reservation of ${key} is not confirmed against the venue`;
     for (const item of sellImports) decisions.defer(item.mismatch, frozen === undefined ? 'RESERVE_NOT_CONFIRMED' : 'CANDIDATE_DIVERGES', why);
     if (assetReserved !== undefined) decisions.defer(assetReserved, frozen === undefined ? 'DEPENDS_ON_DEFERRED' : 'CANDIDATE_DIVERGES', why);

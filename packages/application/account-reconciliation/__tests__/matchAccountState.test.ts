@@ -12,6 +12,7 @@ import { describe, expect, it } from '@jest/globals';
 import { AssetIdHelpers, assetIdToString } from '@polymarket/ids';
 import type { TradeStatus } from '@polymarket/fill';
 import type { AccountFillStatus } from '@polymarket/account-state';
+import { Order } from '@polymarket/order';
 import {
   matchAccountState,
   type AccountMismatch,
@@ -28,6 +29,7 @@ import {
   fill,
   input,
   localOrder,
+  must,
   portfolio,
   record,
   snapshot,
@@ -484,6 +486,130 @@ describe('заявки: по OrderId, только факты площадки',
           resolvedOrders: [venueOrder({ ...order, status: 'CANCELED' })],
         }),
       ),
+    ).toBe('INVALID_RESOLVED_ORDER');
+  });
+
+  it('прогресс площадки меньше ровно на исполнения, которые она назвала FAILED, — откат, а не противоречие: CONFIRMED', () => {
+    const f = fill({ id: 'f', orderId: 'o', size: '5' });
+    const order = must(localOrder({ id: 'o', size: '20' }).applyFill({ id: f.id, orderId: f.orderId, asset: f.tokenId, side: f.side, size: f.size, price: f.price }));
+    const local = snapshot({ portfolio: portfolio({ available: '88', reserved: '9' }), orders: [order], fills: [record(f, 'APPLIED')] });
+
+    const explained = compare(input(local, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o', size: '20' })], fills: [venueFill(f, 'FAILED')] })));
+    expect(bySubject(explained, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'CONFIRMED' });
+
+    const unexplained = compare(input(local, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o', size: '20', filled: '2' })], fills: [venueFill(f, 'FAILED')] })));
+    expect(bySubject(unexplained, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'NEEDS_FRESH_PASS' });
+
+    // Без FAILED то же снижение — по-прежнему противоречие.
+    const withoutFailed = compare(input(local, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o', size: '20' })] })));
+    expect(bySubject(withoutFailed, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'NEEDS_FRESH_PASS' });
+
+    // FAILED с другими фактами исполнения — конфликт фактов, не откат, даже
+    // когда его размер ровно объяснил бы снижение.
+    const other = fill({ id: 'f', orderId: 'o', size: '4' });
+    const facts = compare(input(local, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o', size: '20', filled: '1' })], fills: [venueFill(other, 'FAILED')] })));
+    expect(bySubject(facts, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'NEEDS_FRESH_PASS' });
+
+    // FAILED по уже подтверждённому исполнению — конфликт финальности, не откат.
+    const final = snapshot({ portfolio: portfolio({ available: '88', reserved: '9' }), orders: [order], fills: [record(f, 'CONFIRMED')] });
+    const conflict = compare(input(final, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o', size: '20' })], fills: [venueFill(f, 'FAILED')] })));
+    expect(bySubject(conflict, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'NEEDS_FRESH_PASS' });
+  });
+
+  it('FAILED вне прогресса заявки снижения не объясняет: без прогресса без записи, с неизвестным или при живой записи', () => {
+    // Весь прогресс o — у записанного исполнения f1; g FAILED в нём не было.
+    const f1 = fill({ id: 'f1', orderId: 'o', size: '5' });
+    const g = fill({ id: 'g', orderId: 'o', size: '5' });
+    const recorded = must(localOrder({ id: 'o', size: '20' }).applyFill({ id: f1.id, orderId: f1.orderId, asset: f1.tokenId, side: f1.side, size: f1.size, price: f1.price }));
+    const withRecord = snapshot({ portfolio: portfolio({ available: '91', reserved: '9' }), orders: [recorded], fills: [record(f1, 'CONFIRMED')] });
+    const noRoom = compare(input(withRecord, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o', size: '20' })], fills: [venueFill(g, 'FAILED')] })));
+    expect(bySubject(noRoom, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'NEEDS_FRESH_PASS' });
+
+    // Прогресс 5 у исполнения o-fill без записи: прогресс без записи неизвестен.
+    const unknown = snapshot({ portfolio: portfolio({ available: '91', reserved: '9' }), orders: [localOrder({ id: 'o', size: '20', filled: '5' })] });
+    const unknownRoom = compare(input(unknown, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o', size: '20' })], fills: [venueFill(g, 'FAILED')] })));
+    expect(bySubject(unknownRoom, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'NEEDS_FRESH_PASS' });
+
+    // Прогресс без записи есть, но FAILED g записан как CONFIRMED — конфликт финальности, не откат.
+    const external = must(
+      Order.rehydrate({
+        id: recorded.id,
+        asset: recorded.asset,
+        side: recorded.side,
+        price: recorded.price,
+        size: recorded.size,
+        status: 'PARTIALLY_FILLED',
+        timestamp: recorded.timestamp,
+        fill: { filledSize: recorded.filledSize, averagePrice: undefined, fillIds: [] },
+      }),
+    );
+    const final = snapshot({ portfolio: portfolio({ available: '91', reserved: '9' }), orders: [external], fills: [record(g, 'CONFIRMED')] });
+    const conflict = compare(input(final, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o', size: '20' })], fills: [venueFill(g, 'FAILED')] })));
+    expect(bySubject(conflict, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'NEEDS_FRESH_PASS' });
+
+    // А без записи у g — снятый прогресс без записи: CONFIRMED.
+    const free = snapshot({ portfolio: portfolio({ available: '91', reserved: '9' }), orders: [external] });
+    const explained = compare(input(free, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o', size: '20' })], fills: [venueFill(g, 'FAILED')] })));
+    expect(bySubject(explained, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'CONFIRMED' });
+  });
+
+  it('терминальная внешняя заявка с FAILED вне fillIds: состояние не запрашивается (деньги от него не зависят), но ответ принимается', () => {
+    const g = fill({ id: 'g', orderId: 'x', size: '5' });
+    const base = localOrder({ id: 'x', size: '20' });
+    const canceled = must(
+      Order.rehydrate({
+        id: base.id,
+        asset: base.asset,
+        side: base.side,
+        price: base.price,
+        size: base.size,
+        status: 'CANCELED',
+        timestamp: base.timestamp,
+        fill: { filledSize: g.size, averagePrice: undefined, fillIds: [] },
+      }),
+    );
+    const local = snapshot({ portfolio: portfolio({ available: '100' }), orders: [canceled] });
+    const state = venue({ collateral: '100', fills: [venueFill(g, 'FAILED')] });
+
+    expect(compare(input(local, state)).ordersToLookUp).toEqual([]);
+    const answered = compare(input(local, state, { resolvedOrders: [venueOrder({ id: 'x', size: '20', filled: '0', status: 'CANCELED' })] }));
+    expect(bySubject(answered, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'CONFIRMED' });
+    // Ответ по заявке, терминальной и тут, и там, — не свидетельство резерва.
+    expect(bySubject(answered, 'COLLATERAL_RESERVED')).toEqual([]);
+  });
+
+  it('отменённая заявка, которую площадка называет живой, не оживает и при объяснённом FAILED: NEEDS_FRESH_PASS', () => {
+    const f = fill({ id: 'f', orderId: 'o', size: '5' });
+    const canceled = must(must(localOrder({ id: 'o', size: '20' }).applyFill({ id: f.id, orderId: f.orderId, asset: f.tokenId, side: f.side, size: f.size, price: f.price })).cancel());
+    const local = snapshot({ portfolio: portfolio({ available: '97' }), orders: [canceled], fills: [record(f, 'APPLIED')] });
+
+    const revived = compare(input(local, venue({ collateral: '100', openOrders: [venueOpenOrder({ id: 'o', size: '20' })], fills: [venueFill(f, 'FAILED')] })));
+    expect(bySubject(revived, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'NEEDS_FRESH_PASS' });
+
+    // Площадка тоже называет её отменённой: снижение прогресса объяснено.
+    const still = compare(
+      input(local, venue({ collateral: '100', fills: [venueFill(f, 'FAILED')] }), { resolvedOrders: [venueOrder({ id: 'o', size: '20', status: 'CANCELED' })] }),
+    );
+    expect(bySubject(still, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'CONFIRMED' });
+  });
+
+  it('терминальная заявка, исполнение которой площадка назвала FAILED: нужен getOrderState, и ответ по ней допустим', () => {
+    const f = fill({ id: 'f', orderId: 'o', size: '20' });
+    const filled = must(localOrder({ id: 'o', size: '20' }).applyFill({ id: f.id, orderId: f.orderId, asset: f.tokenId, side: f.side, size: f.size, price: f.price }));
+    expect(filled.status).toBe('FILLED');
+    const local = snapshot({ portfolio: portfolio({ available: '88' }), orders: [filled], fills: [record(f, 'APPLIED')] });
+    const state = venue({ collateral: '100', fills: [venueFill(f, 'FAILED')] });
+
+    expect(compare(input(local, state)).ordersToLookUp.map(String)).toEqual(['o']);
+    const answered = compare(input(local, state, { resolvedOrders: [venueOrder({ id: 'o', size: '20', filled: '0', status: 'OPEN' })] }));
+    expect(answered.ordersToLookUp).toEqual([]);
+    expect(bySubject(answered, 'ORDER')[0]).toMatchObject({ kind: 'STATE_DIFFERS', classification: 'CONFIRMED' });
+
+    // Терминальная заявка без несостоявшегося исполнения — ответ по ней не нужен и не принимается.
+    const plain = snapshot({ portfolio: portfolio({ available: '88' }), orders: [filled], fills: [record(f, 'CONFIRMED')] });
+    expect(compare(input(plain, venue({ collateral: '88', fills: [venueFill(f, 'CONFIRMED')] }))).ordersToLookUp).toEqual([]);
+    expect(
+      rejection(input(plain, venue({ collateral: '88', fills: [venueFill(f, 'CONFIRMED')] }), { resolvedOrders: [venueOrder({ id: 'o', size: '20', filled: '20', status: 'FILLED' })] })),
     ).toBe('INVALID_RESOLVED_ORDER');
   });
 });

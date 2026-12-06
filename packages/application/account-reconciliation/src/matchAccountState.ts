@@ -74,6 +74,7 @@ import type {
   ReserveEvidence,
 } from './accountStateComparison.js';
 import { AccountStateMatchError, type AccountStateMatchErrorReason } from './errors.js';
+import { orderProgressEvidence, progressExplained, type OrderProgressEvidence } from './orderProgress.js';
 
 /**
  * Вход matcher-а: один согласованный локальный снимок и один проход площадки.
@@ -85,8 +86,11 @@ import { AccountStateMatchError, type AccountStateMatchErrorReason } from './err
  * - `venue` и `scope` — ответ `IAccountVenueStateSource.getAccountState` и
  *   scope, с которым он запрошен;
  * - `resolvedOrders` — уже полученные ответы `getOrderState` для локально
- *   живых заявок, которых нет среди `openOrders`. Matcher сам ничего не
- *   запрашивает: без ответа такая заявка получает `NEEDS_ORDER_LOOKUP`.
+ *   живых заявок, которых нет среди `openOrders`, и для терминальных с
+ *   исполнением `FAILED` (их откат меняет и прогресс заявки). Matcher сам
+ *   ничего не запрашивает: без ответа живая заявка получает
+ *   `NEEDS_ORDER_LOOKUP`; в `ordersToLookUp` попадают она и терминальная,
+ *   исполнение которой ждёт отката.
  *   Ответ получен ПОСЛЕ прохода, поэтому он объясняет судьбу заявки
  *   (расхождение `ORDER`), но в резерв не входит и подтвердить резерв не
  *   может — для этого нужен свежий проход;
@@ -176,9 +180,10 @@ export function matchAccountState(input: AccountStateMatchInput): AccountStateMa
     ...fillMismatches,
   ];
 
-  const ordersToLookUp = orderMismatches
-    .filter((mismatch) => mismatch.classification === 'NEEDS_ORDER_LOOKUP')
-    .map((mismatch) => mismatch.orderId);
+  const ordersToLookUp = [
+    ...orderMismatches.filter((mismatch) => mismatch.classification === 'NEEDS_ORDER_LOOKUP').map((mismatch) => mismatch.orderId),
+    ...ordersOfFailedFills(ctx),
+  ];
 
   return Ok({
     venueId: ctx.local.venueId,
@@ -296,18 +301,6 @@ function prepareContext(input: AccountStateMatchInput): Result<MatchContext, Acc
 
   const localOrders = new Map<string, Order>(local.orders.map((record) => [String(record.order.id), record.order]));
 
-  const resolvedOrders = new Map<string, AuthoritativeOrderState>();
-  for (const order of input.resolvedOrders ?? []) {
-    const key = String(order.orderId);
-    if (resolvedOrders.has(key)) return fail('INVALID_RESOLVED_ORDER', `order ${key} was resolved twice`);
-    if (venueOpenOrders.has(key)) return fail('INVALID_RESOLVED_ORDER', `order ${key} is both open on the venue and resolved separately`);
-    const localOrder = localOrders.get(key);
-    if (localOrder === undefined || !OPEN_ORDER_STATUSES.has(localOrder.status)) {
-      return fail('INVALID_RESOLVED_ORDER', `order ${key} is not a live local order missing from the venue open orders`);
-    }
-    resolvedOrders.set(key, order);
-  }
-
   const localFills = new Map<string, AccountFillRecord>();
   for (const record of local.fills) {
     if (!settlesIn(record.fill, currency)) {
@@ -330,6 +323,26 @@ function prepareContext(input: AccountStateMatchInput): Result<MatchContext, Acc
       return fail('CURRENCY_MISMATCH', `venue fill ${key} settles in ${assetIdToString(fill.settlementAssetId)}, collateral is ${currency}`);
     }
     venueFills.set(key, { fill, tradeStatus: metadata.tradeStatus });
+  }
+
+  // Ответ getOrderState — по живой локальной заявке, которой нет среди
+  // открытых, либо по терминальной, исполнение которой площадка назвала FAILED.
+  const resolvedOrders = new Map<string, AuthoritativeOrderState>();
+  for (const order of input.resolvedOrders ?? []) {
+    const key = String(order.orderId);
+    if (resolvedOrders.has(key)) return fail('INVALID_RESOLVED_ORDER', `order ${key} was resolved twice`);
+    if (venueOpenOrders.has(key)) return fail('INVALID_RESOLVED_ORDER', `order ${key} is both open on the venue and resolved separately`);
+    const localOrder = localOrders.get(key);
+    const live = localOrder !== undefined && OPEN_ORDER_STATUSES.has(localOrder.status);
+    const failed =
+      localOrder !== undefined && localOrder.isTerminal && hasFailedFill(orderProgressEvidence(localOrder, localFills, venueFills.values()));
+    if (!live && !failed) {
+      return fail(
+        'INVALID_RESOLVED_ORDER',
+        `order ${key} is neither a live local order missing from the venue open orders nor a terminal one with a failed fill`,
+      );
+    }
+    resolvedOrders.set(key, order);
   }
 
   return Ok({
@@ -366,7 +379,8 @@ function prepareContext(input: AccountStateMatchInput): Result<MatchContext, Acc
  * ```
  *
  * Сторона площадки — запись `openOrders` либо переданный ответ
- * `getOrderState`.
+ * `getOrderState`. Терминальной заявке, исполнение которой площадка назвала
+ * `FAILED`, ответ нужен тоже — её просит {@link ordersOfFailedFills}.
  */
 function compareOrders(ctx: MatchContext): OrderMismatch[] {
   const keys = new Set<string>([...ctx.localOrders.keys(), ...ctx.venueOpenOrders.keys()]);
@@ -391,10 +405,85 @@ function compareOrders(ctx: MatchContext): OrderMismatch[] {
       continue;
     }
 
-    const mismatch = compareOrder(local, venue);
+    const mismatch = compareOrder(local, venue, orderProgressEvidence(local, ctx.localFills, ctx.venueFills.values()));
     if (mismatch !== undefined) mismatches.push(mismatch);
   }
   return mismatches;
+}
+
+/**
+ * Ждёт ли заявка отката своего исполнения.
+ *
+ * @param evidence - Свидетельства по заявке
+ * @returns `true`, если заявка учла исполнение (запись `APPLIED`), которое
+ *   площадка назвала `FAILED`
+ * @throws Не бросает
+ *
+ * @remarks
+ * Только такой откат план не применит, не зная состояния заявки. Уже
+ * откаченные или не учтённые заявкой `FAILED` прогресс терминальной заявки
+ * могут снять тоже, но деньги от него не зависят (резерва у терминальной
+ * заявки нет), а спрашивать о них пришлось бы на каждом проходе, пока
+ * исполнение в окне.
+ *
+ * @example
+ * ```typescript
+ * awaitsRevert(orderProgressEvidence(order, localFills, venueFills.values()));
+ * ```
+ */
+function awaitsRevert(evidence: OrderProgressEvidence): boolean {
+  return evidence.failedCounted.length > 0;
+}
+
+/**
+ * Есть ли у заявки исполнение, которое площадка назвала `FAILED`.
+ *
+ * @param evidence - Свидетельства по заявке
+ * @returns `true`, если есть хоть одно `FAILED`: учтённое, уже откаченное
+ *   или вне `fillIds`
+ * @throws Не бросает
+ *
+ * @remarks
+ * Ответ `getOrderState` по терминальной заявке принимается при любом таком
+ * исполнении, а не только при ожидающем откате: повторно использованный
+ * ответ не должен превращать проход в отказ входа.
+ *
+ * @example
+ * ```typescript
+ * hasFailedFill(evidence); // true — f FAILED уже откачен
+ * ```
+ */
+function hasFailedFill(evidence: OrderProgressEvidence): boolean {
+  return evidence.failedCounted.length + evidence.revertedCounted.length + evidence.failedOutside.length > 0;
+}
+
+/**
+ * Терминальные локальные заявки, состояние которых нужно спросить у площадки:
+ * их исполнение ждёт отката ({@link awaitsRevert}).
+ *
+ * @param ctx - Контекст сравнения
+ * @returns `OrderId` таких заявок, которых нет ни в `openOrders`, ни среди
+ *   ответов `getOrderState`, в порядке строки
+ * @throws Не бросает
+ *
+ * @remarks
+ * Терминальная заявка, которой площадка не сообщает, обычно согласована. Но
+ * если её исполнение не состоялось, откат меняет и её прогресс, а какой он
+ * теперь на площадке — без `getOrderState` не узнать: заявка могла снова
+ * стать живой. План до ответа такой откат не применяет (`ORDER_STATE_UNKNOWN`).
+ *
+ * @example
+ * ```typescript
+ * ordersOfFailedFills(ctx); // [o1] — FILLED локально, её исполнение FAILED
+ * ```
+ */
+function ordersOfFailedFills(ctx: MatchContext): OrderId[] {
+  const ids: OrderId[] = [];
+  for (const [key, local] of [...ctx.localOrders.entries()].sort(([left], [right]) => byString(left, right))) {
+    if (!local.isTerminal || ctx.venueOpenOrders.has(key) || ctx.resolvedOrders.has(key)) continue;
+    if (awaitsRevert(orderProgressEvidence(local, ctx.localFills, ctx.venueFills.values()))) ids.push(local.id);
+  }
+  return ids;
 }
 
 /**
@@ -408,8 +497,12 @@ function compareOrders(ctx: MatchContext): OrderMismatch[] {
  * ```text
  * asset / side / price / size расходятся     IDENTITY_CONFLICT  CONFLICT
  * filledSize площадки МЕНЬШЕ локального      STATE_DIFFERS      NEEDS_FRESH_PASS
+ *   и разницу объясняют её исполнения        STATE_DIFFERS      CONFIRMED
+ *   (FAILED снято, см. progressExplained)
  * локально терминальна, площадка — другой    STATE_DIFFERS      NEEDS_FRESH_PASS
- *   статус (CANCELED против OPEN)
+ *   статус (CANCELED против OPEN); кроме
+ *   FILLED, которую объяснённый откат
+ *   снова делает живой
  * filledSize площадки больше                 STATE_DIFFERS      CONFIRMED
  * status расходится вперёд (PENDING против   STATE_DIFFERS      CONFIRMED
  *   OPEN, OPEN против терминального ответа)
@@ -421,10 +514,16 @@ function compareOrders(ctx: MatchContext): OrderMismatch[] {
  * (или пропущенное). Обратное — «локально исполнено больше» или локально
  * терминальная заявка, которую площадка называет живой, — противоречие
  * авторитету: терминальная заявка не оживает, и один проход это не
- * разрешает. Локальные `strategyId`, `timestamp`, `reason` не сравниваются:
- * площадка их не знает.
+ * разрешает. Исключение — снижение, которое объясняют известные исполнения
+ * заявки: несостоявшиеся сняты, подтверждённые и в полёте учтены
+ * ({@link progressExplained}). Это не противоречие, а их откат. Оживить так
+ * можно только `FILLED`-заявку: отменённая, истёкшая или отвергнутая
+ * терминальна и после отката. Локальные `strategyId`, `timestamp`, `reason`
+ * не сравниваются: площадка их не знает.
+ *
+ * @param evidence - Известные исполнения заявки (см. {@link orderProgressEvidence})
  */
-function compareOrder(local: Order, venue: AuthoritativeOrderState): OrderMismatch | undefined {
+function compareOrder(local: Order, venue: AuthoritativeOrderState, evidence: OrderProgressEvidence): OrderMismatch | undefined {
   const base = { subject: 'ORDER' as const, orderId: local.id, local, venue };
   const identity = findOrderFactDifference(local, venue);
   if (identity !== undefined) {
@@ -437,8 +536,10 @@ function compareOrder(local: Order, venue: AuthoritativeOrderState): OrderMismat
       left: local.filledSize.value().toString(),
       right: venue.filledSize.value().toString(),
     };
-    const behind = regresses || venue.filledSize.isLessThan(local.filledSize);
-    return { ...base, kind: 'STATE_DIFFERS', classification: behind ? 'NEEDS_FRESH_PASS' : 'CONFIRMED', difference };
+    const confirmed = venue.filledSize.isLessThan(local.filledSize)
+      ? (!regresses || local.status === 'FILLED') && progressExplained(local.filledSize, venue.filledSize, evidence)
+      : !regresses;
+    return { ...base, kind: 'STATE_DIFFERS', classification: confirmed ? 'CONFIRMED' : 'NEEDS_FRESH_PASS', difference };
   }
   if (local.status !== venue.status) {
     return {
@@ -1136,7 +1237,8 @@ function classifyExplained(explanation: AccountFillExplanation | undefined): Acc
  *
  * ```text
  * unresolvedOrders  расхождение NEEDS_ORDER_LOOKUP
- * lookedUpOrders    локально живая заявка, разрешённая ответом getOrderState
+ * lookedUpOrders    заявка, разрешённая ответом getOrderState, живая
+ *                   локально или по ответу
  * contestedOrders   расхождение NEEDS_FRESH_PASS или CONFLICT
  * ```
  */
@@ -1152,8 +1254,14 @@ function reserveEvidence(
     orderMismatches
       .filter((mismatch) => classes.includes(mismatch.classification) && touches(mismatch.local, mismatch.venue))
       .map((mismatch) => mismatch.orderId);
+  // Ответ по заявке, терминальной и локально, и на площадке, резерва не
+  // касается: под мёртвую заявку резерва нет ни там, ни там.
   const lookedUpOrders = [...ctx.resolvedOrders.entries()]
-    .filter(([key, resolved]) => touches(ctx.localOrders.get(key), resolved))
+    .filter(([key, resolved]) => {
+      const local = ctx.localOrders.get(key);
+      const live = (local !== undefined && OPEN_ORDER_STATUSES.has(local.status)) || OPEN_ORDER_STATUSES.has(resolved.status);
+      return live && touches(local, resolved);
+    })
     .sort(([left], [right]) => byString(left, right))
     .map(([, resolved]) => resolved.orderId);
   return {

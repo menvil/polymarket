@@ -315,7 +315,8 @@ export class AccountReconciliationPublishError extends TradingError {
  * ASSET_BALANCE_OUTSIDE_SCOPE  баланс актива вне scope
  * DUPLICATE_OPEN_ORDER         одна живая заявка дважды
  * INVALID_RESOLVED_ORDER       ответ getOrderState не для локально живой заявки,
- *                              которой нет среди открытых, либо повтор
+ *                              которой нет среди открытых, и не для
+ *                              терминальной с исполнением FAILED; либо повтор
  * DUPLICATE_VENUE_FILL         одно исполнение площадки дважды
  * FILL_ACCOUNT_MISMATCH        исполнение площадки чужого аккаунта или площадки
  * FILL_OUTSIDE_SCOPE           исполнение площадки на рынке вне scope

@@ -373,7 +373,8 @@ export interface ExpectedAssetSplit {
  * expected         разделение available / reserved, следующее из площадки
  * unverifiedAssets активы живых SELL вне scope: их баланса в состоянии нет, и
  *                  токенный учёт по ним этим проходом не подтверждается
- * ordersToLookUp   заявки, для которых нужен getOrderState
+ * ordersToLookUp   заявки, для которых нужен getOrderState: живые без ответа
+ *                  и терминальные, исполнение которых ждёт отката
  * mismatches       расхождения в каноническом порядке: collateral, резерв,
  *                  активы, заявки, исполнения; внутри — по строке ключа
  * ```
