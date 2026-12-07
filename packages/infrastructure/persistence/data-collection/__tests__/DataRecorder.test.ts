@@ -754,7 +754,8 @@ describe('DataRecorder sealed markets (N-004)', () => {
     await recorder.finalizeMarket(meta.marketId, 'EXPIRED');
 
     const zlib = await import('node:zlib');
-    const gzPath = `${sealedPath}.gz`;
+    // Пишущийся файл — `X.jsonl.part`, готовый архив — `X.jsonl.gz`.
+    const gzPath = `${sealedPath.replace(/\.part$/, '')}.gz`;
     expect(fs.existsSync(gzPath)).toBe(true);
     const lines = zlib.gunzipSync(fs.readFileSync(gzPath)).toString('utf-8').trim().split('\n');
     expect(lines).toHaveLength(3);

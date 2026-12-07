@@ -70,7 +70,7 @@ interface DataRecorderConfig {
   outputDir: string;
   bufferSize?: number;       // default 100 событий
   flushIntervalMs?: number;  // default 10_000 ms
-  compression?: 'none' | 'gzip';  // default 'none'
+  compression?: 'none' | 'gzip';  // default 'gzip' (DEFAULT_RECORDER_CONFIG)
 }
 ```
 
@@ -121,7 +121,7 @@ await reader.close();
 
 ### Проблема
 
-При Ctrl+C (SIGINT) незавершённые `.jsonl` файлы текущей сессии должны быть удалены
+При Ctrl+C (SIGINT) незавершённые `.jsonl.part` файлы текущей сессии должны быть удалены
 (неполные данные бесполезны для бектеста). Ранее `DataRecorder.close()` вызывал
 `stream.destroy()` без ожидания закрытия файловых дескрипторов, после чего сразу
 запускал `cleanup()`. Это создавало race condition: `unlink()` срабатывал до того,
@@ -149,8 +149,9 @@ await Promise.all(writersSnapshot.map((writer) =>
 await this.cleanup();
 ```
 
-`cleanup()` — тот же код что и при startup: сканирует диск, находит все `.jsonl`
-файлы и удаляет их. При наличии архивов `.jsonl.gz` они не затрагиваются.
+`cleanup()` — тот же код, что и при startup: сканирует date-директории и удаляет
+staging-файлы `.jsonl.part`. Готовые `.jsonl` и `.jsonl.gz` не затрагиваются (см.
+раздел «Промежуточный `.part` и готовые имена»).
 
 ## Почему такое решение?
 
@@ -170,3 +171,42 @@ await this.cleanup();
 
 - [ ] `packages/infrastructure/backtesting/` — `MockExchangeClient`, `BacktestEngine`
 - [ ] `apps/collector/` — standalone сервис сбора данных (CollectorService)
+
+## Промежуточный `.part` и готовые имена
+
+Пишущийся файл датасета — `X.jsonl.part`. Готовое имя публикуется атомарно при
+завершении: `rename` в `X.jsonl` (без сжатия) либо сжатие во временный файл и
+`rename` в `X.jsonl.gz`. Готовые `.jsonl`/`.jsonl.gz` и остатки прежних версий
+cleanup не трогает. Что именно сканируется:
+
+- **PM** (`DataRecorder.cleanup()`, при старте и в `close()`): только каталог
+  источника `{date}/{sourceSubDir}` (по умолчанию `{date}/polymarket`), а без
+  `sourceSubDir` — сама date-директория. Другие подкаталоги не сканируются, и
+  `.part`, оставшийся в них, переживёт cleanup;
+- **CEX** (`CexWindowRecorder.cleanup()`, при старте): каталоги бирж
+  `{date}/{exchange}`, и только свои файлы — полное имя партиции этой биржи
+  `{exchange}_{symbol}_{marketType}_{orderbook|trades}_{дата ET}_{окно}_ET[±HHMM].jsonl.part`.
+  `CexWindowRecorder.close()` каталоги не сканирует: он удаляет `.part` лишь своих
+  открытых в памяти окон.
+
+Два исключения, на которые нельзя закладываться как на «чужое не трогается»:
+
+- PM-cleanup удаляет **любой** файл с суффиксом `.jsonl.part` в сканируемом
+  каталоге, в том числе посторонний, — суффикс зарезервирован за staging-файлами;
+- legacy-папка `outputDir/.incomplete/` (от старой версии коллектора) очищается
+  целиком, независимо от суффиксов, и удаляется.
+
+Поэтому `outputDir` принадлежит одному сборщику: второй процесс в той же
+директории потерял бы свои пишущиеся `.part` при старте первого.
+
+**Почему так.** Раньше незавершённость определялась по расширению (`.jsonl` —
+незавершённый, `.jsonl.gz` — готовый). В режиме без сжатия готовый датасет
+тоже `.jsonl`, и одно расширение значило сразу «готовый формат» и «очистить»:
+`close()` и startup cleanup удаляли готовые датасеты прошлых запусков, а
+CEX-cleanup — ещё и датасеты Polymarket и чужие файлы во всех папках даты.
+
+**Перезапись.** CEX-окно не открывается поверх готовой партиции того же имени
+(`'failed'` + error в лог). Имена окон ночи осеннего перевода часов, чьё начало
+в Eastern Time повторяется, несут смещение (`…_ET-0400.jsonl`, `…_ET-0500.jsonl`):
+папка дня — UTC, метки — ET без смещения, и два разных окна раньше получали
+одно имя.

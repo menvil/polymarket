@@ -226,15 +226,15 @@ describe('DataCollectionFlow (integration)', () => {
     recorder.registerMarket(MARKET_META);
     recorder.recordEvent(TOKEN_YES, { event_type: 'book', partial: true });
 
-    // Assert до: незавершённый .jsonl файл существует
+    // Assert до: незавершённый .jsonl.part файл существует
     await recorder.flush();
-    expect(findFirstFile(tmpDir, '.jsonl')).toBeDefined();
+    expect(findFirstFile(tmpDir, '.jsonl.part')).toBeDefined();
 
     // Act: завершаем работу (SHUTDOWN path удаляет незавершённые файлы)
     await recorder.close();
 
-    // Assert: файл удалён (shutdown clean-up)
-    const remainingJsonl = findFirstFile(tmpDir, '.jsonl');
-    expect(remainingJsonl).toBeUndefined();
+    // Assert: файл удалён (shutdown clean-up), готового датасета нет
+    expect(findFirstFile(tmpDir, '.jsonl.part')).toBeUndefined();
+    expect(findFirstFile(tmpDir, '.jsonl')).toBeUndefined();
   });
 });

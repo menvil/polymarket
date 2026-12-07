@@ -137,7 +137,7 @@ function payloadOf(line: string): unknown {
 
 /** Строки .jsonl-файла рынка (по подстроке marketId в имени). */
 function readLines(marketIdPart: string): string[] {
-  const file = listFiles().find((f) => f.includes(marketIdPart.slice(0, 40)) && f.endsWith('.jsonl'));
+  const file = listFiles().find((f) => f.includes(marketIdPart.slice(0, 40)) && f.endsWith('.jsonl.part'));
   expect(file).toBeDefined();
   return fs.readFileSync(file!, 'utf-8').trimEnd().split('\n');
 }
@@ -232,7 +232,7 @@ describe('first-line header (PART 32)', () => {
     });
     await storage.flush();
 
-    const file = listFiles().find((f) => f.endsWith('.jsonl'))!;
+    const file = listFiles().find((f) => f.endsWith('.jsonl.part'))!;
     const buf = fs.readFileSync(file);
     // Reserved fixed-width block: '\n' ровно на последнем байте блока
     expect(buf.indexOf(0x0a)).toBe(META_RESERVED_BYTES - 1);
@@ -256,7 +256,7 @@ describe('first-line header (PART 32)', () => {
     await publish(marketMessage(createPriceChangeEvent()));
     await storage.flush();
 
-    const file = listFiles().find((f) => f.endsWith('.jsonl'))!;
+    const file = listFiles().find((f) => f.endsWith('.jsonl.part'))!;
     const before = fs.readFileSync(file);
     const payloadBytesBefore = before.subarray(META_RESERVED_BYTES);
 
@@ -291,7 +291,7 @@ describe('first-line header (PART 32)', () => {
     recorder.registerMarket({ marketMeta: makeMeta(MARKET_CONDITION_ID, 'Will BTC go up?') });
     await storage.flush();
 
-    const file = listFiles().find((f) => f.endsWith('.jsonl'))!;
+    const file = listFiles().find((f) => f.endsWith('.jsonl.part'))!;
     const before = fs.readFileSync(file);
 
     await recorder.updateMarketMeta(unsafeMarketId(MARKET_CONDITION_ID), {
@@ -436,7 +436,9 @@ describe('finalize and shutdown (PART 19/20)', () => {
     const files = listFiles();
     const gz = files.find((f) => f.endsWith('.jsonl.gz'));
     expect(gz).toBeDefined();
-    expect(files.some((f) => f.endsWith('.jsonl') && !f.endsWith('.jsonl.gz'))).toBe(false);
+    expect(files.some((f) => f.endsWith('.jsonl.part'))).toBe(false);
+    // Режим gzip: несжатой копии не должно остаться ни под одним именем.
+    expect(files.some((f) => f.endsWith('.jsonl'))).toBe(false);
 
     // Gzip round-trip: буфер флашнут до сжатия, данные не потеряны
     const lines = zlib.gunzipSync(fs.readFileSync(gz!)).toString('utf-8').trimEnd().split('\n');
@@ -491,10 +493,12 @@ describe('finalize and shutdown (PART 19/20)', () => {
     // Завершённый dataset — архив на месте
     expect(files.filter((f) => f.endsWith('.jsonl.gz'))).toHaveLength(1);
     // Незавершённый рынок B — удалён политикой shutdown-cleanup
-    expect(files.some((f) => f.endsWith('.jsonl') && !f.endsWith('.jsonl.gz'))).toBe(false);
+    expect(files.some((f) => f.endsWith('.jsonl.part'))).toBe(false);
+    // Режим gzip: несжатой копии не должно остаться ни под одним именем.
+    expect(files.some((f) => f.endsWith('.jsonl'))).toBe(false);
 
     // Сообщение после close не создаёт новых файлов (TEST G, persistence-уровень)
     await publish(marketMessage(createBookEvent({ market: MARKET_CONDITION_ID_B })));
-    expect(listFiles().filter((f) => f.endsWith('.jsonl'))).toHaveLength(0);
+    expect(listFiles().filter((f) => f.endsWith('.jsonl.part') || f.endsWith('.jsonl'))).toHaveLength(0);
   });
 });

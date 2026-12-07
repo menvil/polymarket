@@ -1225,7 +1225,9 @@ function validateArtifacts(
 
   // ── Polymarket ────────────────────────────────────────────────────────
   for (const file of pmFiles) {
-    if (file.endsWith('.jsonl') && !file.endsWith('.jsonl.gz')) {
+    // Незавершённый PM-датасет — staging `.jsonl.part`. Готовый `.jsonl` (запуск
+    // без сжатия) незавершённым не считается.
+    if (file.endsWith('.jsonl.part')) {
       report.pmIncompleteFiles.push(file);
       continue;
     }
@@ -1359,7 +1361,7 @@ function validateArtifacts(
 
   if (report.pmIncompleteFiles.length > 0) {
     report.violations.push(
-      `stale incomplete PM .jsonl after shutdown: ${report.pmIncompleteFiles.join(', ')}`,
+      `stale PM staging .jsonl.part after shutdown: ${report.pmIncompleteFiles.join(', ')}`,
     );
   }
   // MR-B hard-инвариант: `timeout` — это триггер fallback, а не итог. Для
@@ -1493,7 +1495,9 @@ function validateArtifacts(
 
   for (const { file, exchangeId } of cexFiles) {
     const name = path.basename(file);
-    if (name.endsWith('.jsonl') && !name.endsWith('.jsonl.gz')) {
+    // Незавершённая партиция — промежуточный `.jsonl.part` (готовая без
+    // сжатия — тоже `.jsonl`, по расширению её не отличить от незавершённой).
+    if (name.endsWith('.jsonl.part')) {
       report.cex.incompleteFiles.push(file);
       continue;
     }
@@ -1622,7 +1626,7 @@ function validateArtifacts(
   }
   if (report.cex.incompleteFiles.length > 0) {
     report.violations.push(
-      `stale incomplete CEX .jsonl after shutdown: ${report.cex.incompleteFiles.join(', ')}`,
+      `stale CEX staging .jsonl.part after shutdown: ${report.cex.incompleteFiles.join(', ')}`,
     );
   }
   if (requireFullLifecycle) {

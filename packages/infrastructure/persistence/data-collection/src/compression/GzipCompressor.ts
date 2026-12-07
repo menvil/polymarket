@@ -26,12 +26,20 @@ export class GzipCompressor {
    *
    * @param filePath - Путь к исходному файлу
    * @param deleteOriginal - Удалить оригинал после сжатия (default: true)
-   * @returns Путь к сжатому файлу (filePath + '.gz')
+   * @param destinationPath - Путь архива (default: `filePath + '.gz'`).
+   *   Нужен, когда исходник — промежуточный файл с другим именем
+   *   (`X.jsonl.part` → `X.jsonl.gz`)
+   * @returns Путь к сжатому файлу
    *
    * @throws При ошибке чтения/записи файла
+   *
+   * @example
+   * ```typescript
+   * await compressor.compressFile('a.jsonl.part', true, 'a.jsonl.gz');
+   * ```
    */
-  async compressFile(filePath: string, deleteOriginal = true): Promise<string> {
-    const gzPath = `${filePath}.gz`;
+  async compressFile(filePath: string, deleteOriginal = true, destinationPath?: string): Promise<string> {
+    const gzPath = destinationPath ?? `${filePath}.gz`;
     const tmpPath = `${gzPath}.tmp`;
 
     try {

@@ -30,8 +30,8 @@
  *   партиция покрывает ПОЛНОЕ окно);
  * - множественные независимые writer-ы;
  * - буферизация строк (default 200) + периодический flush (default 5s);
- * - gzip завершённого окна; `.jsonl` = незавершённый, `.jsonl.gz` =
- *   завершённый;
+ * - пишущееся окно — `.jsonl.part`; завершённое публикуется атомарно как
+ *   `.jsonl.gz` (gzip) либо `.jsonl` (без сжатия);
  * - cleanup незавершённых файлов при старте и close;
  * - детерминированное naming (см. ниже).
  *
@@ -66,7 +66,11 @@
  *
  * ```text
  * {outputDir}/{utcDate}/{exchange}/
- *   {exchange}_{symbol}_{marketType}_{stream}_{dateET}_{startET}-{endET}_ET.jsonl[.gz]
+ *   {exchange}_{symbol}_{marketType}_{stream}_{dateET}_{startET}-{endET}_ET[{±HHMM}].jsonl[.gz]
+ *
+ * Смещение `±HHMM` дописывается только окнам ночи осеннего перевода часов,
+ * чьё начало в Eastern Time повторяется (два разных окна иначе получали
+ * одно имя); остальные имена прежние байт-в-байт.
  * ```
  *
  * Пример:
@@ -81,6 +85,7 @@ import {
 } from '@polymarket/raw-archive-format';
 import type { RecordedExternalObservationV2 } from '@polymarket/raw-archive-format';
 import { GzipCompressor } from './compression/GzipCompressor.js';
+import { STAGING_SUFFIX } from './stagingFiles.js';
 
 /** Тип потока CEX-партиции (часть routing-ключа и имени файла). */
 export type CexStreamKind = 'orderbook' | 'trades';
@@ -104,7 +109,7 @@ export type CexWindowRecordOutcome = 'recorded' | 'inactive' | 'late' | 'failed'
 export interface CexWindowRecorderConfig {
   /** Директория партиций (создаётся автоматически). */
   readonly outputDir: string;
-  /** Сжатие завершённого окна: `gzip` → `.jsonl.gz`, `none` → `.jsonl` остаётся. */
+  /** Сжатие завершённого окна: `gzip` → `.jsonl.gz`, `none` → `.jsonl` (из `.jsonl.part`). */
   readonly compression: 'none' | 'gzip';
   /**
    * Длина окна (минуты). Production default: 5.
@@ -157,7 +162,7 @@ export interface CexWindowRecorderStats {
   readonly rotationFailures: number;
   /** Отказов/таймаутов подтверждения записи или закрытия stream. */
   readonly streamCloseFailures: number;
-  /** Отказов gzip-сжатия завершённого окна (`.jsonl` сохранён). */
+  /** Отказов gzip-сжатия завершённого окна (`.jsonl.part` сохранён). */
   readonly compressionFailures: number;
   /**
    * Наблюдений, чьё окно ingress уже было завершено (исход `'late'`).
@@ -177,8 +182,10 @@ interface WindowWriter {
   readonly routingKey: string;
   /** Начало окна writer-а (Unix ms, выровнено). */
   readonly windowStart: number;
-  /** Полный путь текущего `.jsonl`. */
+  /** Полный путь пишущегося файла окна: `finalPath + '.part'`. */
   readonly filePath: string;
+  /** Имя готовой партиции: `.jsonl` без сжатия, к нему же `.gz` при gzip. */
+  readonly finalPath: string;
   buffer: string[];
   stream: fs.WriteStream | null;
   linesAccepted: number;
@@ -191,6 +198,41 @@ interface WindowWriter {
    * stream-ом, а не только собственный drain вызова.
    */
   pendingFlush: Promise<boolean> | null;
+}
+
+/** Час (мс) — шаг повторения местного времени при переводе часов. */
+const HOUR_MS = 60 * 60_000;
+
+/**
+ * Промежуточный файл CEX-партиции ПОСЛЕ префикса `{exchange}_`.
+ *
+ * @remarks
+ * Сопоставляется имя целиком, в формате, который строит
+ * `CexWindowRecorder._buildFilePath`:
+ * `{symbol}_{marketType}_{orderbook|trades}_{YYYY-Month-DD}_{HHMM[SS]AM}-{HHMM[SS]PM}_ET[±HHMM].jsonl.part`.
+ * Одного суффикса `_ET.jsonl.part` мало: cleanup обходит все подкаталоги даты,
+ * и посторонний файл с таким окончанием (в том числе в чужом каталоге, чьё имя
+ * совпало с префиксом) был бы удалён.
+ */
+const CEX_STAGING_NAME =
+  /^.+_(?:orderbook|trades)_\d{4}-[A-Za-z]+-\d{2}_\d{4}(?:\d{2})?[AP]M-\d{4}(?:\d{2})?[AP]M_ET(?:[+-]\d{4})?\.jsonl\.part$/;
+
+/**
+ * Свой ли это промежуточный файл CEX-партиции.
+ *
+ * @param exchangeDirName - Имя каталога биржи, в котором лежит файл
+ * @param fileName - Имя файла
+ * @returns `true` только для имени, построенного recorder-ом для этой биржи
+ *
+ * @example
+ * ```typescript
+ * isOwnCexStagingFile('binance', 'binance_BTC-USDT_spot_trades_2026-August-24_0955AM-1000AM_ET.jsonl.part'); // true
+ * isOwnCexStagingFile('foreign', 'foreign_copy_ET.jsonl.part'); // false
+ * ```
+ */
+function isOwnCexStagingFile(exchangeDirName: string, fileName: string): boolean {
+  const prefix = `${exchangeDirName}_`;
+  return fileName.startsWith(prefix) && CEX_STAGING_NAME.test(fileName.slice(prefix.length));
 }
 
 const DEFAULT_WINDOW_MINUTES = 5;
@@ -212,7 +254,7 @@ const DEFAULT_BOUNDARY_GRACE_MS = 250;
  * write()   → буфер окна (flush по threshold/таймеру)
  * [граница] → ротация: flush → close stream → gzip → партиция завершена
  * close()   → таймеры сняты, in-flight ротации дождались, незавершённые
- *             .jsonl текущих окон удалены
+ *             .jsonl.part текущих окон удалены
  * ```
  *
  * ### Строгая семантика завершения партиции
@@ -223,16 +265,19 @@ const DEFAULT_BOUNDARY_GRACE_MS = 250;
  * stream закрыт подтверждённо (finish)
  *      ↓ error/timeout → FAILED (без gzip)
  * gzip успешен (если compression=gzip)
- *      ↓ отказ → FAILED (.jsonl сохранён)
+ *      ↓ отказ → FAILED (.jsonl.part сохранён)
  * COMPLETED
  * ```
  *
  * Инвариант storage: `.jsonl.gz` существует ⇒ flush успешен ⇒ stream
  * полностью закрыт ⇒ gzip успешен. Таймаут закрытия stream — это ОТКАЗ,
  * а не успех: writer помечается failed, gzip не выполняется, партиция
- * остаётся incomplete (`.jsonl`) и будет удалена startup-cleanup-ом.
+ * остаётся incomplete (`.jsonl.part`) и будет удалена startup-cleanup-ом.
  * При `compression: 'none'` завершением считается подтверждённые
- * flush + close (политика явно настроена без архива).
+ * flush + close и публикация `.jsonl` (rename из `.jsonl.part`).
+ *
+ * Готовую партицию writer не заменяет никогда: если готовое имя окна уже
+ * существует (`.jsonl` или `.jsonl.gz`), окно не открывается (`'failed'`).
  *
  * Потокобезопасность — single-threaded Node.js.
  *
@@ -276,8 +321,8 @@ export class CexWindowRecorder {
    * открытое — как только его writer снят (ротация по приходу следующего
    * окна ЛИБО boundary-sweep «тихого» окна).
    *
-   * Партиция завершённого окна уже сжата и удалена как `.jsonl`; повторное
-   * открытие writer-а того же окна создало бы второй `.jsonl`, а его ротация
+   * Партиция завершённого окна уже опубликована; повторное
+   * открытие writer-а того же окна создало бы второй `.jsonl.part`, а его ротация
    * заменила бы (`rename`) завершённый `.jsonl.gz` архивом из одной
    * опоздавшей строки. Поэтому такое наблюдение отвергается как `'late'`, а
    * не «дописывается».
@@ -454,7 +499,7 @@ export class CexWindowRecorder {
     // ЕЩЁ последнее открытое окно, но его writer уже снят — boundary-sweep
     // забрал его в ротацию, не дожидаясь наблюдения следующего окна.
     // Проверять только `<` недостаточно: после sweep-а равенство прошло бы
-    // дальше и _createWriter открыл бы ВТОРОЙ `.jsonl` того же окна, а его
+    // дальше и _createWriter открыл бы ВТОРОЙ `.jsonl.part` того же окна, а его
     // ротация заменила бы (rename) готовый `.jsonl.gz` полного окна архивом
     // из одной опоздавшей строки.
     if (
@@ -517,15 +562,18 @@ export class CexWindowRecorder {
   }
 
   /**
-   * Удаляет незавершённые `.jsonl` (без `.gz`) из датированных директорий.
+   * Удаляет незавершённые партиции окон из датированных директорий.
    *
    * @returns Promise завершения очистки
    *
    * @remarks
    * Вызывается при старте процесса: остатки прошлого некорректно
-   * завершённого запуска (незавершённые окна) не подлежат восстановлению —
-   * семантика `.jsonl` = incomplete сохранена из legacy. Завершённые
-   * `.jsonl.gz` не трогаются.
+   * завершённого запуска (незавершённые окна) не подлежат восстановлению.
+   * Незавершённая партиция — промежуточный файл `…_ET[-HHMM].jsonl.part`
+   * (см. `STAGING_SUFFIX`). Раньше удалялся любой `.jsonl` во всех папках
+   * даты: в режиме без сжатия это были готовые партиции, а заодно и готовые
+   * датасеты Polymarket и чужие файлы. Готовые `.jsonl`/`.jsonl.gz` и файлы
+   * других writer-ов не трогаются.
    */
   public async cleanup(): Promise<void> {
     let dateDirs: fs.Dirent[];
@@ -560,7 +608,11 @@ export class CexWindowRecorder {
 
         for (const file of files) {
           if (!file.isFile()) continue;
-          if (!file.name.endsWith('.jsonl') || file.name.endsWith('.jsonl.gz')) continue;
+          // Только СВОИ промежуточные файлы: полное имя партиции биржи этого
+          // каталога (`isOwnCexStagingFile`). Готовые `.jsonl`/`.jsonl.gz` и
+          // файлы других writer-ов в той же папке даты (Polymarket, чужие
+          // каталоги, посторонний `.part`) не трогаются.
+          if (!isOwnCexStagingFile(exchangeEntry.name, file.name)) continue;
           try {
             await fs.promises.unlink(path.join(exchangeDir, file.name));
             deleted++;
@@ -694,11 +746,11 @@ export class CexWindowRecorder {
    * @remarks
    * Партиция объявляется completed ТОЛЬКО при подтверждённом успехе всех
    * обязательных этапов. Любой отказ (flush error/timeout, stream
-   * error/timeout, gzip error) оставляет `.jsonl` incomplete-артефактом:
+   * error/timeout, gzip error) оставляет `.jsonl.part` incomplete-артефактом:
    * gzip НЕ выполняется поверх неподтверждённых данных, «completed» не
    * логируется, отказ учитывается в счётчиках. Незавершённый артефакт
    * удалит startup-cleanup следующего запуска (та же судьба, что у любых
-   * incomplete `.jsonl`).
+   * incomplete `.jsonl.part`).
    */
   private async _rotateWriter(writer: WindowWriter): Promise<void> {
     const flushed = await this._flushWriter(writer);
@@ -715,12 +767,15 @@ export class CexWindowRecorder {
       return;
     }
 
+    // Публикация готового имени: `.part` → `.jsonl.gz` (сжатие во временный
+    // файл + rename) либо `.jsonl` (rename). Готовое имя появляется атомарно
+    // и только у полной партиции.
     if (this._compressor) {
       try {
-        await this._compressor.compressFile(writer.filePath);
-        this._logger.debug('CEX window partition compressed', { filePath: writer.filePath });
+        await this._compressor.compressFile(writer.filePath, true, `${writer.finalPath}.gz`);
+        this._logger.debug('CEX window partition compressed', { filePath: writer.finalPath });
       } catch (error) {
-        // Компрессор не удаляет исходник при отказе — .jsonl остаётся
+        // Компрессор не удаляет исходник при отказе — `.part` остаётся
         // incomplete-артефактом, completed-статус НЕ объявляется
         this._compressionFailures++;
         this._rotationFailures++;
@@ -730,11 +785,22 @@ export class CexWindowRecorder {
         });
         return;
       }
+    } else {
+      try {
+        await fs.promises.rename(writer.filePath, writer.finalPath);
+      } catch (error) {
+        this._rotationFailures++;
+        this._logger.error('CEX window publish failed, partition left incomplete', {
+          filePath: writer.filePath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return;
+      }
     }
 
     this._partitionsCompleted++;
     this._logger.info('CEX window partition completed', {
-      filePath: writer.filePath,
+      filePath: writer.finalPath,
       lines: writer.linesAccepted,
       compressed: this._compressor !== null,
       windowUTC: new Date(writer.windowStart).toISOString(),
@@ -762,9 +828,18 @@ export class CexWindowRecorder {
     stream: CexStreamKind,
     windowStart: number,
   ): WindowWriter {
-    const filePath = this._buildFilePath(exchangeId, symbol, marketType, stream, windowStart);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const finalPath = this._buildFilePath(exchangeId, symbol, marketType, stream, windowStart);
+    const filePath = `${finalPath}${STAGING_SUFFIX}`;
+    fs.mkdirSync(path.dirname(finalPath), { recursive: true });
 
+    // Готовую партицию не заменяем никогда: открыть окно поверх неё значило
+    // бы при ротации переписать полный архив другим (так было в ночь осеннего
+    // перевода часов, когда два окна получали одно имя).
+    for (const published of [finalPath, `${finalPath}.gz`]) {
+      if (fs.existsSync(published)) {
+        throw new Error(`CEX window partition already completed, refusing to overwrite: ${published}`);
+      }
+    }
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
       this._logger.warn('Deleted leftover incomplete CEX window file', { filePath });
@@ -783,6 +858,7 @@ export class CexWindowRecorder {
       routingKey,
       windowStart,
       filePath,
+      finalPath,
       buffer: [`${JSON.stringify(header)}\n`],
       stream: this._createStream(filePath),
       linesAccepted: 0,
@@ -1045,8 +1121,46 @@ export class CexWindowRecorder {
     const safeSymbol = symbol.replace(/[/:]/g, '-');
     const fileName =
       `${exchangeId}_${safeSymbol}_${marketType}_${stream}_` +
-      `${dateLabel}_${startLabel}-${endLabel}_ET.jsonl`;
+      `${dateLabel}_${startLabel}-${endLabel}_ET${this._ambiguousOffsetSuffix(windowStart)}.jsonl`;
     return path.join(this._outputDir, utcDate, exchangeId, fileName);
+  }
+
+  /**
+   * Смещение UTC в имени окна, начало которого неоднозначно в Eastern Time.
+   *
+   * @param windowStart - Начало окна (Unix ms)
+   * @returns `-0400`/`-0500` для неоднозначного окна, иначе пустая строка
+   * @throws {Error} Если смещение зоны не удаётся получить (окно не открывается)
+   *
+   * @remarks
+   * В ночь осеннего перевода часов местное время 01:00–02:00 повторяется:
+   * `05:10Z` и `06:10Z` 1 ноября — обе «01:10 AM ET». Папка дня в UTC, метки
+   * в ET без смещения — два РАЗНЫХ окна получали одно имя, и второе
+   * перезаписывало первое. Окно неоднозначно, если та же метка ET (дата и
+   * время) приходится и на момент на час раньше или позже; такому окну
+   * дописывается смещение. Все остальные имена не меняются байт-в-байт, так
+   * что читатели имён (`_…AM-…AM_ET`) продолжают работать.
+   *
+   * @example
+   * ```typescript
+   * // 2026-11-01T05:10Z → '-0400', 2026-11-01T06:10Z → '-0500'
+   * ```
+   */
+  private _ambiguousOffsetSuffix(windowStart: number): string {
+    const label = (ms: number): string => `${this._formatDateET(ms)}_${this._formatTimeET(ms)}`;
+    const own = label(windowStart);
+    const ambiguous = [windowStart - HOUR_MS, windowStart + HOUR_MS].some((other) => label(other) === own);
+    if (!ambiguous) return '';
+    const offset = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', timeZoneName: 'longOffset' })
+      .formatToParts(new Date(windowStart))
+      .find((part) => part.type === 'timeZoneName')?.value;
+    // `GMT-04:00` → `-0400`. Без смещения имя снова столкнулось бы с
+    // соседним окном — лучше отказать в открытии окна, чем перезаписать.
+    const match = /^GMT([+-])(\d{2}):(\d{2})$/.exec(offset ?? '');
+    if (match === null) {
+      throw new Error(`Cannot resolve the Eastern Time offset of an ambiguous window: ${String(offset)}`);
+    }
+    return `${match[1]}${match[2]}${match[3]}`;
   }
 
   /** Дата окна в Eastern Time: `2026-August-25`. */

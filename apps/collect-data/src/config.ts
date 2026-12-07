@@ -347,8 +347,18 @@ export function loadConfig(): CollectorConfig {
     return process.env['CEX_CONFIG'] ?? null;
   }
 
+  /**
+   * Сжатие готовых датасетов.
+   *
+   * @remarks
+   * По умолчанию `gzip` — как у самого recorder-а (`DEFAULT_RECORDER_CONFIG`).
+   * Раньше приложение по умолчанию передавало `none`, а cleanup в этом режиме
+   * удалял готовые датасеты (`.jsonl` считался незавершённым). Теперь
+   * незавершённый файл — `.jsonl.part`, и `none` безопасен, но расхождение
+   * умолчаний приложения и библиотеки убрано.
+   */
   function parseCompression(name: string): 'none' | 'gzip' {
-    const val = optional(name, 'none');
+    const val = optional(name, 'gzip');
     if (val !== 'none' && val !== 'gzip') {
       throw new Error(`Env var ${name} must be 'none' or 'gzip', got: ${val}`);
     }
