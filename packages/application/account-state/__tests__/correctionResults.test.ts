@@ -75,6 +75,43 @@ describe('AccountStateProjector.correctionResult', () => {
     expect(accountOf(view, accountId).version).toBe(5);
   });
 
+  it('повторная доставка записанной коррекции: без второго применения и без REJECTED поверх APPLIED', async () => {
+    const { bus, view, events, projector, accountId } = await seedAccount();
+    events.observeAt(10_000);
+    const event = events.reconciled({
+      accountId,
+      expectedAccountVersion: 5,
+      portfolio: portfolio({ accountId, available: 8_000, reserved: 740 }),
+    });
+    await publishOk(bus, event);
+    const globalVersion = view.getVersion();
+
+    // Тот же messageId ещё раз: CAS отверг бы его (версия уже 6), но это
+    // не новая коррекция, а повтор записанной.
+    await publishOk(bus, event);
+
+    expect(projector.correctionResult(event.metadata.messageId)).toEqual({ status: 'APPLIED', accountVersion: 6 });
+    expect(accountOf(view, accountId).version).toBe(6);
+    expect(view.getVersion()).toBe(globalVersion);
+  });
+
+  it('повторная доставка отвергнутой коррекции: исход прежний, состояние не тронуто', async () => {
+    const { bus, view, events, projector, accountId } = await seedAccount();
+    events.observeAt(10_000);
+    const event = events.reconciled({
+      accountId,
+      expectedAccountVersion: 4,
+      portfolio: portfolio({ accountId, available: 8_000, reserved: 740 }),
+    });
+    await publishErr(bus, event);
+    const first = projector.correctionResult(event.metadata.messageId);
+
+    await publishOk(bus, event);
+
+    expect(projector.correctionResult(event.metadata.messageId)).toBe(first);
+    expect(accountOf(view, accountId).version).toBe(5);
+  });
+
   it('у неизвестного messageId исхода нет', async () => {
     const { projector } = await seedAccount();
     expect(projector.correctionResult(unsafeMessageId('never-published'))).toBeUndefined();

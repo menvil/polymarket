@@ -55,7 +55,26 @@
  * поэтому сами проверяют, что версия аккаунта после всех await осталась
  * версией снимка. Иначе NO_OP, посчитанный по v10, выдал бы за проверенное
  * состояние v11, которого сверка не видела, — это `VersionConflict`, и
- * координатор делает свежий проход.
+ * координатор делает свежий проход. Версию исхода проход возвращает в
+ * `accountVersion`: между возвратом и записью health есть ещё одна
+ * асинхронная граница, и координатор проверяет её повторно перед `READY`.
+ *
+ * ### Ограниченный scope — не проверка всего аккаунта
+ *
+ * Площадка отвечает балансами только по активам scope. Локальная позиция,
+ * инструмент которой scope не покрывает, этим проходом не сравнивалась:
+ *
+ * ```text
+ *                 local   venue
+ * collateral      100     100
+ * open orders     0       0
+ * UP tokens       20      —      (UP вне scope: баланс не запрошен)
+ * ```
+ *
+ * Такой NO_OP — не подтверждение аккаунта: инструмент попадает в
+ * `uncoveredPositions`, и проход не `verified` (health — `DEGRADED`,
+ * `INCOMPLETE_SCOPE`). Scope не расширяется автоматически: что сверять,
+ * решает вызывающий (динамический scope — отдельный будущий шаг).
  */
 import {
   AccountReconciliationVersionConflictError,
@@ -65,7 +84,7 @@ import {
   type AccountStateSnapshot,
 } from '@polymarket/account-state';
 import type { IEventBus } from '@polymarket/event-bus';
-import type { AccountId, OrderId, VenueId } from '@polymarket/ids';
+import { assetIdToInstrumentId, type AccountId, type InstrumentId, type OrderId, type VenueId } from '@polymarket/ids';
 import type { MessageMetadataGenerator } from '@polymarket/messages';
 import { Err, Ok, type Result } from '@polymarket/result';
 import type { AccountCorrectionPlan } from './accountCorrectionPlan.js';
@@ -90,7 +109,9 @@ import type { AccountReconciliationPassResult } from './reconciliationPass.js';
  * @remarks
  * Запрос без scope проверяет то, что площадка сообщает на весь аккаунт, и не
  * подтверждает ни одного outcome-актива. Если у аккаунта есть живые SELL, их
- * активы попадут в `unverifiedAssets`, и проход не будет `verified`.
+ * активы попадут в `unverifiedAssets`, а локальные позиции — в
+ * `uncoveredPositions`, и проход не будет `verified`. Пустой scope
+ * подтверждает только аккаунт без позиций и без живых SELL.
  */
 export const EMPTY_RECONCILIATION_SCOPE: AccountVenueStateScope = Object.freeze({
   marketIds: Object.freeze([]),
@@ -209,7 +230,8 @@ export class AccountReconciler {
    *
    * ```text
    * Ok(NO_OP)                 расхождений нет, версия актуальна; verified —
-   *                           если нет unverifiedAssets и неразрешённых заявок
+   *                           если нет unverifiedAssets, позиций вне scope
+   *                           (uncoveredPositions) и неразрешённых заявок
    * Ok(CORRECTION_APPLIED)    проектор ЗАПИСАЛ коррекцию; не verified; отказ
    *                           соседнего обработчика того же события — в
    *                           handlerFailure, запись остаётся фактом
@@ -220,12 +242,13 @@ export class AccountReconciler {
    * Err(Validation)           аккаунт не принят; getOrderState вернул чужую
    *                           заявку; matcher/план отвергли вход
    *                           (AUTHORITATIVE_STATE_REJECTED); проектор отверг
-   *                           коррекцию (CORRECTION_REJECTED); шина
-   *                           подтвердила, а проектор не записал
-   *                           (CORRECTION_NOT_APPLIED)
+   *                           коррекцию (CORRECTION_REJECTED)
+   * Err(CorrectionNotApplied) шина подтвердила обработку, а проектор
+   *                           исхода не записал (остановлен, не подписан)
    * Err(Source)               чтение площадки (getAccountState или любой
    *                           getOrderState) не удалось — коррекции нет
-   * Err(Publish)              шина не подтвердила коррекцию
+   * Err(Publish)              шина не обработала коррекцию, и проектор
+   *                           исхода не записал
    * ```
    *
    * @example
@@ -356,6 +379,10 @@ export class AccountReconciler {
    * @remarks
    * Проверка версии и возврат NO_OP/DEFERRED — один синхронный участок после
    * последнего await: между ними живое событие вклиниться не может.
+   *
+   * `verified` — только NO_OP с полным покрытием: нет активов живых SELL вне
+   * scope (`unverifiedAssets` matcher-а), нет локальных позиций вне scope
+   * ({@link uncoveredPositions}) и нет неразрешённых заявок.
    */
   private async _conclude(
     snapshot: AccountStateSnapshot,
@@ -364,20 +391,23 @@ export class AccountReconciler {
     unresolvedOrders: readonly OrderId[],
   ): Promise<AccountReconciliationPassResult> {
     const { venueId, accountId } = snapshot;
+    const uncovered = uncoveredPositions(snapshot, scope);
 
     if (plan.kind === 'CORRECTION') {
       const delivered = await deliverProjectedCorrection(this._deps, plan.correction);
       if (!delivered.ok) return delivered;
-      const { event, handlerFailure } = delivered.value;
+      const { event, application, handlerFailure } = delivered.value;
       return Ok({
         outcome: plan.deferred.length > 0 ? 'PARTIALLY_CORRECTED' : 'CORRECTION_APPLIED',
         // Записанная коррекция ещё ничего не подтвердила: состояние после
         // неё проверяет только свежий проход.
         verified: false,
+        accountVersion: application.accountVersion,
         event,
         plan,
         scope,
         unresolvedOrders,
+        uncoveredPositions: uncovered,
         ...('handlerFailure' in delivered.value ? { handlerFailure } : {}),
       });
     }
@@ -390,17 +420,52 @@ export class AccountReconciler {
       );
     }
 
+    const coverage = { accountVersion: snapshot.version, plan, scope, unresolvedOrders, uncoveredPositions: uncovered };
+    if (plan.kind === 'DEFERRED') return Ok({ outcome: 'DEFERRED', verified: false, ...coverage });
     return Ok({
-      outcome: plan.kind,
+      outcome: 'NO_OP',
       verified:
-        plan.kind === 'NO_OP' &&
         plan.comparison.unverifiedAssets.length === 0 &&
+        uncovered.length === 0 &&
         unresolvedOrders.length === 0,
-      plan,
-      scope,
-      unresolvedOrders,
+      ...coverage,
     });
   }
+}
+
+/**
+ * Инструменты локальных позиций, которые scope прохода не покрывает.
+ *
+ * @param snapshot - Снимок аккаунта
+ * @param scope - Scope прохода
+ * @returns Инструменты позиций и токенных балансов снимка, ни один актив
+ *   scope которых не адресует, — без повторов, по строке инструмента
+ *
+ * @remarks
+ * Площадка сообщает балансы только по активам scope (ключ сравнения тот же,
+ * что у matcher-а: `assetIdToInstrumentId`). Позиция вне scope этим проходом
+ * не сравнивалась — её согласие с площадкой не доказано. Нулевые позиции и
+ * балансы портфель не хранит, поэтому любой ключ здесь — владение.
+ *
+ * @example
+ * ```typescript
+ * uncoveredPositions(snapshot, { marketIds: [], assets: [] }); // → все инструменты позиций
+ * ```
+ */
+function uncoveredPositions(snapshot: AccountStateSnapshot, scope: AccountVenueStateScope): readonly InstrumentId[] {
+  const covered = new Set<string>();
+  for (const asset of scope.assets) {
+    const instrumentId = assetIdToInstrumentId(asset);
+    if (instrumentId !== undefined) covered.add(String(instrumentId));
+  }
+  const { positions, tokenBalances } = snapshot.portfolio;
+  const uncovered = new Map<string, InstrumentId>();
+  for (const instrumentId of [...positions.keys(), ...tokenBalances.keys()]) {
+    if (!covered.has(String(instrumentId))) uncovered.set(String(instrumentId), instrumentId);
+  }
+  return Object.freeze(
+    [...uncovered.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)).map(([, id]) => id),
+  );
 }
 
 /**

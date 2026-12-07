@@ -249,6 +249,7 @@ describe('устойчивость цикла', () => {
     let explode = true;
     const coordinator = AccountReconciliationCoordinator.create({
       clock: runtime.clock,
+      accountState: runtime.view,
       reconciler: {
         reconcile: async (venueId, account) => {
           if (explode) throw new Error('reconciler defect');
@@ -270,6 +271,7 @@ describe('устойчивость цикла', () => {
     expect(() =>
       AccountReconciliationCoordinator.create({
         reconciler: runtime.reconciler,
+        accountState: runtime.view,
         clock: runtime.clock,
         maxConsecutiveVersionConflicts: max,
       }),

@@ -7,14 +7,20 @@
  * сообщения:
  *
  * ```text
- * SOURCE_FAILED      обязательное чтение источника не удалось
- * UNRESOLVED_ORDER   локально открытая заявка источнику неизвестна
- * VALIDATION_FAILED  снимок нельзя применить: аккаунт не принят, источник
- *                    противоречит себе, canonical-путь отверг коррекцию
- * PUBLISH_FAILED     шина не приняла событие коррекции
+ * SOURCE_FAILED           обязательное чтение источника не удалось
+ * UNRESOLVED_ORDER        локально открытая заявка источнику неизвестна
+ * VALIDATION_FAILED       снимок нельзя применить: аккаунт не принят, источник
+ *                         противоречит себе, canonical-путь отверг коррекцию
+ * PUBLISH_FAILED          шина не приняла событие коррекции
+ * CORRECTION_NOT_APPLIED  шина подтвердила обработку, но проектор коррекцию
+ *                         не записал (остановлен или не подписан) — ничего не
+ *                         отвергнуто, коррекция просто не дошла до состояния
+ * RECONCILER_DEFECT       reconciler бросил исключение вместо `Err` — дефект,
+ *                         а не отказ сверки; класса у него нет, его пишет
+ *                         координатор
  * ```
  *
- * Все четыре переводят health аккаунта в `UNHEALTHY`: снимок либо не получен,
+ * Все переводят health аккаунта в `UNHEALTHY`: снимок либо не получен,
  * либо не применён, и локальное состояние не подтверждено.
  *
  * ### Конфликт версий — НЕ здесь
@@ -48,7 +54,9 @@ export type AccountReconciliationFailureCode =
   | 'SOURCE_FAILED'
   | 'UNRESOLVED_ORDER'
   | 'VALIDATION_FAILED'
-  | 'PUBLISH_FAILED';
+  | 'PUBLISH_FAILED'
+  | 'CORRECTION_NOT_APPLIED'
+  | 'RECONCILER_DEFECT';
 
 /** Чтение источника, которое не удалось. */
 export type AccountReconciliationSourceOperation =
@@ -207,10 +215,6 @@ export class AccountReconciliationUnresolvedOrderError extends TradingError {
  *   подписчик `TRADING_ACCOUNT_RECONCILED` (сегодня единственный —
  *   `AccountStateProjector`) нашёл снимок несогласованным. Исходная ошибка
  *   состояния — в `originalError`.
- * - `CORRECTION_NOT_APPLIED` — шина подтвердила обработку события
- *   (`publishConfirmed()` → `Ok`), но `AccountStateProjector` исхода по нему
- *   не записал: проектор остановлен или не подписан. Коррекция в состояние
- *   не попала — подтверждение шины не подтверждение записи.
  * - `AUTHORITATIVE_STATE_REJECTED` — matcher или планировщик отверг вход
  *   прохода: ответ площадки противоречит контракту порта или локальному
  *   снимку (валюта collateral, балансы вне scope, исполнение чужого
@@ -222,7 +226,6 @@ export type AccountReconciliationValidationReason =
   | 'ACCOUNT_NOT_INITIALIZED'
   | 'ORDER_ID_MISMATCH'
   | 'CORRECTION_REJECTED'
-  | 'CORRECTION_NOT_APPLIED'
   | 'AUTHORITATIVE_STATE_REJECTED';
 
 /**
@@ -309,6 +312,45 @@ export class AccountReconciliationPublishError extends TradingError {
       `Account reconciliation event for ${describeAccount(venueId, accountId)} was not ` +
         `accepted by the event bus: ${describeUnknown(originalError)}`,
       { context: { ...accountContext(venueId, accountId), originalError } },
+    );
+  }
+}
+
+/**
+ * Шина подтвердила обработку коррекции, но проектор её не записал.
+ *
+ * @remarks
+ * `publishConfirmed()` → `Ok` означает «шина обработала событие без отказа
+ * critical-обработчиков», а не «состояние записано». Если
+ * `AccountStateProjector` остановлен или не подписан, шина тоже вернёт `Ok`,
+ * а исхода проектора по `messageId` не будет. Ничего не отвергнуто — это не
+ * `VALIDATION_FAILED`; событие обработано — это и не `PUBLISH_FAILED`.
+ * Коррекция в состояние не попала, аккаунт не подтверждён.
+ *
+ * @example
+ * ```typescript
+ * return Err(new AccountReconciliationCorrectionNotAppliedError(venueId, accountId, event.metadata.messageId));
+ * ```
+ */
+export class AccountReconciliationCorrectionNotAppliedError extends TradingError {
+  public readonly severity = 'high' as const;
+  /** {@inheritDoc AccountReconciliationFailureCode} */
+  public readonly failureCode = 'CORRECTION_NOT_APPLIED' as const;
+
+  /**
+   * @param venueId - Площадка аккаунта
+   * @param accountId - Аккаунт
+   * @param messageId - `metadata.messageId` события коррекции
+   */
+  constructor(
+    public readonly venueId: VenueId,
+    public readonly accountId: AccountId,
+    public readonly messageId: string,
+  ) {
+    super(
+      `Account reconciliation event ${messageId} for ${describeAccount(venueId, accountId)} was ` +
+        'confirmed by the event bus, but AccountStateProjector recorded no result for it',
+      { context: { ...accountContext(venueId, accountId), messageId } },
     );
   }
 }
@@ -410,7 +452,8 @@ export type AccountReconciliationFailure =
   | AccountReconciliationSourceError
   | AccountReconciliationUnresolvedOrderError
   | AccountReconciliationValidationError
-  | AccountReconciliationPublishError;
+  | AccountReconciliationPublishError
+  | AccountReconciliationCorrectionNotAppliedError;
 
 /**
  * Любой неуспешный исход одного прохода сверки.

@@ -885,14 +885,37 @@ if (plan.ok && plan.value.kind === 'CORRECTION') {
 
 | исход `Ok` | что значит | `verified` |
 | --- | --- | --- |
-| `NO_OP` | проверенное совпало с площадкой на актуальной версии | да, если нет `unverifiedAssets` и неразрешённых заявок |
+| `NO_OP` | проверенное совпало с площадкой на актуальной версии | да, если покрытие полное: нет `unverifiedAssets`, позиций вне scope (`uncoveredPositions`) и неразрешённых заявок |
 | `CORRECTION_APPLIED` | проектор ЗАПИСАЛ коррекцию; согласованность не подтверждена | нет — нужен свежий проход |
 | `PARTIALLY_CORRECTED` | то же, но часть расхождений отложена (`plan.deferred`) | нет |
 | `DEFERRED` | расхождения есть, безопасно применить нечего | нет |
 
+Тип исхода — discriminated union по `outcome`: `verified: true` компилируется
+только у `NO_OP` (и transitional `SNAPSHOT_APPLIED`), `event` — только у
+прохода, который опубликовал коррекцию. Каждый исход несёт `accountVersion`
+— версию, к которой он относится (для `NO_OP` / `DEFERRED` — версия снимка,
+для коррекции — версия, которую записал проектор).
+
 Устаревший `NO_OP` / `DEFERRED` (живой контур изменил аккаунт, пока проход
 ждал площадку) успехом не считается: `AccountReconciliationVersionConflictError`,
 как и CAS-конфликт коррекции.
+
+### Ограниченный scope — не проверка всего аккаунта
+
+Площадка отвечает балансами только по активам scope. Локальная позиция,
+инструмент которой scope не покрывает, этим проходом не сравнивалась:
+
+| | local | venue |
+| --- | --- | --- |
+| collateral | 100 | 100 |
+| open orders | 0 | 0 |
+| UP tokens | 20 | не запрошено (UP вне scope) |
+
+Такой `NO_OP` — не подтверждение аккаунта: UP попадает в
+`uncoveredPositions`, проход не `verified`, health — `DEGRADED`
+(`INCOMPLETE_SCOPE`). Scope автоматически не расширяется: что сверять,
+решает вызывающий (динамический scope — отдельный будущий шаг). Пустой scope
+подтверждает только аккаунт без позиций и без живых SELL.
 
 Никогда не бросает: адаптер, нарушивший контракт порта исключением, даёт
 `AccountReconciliationSourceError` с исходным исключением. Отказ matcher-а
@@ -913,6 +936,13 @@ if (plan.ok && plan.value.kind === 'CORRECTION') {
 4. собрать снимок, опубликовать TRADING_ACCOUNT_RECONCILED
 5. исход шины → исход прохода (SNAPSHOT_APPLIED, verified)
 ```
+
+`verified` здесь — legacy-подтверждение УРОВНЯ ШИНЫ, а не исход проектора:
+если проектор остановлен или не подписан, `publishConfirmed()` тоже вернёт
+`Ok`, и transitional-проход сочтёт снимок принятым. Целевой путь решает по
+исходу проектора (см. «Применена ли коррекция — решает проектор»);
+transitional сохраняет старую семантику без изменений до удаления.
+`accountVersion` его исхода — версия аккаунта сразу после подтверждения шины.
 
 Проверки согласованности снимка (владелец, инструмент, идентичность,
 переходы) живут в `AccountHotState` — reconciler проверяет только то, без
@@ -942,12 +972,17 @@ reentrant-доставки это правильно; для сверки — н
 в очереди её нет.
 
 ```text
-Ok                    именно эта коррекция прошла critical-обработчики:
-                      состояние приняло её или признало no-op
-Err(VersionConflict)  именно эта коррекция получила CAS-конфликт
-Err(Validation)       именно эта коррекция отвергнута состоянием
-Err(Publish)          эта коррекция не подтверждена (и не применится)
+Ok                    шина обработала именно это событие: critical-обработчики
+                      отработали без отказа. Записал ли его проектор — НЕ
+                      отсюда: проектор остановлен — тоже Ok
+Err(VersionConflict)  critical-обработчик этого события бросил CAS-конфликт
+Err(Validation)       critical-обработчик этого события отверг снимок
+Err(Publish)          событие не обработано (и не применится)
 ```
+
+Так ответ шины переводит в исход прохода только transitional-путь (legacy).
+Целевой путь берёт из ответа шины лишь «обработано ли событие», а применена
+ли коррекция — по исходу проектора (следующий раздел).
 
 ### Применена ли коррекция — решает проектор, а не шина
 
@@ -967,14 +1002,19 @@ critical-обработчик того же события
 | исход проектора | ответ шины | исход прохода |
 | --- | --- | --- |
 | `APPLIED` / `UNCHANGED` | `Ok` | `CORRECTION_APPLIED` / `PARTIALLY_CORRECTED` |
-| `APPLIED` / `UNCHANGED` | `Err` | то же + `handlerFailure`: запись — факт, коррекция повторно НЕ применяется, отказ — в health отдельно (`lastHandlerFailureAt` / `lastHandlerFailureReason`) |
+| `APPLIED` / `UNCHANGED` | `Err` | то же + `handlerFailure`: при `APPLIED` запись — факт, при `UNCHANGED` мутации не было; в обоих случаях коррекция повторно НЕ применяется, отказ — в health отдельно (`lastHandlerFailureAt` / `lastHandlerFailureReason`) |
 | `REJECTED` (конфликт версий) | `Err` | `AccountReconciliationVersionConflictError` — свежий проход |
 | `REJECTED` (иное) | `Err` | `CORRECTION_REJECTED` |
-| нет исхода | `Ok` | `CORRECTION_NOT_APPLIED` — `UNHEALTHY`, не `READY` |
+| нет исхода | `Ok` | `AccountReconciliationCorrectionNotAppliedError` (`CORRECTION_NOT_APPLIED`) — `UNHEALTHY`, не `READY` |
 | нет исхода | `Err` | `PUBLISH_FAILED` — событие не обработано (чужой backlog, переполнение) |
 
 `READY` и после этого ставит только свежий проход с тем же scope.
 Transitional-путь сохраняет прежнюю семантику «исход шины».
+
+Исход первой обработки события окончательный: повторная доставка того же
+`messageId` проектором не применяется и исход не перезаписывает. Иначе повтор
+уже записанной коррекции упёрся бы в CAS (версия ушла вперёд) и заменил
+`APPLIED` на `REJECTED`.
 
 `reconcile()` и `request()` — внешняя request/response-граница: вызывать их с
 `await` из handler'а шины нельзя — `publishConfirmed()` ждал бы drain, который
@@ -988,10 +1028,11 @@ Transitional-путь сохраняет прежнюю семантику «и�
 | `getOrderState` → `undefined` (целевой путь) | — (`Ok(DEFERRED)`, заявка в `unresolvedOrders`) | — | нет |
 | `getOrder` → `undefined` (transitional) | `AccountReconciliationUnresolvedOrderError` | `UNRESOLVED_ORDER` | нет |
 | `getOrder(X)` / `getOrderState(X)` вернул `Y` | `AccountReconciliationValidationError` (`ORDER_ID_MISMATCH`) | `VALIDATION_FAILED` | нет |
-| шина подтвердила, проектор исхода не записал (целевой путь) | `AccountReconciliationValidationError` (`CORRECTION_NOT_APPLIED`) | `VALIDATION_FAILED` | обработано шиной, не применено |
+| шина подтвердила, проектор исхода не записал (целевой путь) | `AccountReconciliationCorrectionNotAppliedError` | `CORRECTION_NOT_APPLIED` | обработано шиной, не применено |
 | состояние отвергло снимок | `AccountReconciliationValidationError` (`CORRECTION_REJECTED`) | `VALIDATION_FAILED` | опубликовано, не применено |
 | шина не приняла коррекцию либо упал уже стоявший backlog (чужой `messageId`) | `AccountReconciliationPublishError` | `PUBLISH_FAILED` | не поставлено в очередь, не применится |
 | снимок устарел | `AccountReconciliationVersionConflictError` | — (не отказ) | опубликовано, не применено |
+| reconciler бросил исключение вместо `Err` (дефект) | исключение как есть — promise `request()` отвергнут | `RECONCILER_DEFECT` (пишет координатор) | — |
 
 ## Планирование: `AccountReconciliationCoordinator`
 
@@ -1031,6 +1072,19 @@ account-wide факты: collateral и `openOrders`). Проход обслуж�
 пересчитывается для каждого прохода цепочки — CAS-повтора и проверочного —
 так что запрос, присоединившийся во время прохода, свой scope не теряет.
 
+Scope запроса копируется и замораживается в момент `request()`, а не когда
+очередь до него дойдёт: массивы принадлежат вызывающему, и если он поменяет
+их, пока запрос ждёт, проход всё равно проверит то, что было запрошено.
+
+### Один координатор на аккаунт
+
+Single-flight и coalescing работают ВНУТРИ экземпляра координатора. Два
+координатора одного аккаунта сверяли бы его параллельно, и health у каждого
+был бы свой. Поэтому composition root обязан держать ОДИН координатор на
+аккаунт (и один reconciler на координатор: целевой либо transitional,
+fallback между ними нет). Глобального реестра пакет не заводит: это
+гарантия сборки рантайма, а не runtime-проверка.
+
 ### Проверочный проход после коррекции
 
 Коррекция ещё ничего не подтвердила. После `CORRECTION_APPLIED` /
@@ -1040,16 +1094,48 @@ account-wide факты: collateral и `openOrders`). Проход обслуж�
 ответу не подтверждён), проход 2 снимает резерв по `openOrders`, проход 3 —
 `NO_OP` → `READY`.
 
+`READY` коррекция снимает СРАЗУ, а не после исчерпания проверок: прежнее
+подтверждение относится к версии, которой больше нет, а проверочный проход
+может секундами ждать площадку. Всё это время health — `DEGRADED`
+(`VERIFICATION_PENDING`):
+
+```text
+READY → расхождение → коррекция записана → DEGRADED (VERIFICATION_PENDING)
+      → проверочный проход ждёт REST    → DEGRADED (VERIFICATION_PENDING)
+      → verified NO_OP на текущей версии → READY
+```
+
 Число таких проходов подряд ограничено `maxVerificationPasses` (по умолчанию
 `DEFAULT_MAX_VERIFICATION_PASSES = 3`). Исчерпан — ожидающие получают исход
-последнего прохода, health `DEGRADED` (`VERIFICATION_PENDING`). `DEFERRED`
+последнего прохода, health остаётся `DEGRADED` (`VERIFICATION_PENDING`). `DEFERRED`
 повторного прохода НЕ запускает: устойчивое расхождение ждёт следующего
 триггера, без busy loop. Повтор того же неподтверждённого расхождения не
 делает его подтверждённым — это multi-pass confirmation, следующий этап.
 
 Итог `request()` — исход ПОСЛЕДНЕГО прохода цепочки; `appliedCorrections` —
 все коррекции, записанные за цепочку, `handlerFailures` — отказы соседних
-обработчиков после записи.
+обработчиков после записи. Отказ цепочки (`ok: false`,
+`AccountReconciliationRequestFailure`) несёт `appliedCorrections` ВСЕГДА:
+если коррекция записана, а проверочный проход не прочитал площадку или серия
+конфликтов исчерпана, состояние уже изменилось, и вызывающий обязан это
+знать. Пустой список — ни одна коррекция не записана.
+
+### Актуальность подтверждённой версии
+
+Reconciler проверяет версию перед возвратом `NO_OP`, но между возвратом и
+записью health — асинхронная граница:
+
+```text
+снимок v10 → площадка подтверждает v10 → reconciler: версия 10, NO_OP
+                                       → живая мутация → v11
+                                       → координатор пишет health
+```
+
+Поэтому координатор сверяет `pass.accountVersion` с текущей версией
+(`accountState` в его опциях) ОДНИМ синхронным участком с записью `READY`.
+Не совпала — это конфликт версий: ожидающие переходят к свежему проходу (в
+счёт `maxConsecutiveVersionConflicts`). `READY` записывает, ЧТО подтверждено:
+`verifiedAccountVersion` и `verifiedScope`.
 
 Таймеров нет. Причина запроса — `AccountReconciliationTrigger`
 (`STARTUP` | `PERIODIC` | `RECONNECT` | `MANUAL` | `INCONSISTENCY`) — только
@@ -1064,25 +1150,37 @@ account-wide факты: collateral и `openOrders`). Проход обслуж�
 ```text
 INITIALIZING  подтверждающей сверки ещё не было (так же — для незнакомого аккаунта)
 READY         последняя завершённая сверка ПОДТВЕРДИЛА согласованность на
-              актуальной версии с достаточным покрытием: verified NO_OP
-              (transitional: принятый снимок старого источника)
-DEGRADED      сверка выполнена, но согласованность не подтверждена
-UNHEALTHY     последняя завершённая сверка технически отказала
+              версии verifiedAccountVersion с покрытием verifiedScope:
+              verified NO_OP (transitional: принятый шиной снимок старого
+              источника), и эта версия была текущей в момент записи
+DEGRADED      согласованность не подтверждена (в т.ч. коррекция записана и
+              ждёт проверочного прохода)
+UNHEALTHY     последняя завершённая сверка технически отказала, или
+              reconciler бросил исключение
 ```
 
 Успешно вычисленный план — не восстановленный аккаунт. Коррекция, даже
 полная, `READY` не ставит — его ставит только свежий проход, который сам
 подтвердил согласованность. Health аккаунтов независим.
 
+`READY` привязан к версии, но последующие живые мутации его не снимают:
+запрещать ли торговлю после каждой WS-мутации — отдельная политика будущего
+RiskGuard, который сравнит текущую версию аккаунта с `verifiedAccountVersion`.
+`lastSuccessAt`, `verifiedAccountVersion` и `verifiedScope` обновляются только
+вместе и вне `READY` остаются историей последней подтверждающей сверки.
+
 | событие | status | поля |
 | --- | --- | --- |
 | начат проход | не меняется | `lastAttemptAt`, `lastTrigger` |
-| verified `NO_OP` | `READY` | `lastSuccessAt`; поля отказа и неполноты сняты |
+| verified `NO_OP`, версия всё ещё текущая | `READY` | `lastSuccessAt`, `verifiedAccountVersion`, `verifiedScope`; поля отказа и неполноты сняты |
+| verified `NO_OP`, версия уже ушла | **не меняется** | как конфликт версий — свежий проход |
 | `DEFERRED` | `DEGRADED` | `lastIncompleteAt`, `incompleteReason: DEFERRED`, `deferralReasons`; `lastSuccessAt` не меняется |
-| `NO_OP` с `unverifiedAssets` | `DEGRADED` | `incompleteReason: UNVERIFIED_ASSETS` |
-| коррекция, проверочные проходы исчерпаны | `DEGRADED` | `incompleteReason: VERIFICATION_PENDING`, `deferralReasons` |
+| `NO_OP`, локальные позиции вне scope | `DEGRADED` | `incompleteReason: INCOMPLETE_SCOPE` |
+| `NO_OP`, активы живых SELL вне scope | `DEGRADED` | `incompleteReason: UNVERIFIED_ASSETS` |
+| коррекция записана (сразу, до проверочного прохода) | `DEGRADED` | `incompleteReason: VERIFICATION_PENDING`, `deferralReasons` |
 | серия конфликтов исчерпана у `READY` | `DEGRADED` | `incompleteReason: VERSION_CONFLICTS_EXHAUSTED` |
 | отказ | `UNHEALTHY` | `lastFailureAt`, `failureCode`, `failureReason` |
+| reconciler бросил исключение | `UNHEALTHY` | `failureCode: RECONCILER_DEFECT`; ожидающие получают отвергнутый promise |
 | конфликт версий | **не меняется** | только `lastAttemptAt` (свежий проход) |
 | отказ соседнего обработчика после записи коррекции | **не меняется** | `lastHandlerFailureAt`, `lastHandlerFailureReason` (история, успех их не снимает) |
 
@@ -1106,14 +1204,21 @@ const reconciler = AccountReconciler.create({
   metadata,                        // MessageMetadataGenerator рантайма
   collateralDecimals: 6,           // pUSD: on-chain decimals() = 6
 });
-const coordinator = AccountReconciliationCoordinator.create({ reconciler, clock });
+// Один координатор на аккаунт — гарантия composition root.
+const coordinator = AccountReconciliationCoordinator.create({
+  reconciler,
+  accountState: projector.state(), // актуальность версии перед READY
+  clock,
+});
 
 const result = await coordinator.request(venueId, accountId, 'STARTUP', {
   marketIds: [marketId],
   assets: [upAsset, downAsset],
 });
 if (result.ok && result.value.verified) {
-  // состояние подтверждено площадкой на актуальной версии
+  // состояние подтверждено площадкой на result.value.accountVersion
+} else if (!result.ok && result.appliedCorrections.length > 0) {
+  // проверка не удалась, но коррекции уже записаны в состояние
 }
 coordinator.health().get(venueId, accountId).status; // 'READY' | 'DEGRADED' | 'UNHEALTHY' | 'INITIALIZING'
 ```
@@ -1153,11 +1258,11 @@ coordinator.health().get(venueId, accountId).status; // 'READY' | 'DEGRADED' | '
 | state matcher `matchAccountState` + `captureAccountSnapshot` | multi-pass confirmation устойчивых расхождений, правило округления резерва BUY |
 | план коррекции `planAccountCorrection`: импорт исполнений и внешних заявок, откат `FAILED`, резервы, отложенные причины | откат при последующих исполнениях инструмента (сейчас — отказ), раздельные пакеты по активам |
 | `AccountReconciler` — целевой проход: снимок → площадка → matcher → адресные запросы → план → коррекция; исход по проектору | таймеры, cron, production-каденция |
-| координатор: слияние scope, проверочные проходы, `DEGRADED` | удаление transitional-пути |
+| координатор: слияние scope (копия при постановке в очередь), проверочные проходы, `DEGRADED` сразу после коррекции, проверка версии перед `READY`, `appliedCorrections` и в отказе | удаление transitional-пути, реестр «один координатор на аккаунт» (гарантия composition root) |
 | событие `TRADING_ACCOUNT_RECONCILED` с CAS | startup/runtime wiring, CLI |
 | атомарная коррекция в `AccountStateProjector` / `AccountHotState` | private WebSocket reconciliation |
 | семантика заявок и исполнений | персистентный health / снимок |
-| health: `INITIALIZING` / `READY` / `DEGRADED` / `UNHEALTHY`, отказы соседних обработчиков | metrics exporter, dashboard |
+| health: `INITIALIZING` / `READY` / `DEGRADED` / `UNHEALTHY`, `verifiedAccountVersion` / `verifiedScope`, `INCOMPLETE_SCOPE`, отказы соседних обработчиков, `RECONCILER_DEFECT` | metrics exporter, dashboard, политика RiskGuard «READY устарел после WS-мутации» |
 | per-account single-flight координатор | Strategy, TradingContext, Risk, Execution |
 | `FakeAccountReconciliationSource`, `FakeAccountVenueStateSource` (test-only) и тесты | |
 
@@ -1165,12 +1270,14 @@ coordinator.health().get(venueId, accountId).status; // 'READY' | 'DEGRADED' | '
 
 | файл | что покрывает |
 | --- | --- |
-| `authoritativePass.test.ts` | целевой проход на настоящих шине/проекторе/состоянии/matcher/плане (fake только площадка): снимок до первого `await`, scope источнику, `NO_OP` без события, отказ и исключение источника, отказ matcher-а с исходной ошибкой, `getOrderState` только по `ordersToLookUp` (и для терминальной с `FAILED`), `undefined` → без отмены, чужой `OrderId`, отказ запроса, поздний ответ не в `openOrders`; коррекция → одна мутация, версия +1; CAS; устаревшие `NO_OP`/`DEFERRED`; повтор без мутации; отложенные не теряются; INT-01: проектор остановлен → `CORRECTION_NOT_APPLIED`, упал соседний обработчик → запись сохранена, `handlerFailure` |
-| `authoritativeCoordinator.test.ts` | сквозные сценарии (пропущенный fill → `READY`; пропавшая заявка → `CANCELED` → резерв → `READY`; гонка снимка с живой мутацией; устойчивый `DEFERRED` без busy loop); health 25–34 (`READY` только после verified, `DEGRADED`-причины, `lastSuccessAt`, независимость); INT-01 на уровне health; параллельность, слияние scope (в т.ч. при CAS-повторе), пределы проверочных проходов и конфликтов, дефект reconciler-а; подтверждённая доставка на целевом пути |
+| `authoritativePass.test.ts` | целевой проход на настоящих шине/проекторе/состоянии/matcher/плане (fake только площадка): снимок до первого `await`, scope источнику, `NO_OP` без события, отказ и исключение источника, отказ matcher-а с исходной ошибкой, `getOrderState` только по `ordersToLookUp` (и для терминальной с `FAILED`), `undefined` → без отмены, чужой `OrderId`, отказ запроса, поздний ответ не в `openOrders`; коррекция → одна мутация, версия +1; CAS; устаревшие `NO_OP`/`DEFERRED`; повтор без мутации; отложенные не теряются; INT-01: проектор остановлен → `AccountReconciliationCorrectionNotAppliedError`, упал соседний обработчик → запись сохранена, `handlerFailure` |
+| `authoritativeCoordinator.test.ts` | сквозные сценарии (пропущенный fill → `READY`; пропавшая заявка → `CANCELED` → резерв → `READY`; гонка снимка с живой мутацией; устойчивый `DEFERRED` без busy loop); health 25–34 (`READY` только после verified, `DEGRADED`-причины, `lastSuccessAt`, независимость); INT-01 на уровне health; параллельность (с исходами обоих аккаунтов), слияние scope (в т.ч. при CAS-повторе), пределы проверочных проходов и конфликтов, дефект reconciler-а; подтверждённая доставка на целевом пути |
+| `readiness.test.ts` | готовность по health (ревью MR #124): коррекция снимает `READY` сразу — `DEGRADED` (`VERIFICATION_PENDING`), пока проверочный проход ждёт площадку; дефект reconciler-а → `UNHEALTHY` (`RECONCILER_DEFECT`); `READY` пишет `verifiedAccountVersion`/`verifiedScope`; живая мутация между возвратом прохода и записью health → свежий проход, а не `READY` по старой версии; позиция вне scope → `INCOMPLETE_SCOPE`; scope копируется при постановке в очередь; отказ цепочки после записанной коррекции несёт `appliedCorrections` |
+| `reconciliationPass.types.test.ts` | compile-time: коррекция и `DEFERRED` не бывают `verified`, `NO_OP` без `event`, коррекция без `event` и исход без `accountVersion` не компилируются; отказ запроса координатора без `appliedCorrections` не собирается |
 | `reconciler.test.ts` | (transitional) ровно одно событие на успех; отказ каждого обязательного чтения → события нет; исключение адаптера; `getOrder` для отсутствующих открытых; `undefined` → `UnresolvedOrder`; `PENDING` как открытая; `ORDER_ID_MISMATCH`; `CORRECTION_REJECTED` |
 | `coordinator.test.ts` | single-flight (10 запросов → один свежий проход), цепочка проходов, независимость аккаунтов, CAS-гонка v10 → v11 со свежим проходом, предел конфликтов, дефект reconciler'а |
 | `health.test.ts` | все переходы статуса, времена из `PaperClock`, no-op → `READY`, конфликт ≠ `UNHEALTHY`, независимость аккаунтов |
-| `publish.test.ts` | классификация исходов `publishConfirmed()` на stub-шине (обычный `publish()` в ней бросает): переполнение, исключение, critical-ошибка чужого события (другого типа и чужой `TRADING_ACCOUNT_RECONCILED` по `messageId`), конфликт по классу |
+| `publish.test.ts` | классификация исходов `publishConfirmed()` на stub-шине (обычный `publish()` в ней бросает) для ОБОИХ путей. Transitional: переполнение, исключение, critical-ошибка чужого события (другого типа и чужой `TRADING_ACCOUNT_RECONCILED` по `messageId`), конфликт по классу. Целевой (исход проектора задаёт stub-представление): переполнение и исключение шины, отказ сборки metadata, чужая critical-ошибка → `PUBLISH_FAILED`; шина `Ok` без исхода проектора → `CORRECTION_NOT_APPLIED`; `REJECTED` конфликтом — по классу, иначе — `CORRECTION_REJECTED`; `APPLIED` + отказ соседа → коррекция записана, отказ в `handlerFailures` |
 | `confirmedDelivery.test.ts` | настоящая шина: A держит drain — B не резолвится и не `READY` до обработки своей коррекции; конфликт A не достаётся B; упавший чужой backlog — коррекция B не встаёт в очередь и не применяется позже; отказ другого события после B в том же drain — исход B успешен |
 | `venueState.types.test.ts` | compile-time контракт target-границы: состояние — ровно `collateralBalance`/`assetBalances`/`openOrders`/`recentFills` (`positions`, `fills`, `available` не компилируются), `Portfolio` — не состояние площадки; scope — ровно `marketIds`/`assets`, лимита исполнений нет, `CURRENCY` запрещён, `getAccountState` принимает scope; fake-источник: `scope [YES, NO]` → `[{ YES, 5 }, { NO, 0 }]` — ноль явно, актив вне scope не возвращается, collateral и `openOrders` от scope не зависят, `recentFills` только на рынках scope; SELL вне scope видна в `openOrders` без баланса своего актива, пока вызывающий не расширит scope; баланс — ровно `asset`/`quantity`, без `lots`; outcome-актив — `OUTCOME_TOKEN`/`POLYMARKET_CTF_TOKEN` (состав закреплён); в `openOrders` только `OPEN`/`PARTIALLY_FILLED`, а `getOrderState` отдаёт полный статус; фикстура заявки согласована с инвариантами; `PENDING` не authoritative; заявка валидна без локальных полей; без `tradeStatus`, голый `Fill` и `Fill[]` не компилируются; нет оси происхождения, заявка и исполнение неизвестного инициатора валидны; у порта ровно `getAccountState`/`getOrderState`, операции ошибки = методы порта |
 | `matchAccountState.test.ts` | правила сравнения collateral, резервов, активов, заявок и исполнений; сделки в полёте (объяснимые и нет, с комиссией); `provenance: UNKNOWN`; округление → `UNDETERMINED`; отказы входа; детерминизм при повторе и перестановке; вход не мутируется — см. `docs/guides/account-state-matcher.md` |
@@ -1183,8 +1290,11 @@ coordinator.health().get(venueId, accountId).status; // 'READY' | 'DEGRADED' | '
 ответы `getOrderState`), отдаёт балансы ровно по активам scope (ноль явно) и
 исполнения по рынкам scope, считает вызовы, scope и пик параллельности,
 умеет отказ (`Err` или исключение) и удержание следующего вызова.
-`venueRuntime.ts` собирает настоящие шину, проектор, reconciler и
-координатор вокруг него.
+`venueRuntime.ts` собирает вокруг него целевой reconciler и координатор, а
+`runtime.ts` — transitional-рантайм вокруг `FakeAccountReconciliationSource`.
+Общее у них — часы, шина, запущенный проектор, metadata, наблюдатель
+коррекций и публикация живых событий — собирает один каркас
+`runtimeScaffold.ts`, чтобы проводка менялась в одном месте.
 
 `FakeAccountReconciliationSource` (`__tests__/helpers/`) задаёт данные по
 аккаунтам, отказы (`Err` или исключение), удержание следующего вызова до

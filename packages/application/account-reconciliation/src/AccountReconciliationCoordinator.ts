@@ -49,20 +49,28 @@
  * объединённый запрос не теряет покрытие ни одного из них. Scope
  * пересчитывается на КАЖДЫЙ проход — и на свежий после конфликта, и на
  * проверочный — из ожидающих этого прохода, поэтому запрос, пришедший
- * позже, расширяет и повтор. Внутри прохода scope заморожен.
+ * позже, расширяет и повтор. Scope запроса копируется и замораживается в
+ * момент `request()`: вызывающий, поменявший свои массивы, пока запрос ждёт
+ * очереди, не может убрать из прохода актив, который просил проверить.
  *
  * ### Проверочный проход после коррекции
  *
  * ```text
- * проход: CORRECTION_APPLIED / PARTIALLY_CORRECTED → коррекция применена,
+ * проход: CORRECTION_APPLIED / PARTIALLY_CORRECTED → коррекция записана,
  *         но ничего не подтверждено
+ *   → СРАЗУ DEGRADED (VERIFICATION_PENDING): прежний READY относится к
+ *     версии, которой больше нет
  *   → свежий проверочный проход тем же ожидающим (не более
  *     maxVerificationPasses за цепочку)
- *   → NO_OP verified → READY; ожидающие получают его исход и
- *     appliedCorrections всей цепочки
- * предел исчерпан → DEGRADED (VERIFICATION_PENDING)
+ *   → NO_OP verified на текущей версии → READY; ожидающие получают его
+ *     исход и appliedCorrections всей цепочки
+ * предел исчерпан → остаётся DEGRADED (VERIFICATION_PENDING)
  * DEFERRED / NO_OP без полного покрытия → DEGRADED, повторов нет
+ * отказ после коррекции → Err с appliedCorrections цепочки
  * ```
+ *
+ * Пока проверочный проход ждёт площадку (секунды), потребитель health видит
+ * `DEGRADED`, а не подтверждение старой версии.
  *
  * Проверочный проход — это не «многопроходное подтверждение устойчивого
  * расхождения»: повтор того же неподтверждённого расхождения его не
@@ -73,19 +81,36 @@
  * ### Health
  *
  * ```text
- * verified NO_OP / transitional SNAPSHOT_APPLIED   READY
+ * verified NO_OP / transitional SNAPSHOT_APPLIED,
+ *   accountVersion всё ещё текущая                 READY (+ verifiedAccountVersion,
+ *                                                         verifiedScope)
+ * verified, но версия уже ушла                     как конфликт версий: свежий проход
  * DEFERRED                                         DEGRADED (DEFERRED)
- * NO_OP без полного покрытия                       DEGRADED (UNVERIFIED_ASSETS)
- * коррекция без подтверждения                      DEGRADED (VERIFICATION_PENDING)
- * отказ источника / входа / состояния / шины       UNHEALTHY
+ * NO_OP, позиции вне scope                         DEGRADED (INCOMPLETE_SCOPE)
+ * NO_OP, активы живых SELL вне scope               DEGRADED (UNVERIFIED_ASSETS)
+ * коррекция записана                               DEGRADED (VERIFICATION_PENDING) — сразу
+ * отказ источника / входа / состояния / шины /
+ *   проектора                                      UNHEALTHY
+ * reconciler бросил (дефект)                       UNHEALTHY (RECONCILER_DEFECT), promise отвергнут
  * ```
  *
- * ### Один reconciler на координатор
+ * ### Актуальность подтверждённой версии
+ *
+ * Reconciler проверяет версию перед тем, как вернуть NO_OP, но между его
+ * возвратом и записью health есть асинхронная граница — живое событие может
+ * успеть поднять версию. Поэтому координатор сверяет `pass.accountVersion` с
+ * текущей версией аккаунта ОДНИМ синхронным участком с записью `READY`.
+ * Не совпала — подтверждена версия, которой уже нет: это конфликт версий, и
+ * ожидающие переходят к свежему проходу.
+ *
+ * ### Один reconciler и один координатор на аккаунт
  *
  * Координатор вызывает ровно тот reconciler, с которым создан: целевой
- * `AccountReconciler` либо transitional `TransitionalAccountReconciler`.
- * Два пути сверки одного аккаунта одновременно не работают, fallback одного
- * на другой нет.
+ * `AccountReconciler` либо transitional `TransitionalAccountReconciler`;
+ * fallback одного на другой нет. Single-flight и coalescing работают ВНУТРИ
+ * экземпляра, поэтому composition root обязан держать ОДИН координатор на
+ * аккаунт: два координатора одного аккаунта сверяли бы его параллельно, и
+ * health у каждого был бы свой.
  *
  * ### Чего здесь нет
  *
@@ -94,20 +119,27 @@
  * считать `RECONNECT` — решает будущий runtime wiring.
  */
 import type { TradingAccountReconciledEvent } from '@polymarket/application-events';
-import { AccountReconciliationVersionConflictError } from '@polymarket/account-state';
+import {
+  AccountReconciliationVersionConflictError,
+  type AccountHotStateView,
+} from '@polymarket/account-state';
 import { assetIdToString, type AccountId, type VenueId } from '@polymarket/ids';
-import { Ok } from '@polymarket/result';
 import type { IClock } from '@polymarket/time';
 import { TimestampService, type Timestamp } from '@polymarket/timestamp';
 import type { AccountCorrectionDeferralReason } from './accountCorrectionPlan.js';
 import { AccountScopedMap } from './accountScopedMap.js';
 import { EMPTY_RECONCILIATION_SCOPE, type AccountReconciler } from './AccountReconciler.js';
 import type { AccountVenueStateScope } from './AuthoritativeAccountState.js';
+import { AccountReconciliationValidationError, type AccountReconciliationError } from './errors.js';
 import {
   AccountReconciliationHealthState,
   type AccountReconciliationHealthView,
 } from './health.js';
-import type { AccountReconciliationPass, AccountReconciliationPassResult } from './reconciliationPass.js';
+import type {
+  AccountReconciliationCorrectionPass,
+  AccountReconciliationPass,
+  AccountReconciliationRequestResult,
+} from './reconciliationPass.js';
 import type { AccountReconciliationTrigger } from './trigger.js';
 
 /**
@@ -140,6 +172,15 @@ export interface AccountReconciliationCoordinatorOptions {
    * `TransitionalAccountReconciler` (его `reconcile` scope игнорирует).
    */
   readonly reconciler: Pick<AccountReconciler, 'reconcile'>;
+  /**
+   * Read-only проекция приватного состояния — та же, что видит reconciler.
+   *
+   * @remarks
+   * Нужна только для одной проверки: версия, которую подтвердил проход,
+   * всё ещё текущая в момент записи `READY`. Мутирующего API у координатора
+   * нет.
+   */
+  readonly accountState: AccountHotStateView;
   /** Инъецированные часы — единственный источник времени health */
   readonly clock: IClock;
   /**
@@ -158,9 +199,9 @@ export interface AccountReconciliationCoordinatorOptions {
 
 /** Ожидающий запрос: получит исход прохода, который его обслужит. */
 interface Waiter {
-  readonly resolve: (result: AccountReconciliationPassResult) => void;
+  readonly resolve: (result: AccountReconciliationRequestResult) => void;
   readonly reject: (error: unknown) => void;
-  /** Scope, который нужен автору запроса */
+  /** Scope, который нужен автору запроса — замороженная копия на момент запроса */
   readonly scope: AccountVenueStateScope;
 }
 
@@ -187,7 +228,7 @@ interface AccountSlot {
  *
  * @example
  * ```typescript
- * const coordinator = AccountReconciliationCoordinator.create({ reconciler, clock });
+ * const coordinator = AccountReconciliationCoordinator.create({ reconciler, accountState, clock });
  * const result = await coordinator.request(venueId, accountId, 'STARTUP', scope);
  * coordinator.health().get(venueId, accountId).status; // → 'READY' | 'DEGRADED' | 'UNHEALTHY' | 'INITIALIZING'
  * ```
@@ -207,14 +248,15 @@ export class AccountReconciliationCoordinator {
   /**
    * Создаёт координатор.
    *
-   * @param options - Reconciler, часы, пределы конфликтов и проверочных проходов
+   * @param options - Reconciler, read-only состояние, часы, пределы конфликтов
+   *   и проверочных проходов
    * @returns Координатор без запущенных проходов
    * @throws {RangeError} Если предел конфликтов не положительное целое либо
    *   предел проверочных проходов не целое ≥ 0
    *
    * @example
    * ```typescript
-   * const coordinator = AccountReconciliationCoordinator.create({ reconciler, clock });
+   * const coordinator = AccountReconciliationCoordinator.create({ reconciler, accountState, clock });
    * ```
    */
   public static create(options: AccountReconciliationCoordinatorOptions): AccountReconciliationCoordinator {
@@ -248,21 +290,24 @@ export class AccountReconciliationCoordinator {
    *   только account-wide части ({@link EMPTY_RECONCILIATION_SCOPE})
    * @returns Исход цепочки проходов, начавшейся после этого запроса: конфликт
    *   версий — только при исчерпании предела; после коррекции — исход
-   *   проверочного прохода с `appliedCorrections` всей цепочки
+   *   проверочного прохода с `appliedCorrections` всей цепочки; отказ —
+   *   тоже с `appliedCorrections`, если цепочка успела записать коррекцию
    *
    * @remarks
    * Если по аккаунту уже идёт проход, новый не запускается: запрос ставится
    * в ожидание, и после текущего выполняется ОДИН свежий проход на все
    * накопившиеся запросы — со scope, объединяющим scope каждого из них.
+   * Scope копируется и замораживается здесь же, при постановке в очередь.
    *
    * Promise никогда не отвергается из-за отказа сверки — отказ приходит как
-   * `Err`. Отвергается он только при дефекте, выпущенном самим reconciler'ом
-   * наружу вопреки контракту.
+   * `ok: false`. Отвергается он только при дефекте, выпущенном самим
+   * reconciler'ом наружу вопреки контракту; health при этом —
+   * `UNHEALTHY` (`RECONCILER_DEFECT`).
    *
-   * `Ok` резолвится только после того, как коррекция ЭТОГО прохода прошла
-   * critical-проектор (`IEventBus.publishConfirmed()`). Поэтому ждать
-   * `request()` из handler'а шины нельзя: подтверждённая публикация ждала бы
-   * drain, который держит сам handler.
+   * Коррекция считается записанной по исходу проектора для её события, а не
+   * по ответу шины (`IEventBus.publishConfirmed()` ждёт drain). Поэтому
+   * ждать `request()` из handler'а шины нельзя: подтверждённая публикация
+   * ждала бы drain, который держит сам handler.
    *
    * @example
    * ```typescript
@@ -275,16 +320,19 @@ export class AccountReconciliationCoordinator {
     accountId: AccountId,
     trigger: AccountReconciliationTrigger,
     scope: AccountVenueStateScope = EMPTY_RECONCILIATION_SCOPE,
-  ): Promise<AccountReconciliationPassResult> {
+  ): Promise<AccountReconciliationRequestResult> {
     const slot = this._slots.getOrCreate(venueId, accountId, () => ({
       running: false,
       requestedAgain: false,
       waiting: [],
       nextTrigger: undefined,
     }));
+    // Копия — сейчас, а не когда очередь дойдёт до запроса: массивы
+    // принадлежат вызывающему, и он может поменять их, пока запрос ждёт.
+    const requested = freezeScope(scope);
 
-    return new Promise<AccountReconciliationPassResult>((resolve, reject) => {
-      slot.waiting.push({ resolve, reject, scope });
+    return new Promise<AccountReconciliationRequestResult>((resolve, reject) => {
+      slot.waiting.push({ resolve, reject, scope: requested });
       slot.nextTrigger = trigger;
       slot.requestedAgain = true;
       if (!slot.running) {
@@ -308,9 +356,12 @@ export class AccountReconciliationCoordinator {
    *   requestedAgain = false
    *   взять ожидающих (+ перенесённых после конфликта или коррекции)
    *   проход со scope = объединение scope ожидающих
+   *   verified, но версия уже не текущая     → это конфликт версий
    *   конфликт версий и предел не исчерпан   → перенести ожидающих, requestedAgain = true
-   *   коррекция и предел проверок не исчерпан → перенести ожидающих, requestedAgain = true
-   *   иначе → health, отдать исход ожидающим (с appliedCorrections цепочки)
+   *   коррекция                              → DEGRADED (VERIFICATION_PENDING) сразу;
+   *     предел проверок не исчерпан          → перенести ожидающих, requestedAgain = true
+   *   иначе → health, отдать исход ожидающим (с appliedCorrections цепочки —
+   *           и в Ok, и в отказе)
    * ```
    *
    * Проверка условия цикла и `running = false` выполняются одним синхронным
@@ -351,20 +402,21 @@ export class AccountReconciliationCoordinator {
         const scope = mergeScopes(waiters.map((waiter) => waiter.scope));
 
         this._health.recordAttempt(venueId, accountId, trigger, this._now());
-        let result: AccountReconciliationPassResult;
+        let result: Awaited<ReturnType<AccountReconciliationCoordinatorOptions['reconciler']['reconcile']>>;
         try {
           result = await this._options.reconciler.reconcile(venueId, accountId, scope);
         } catch (error) {
           // Дефект reconciler'а, а не отказ сверки: ожидающие обязаны узнать о
-          // нём, а не зависнуть навсегда.
+          // нём, а не зависнуть навсегда, а health — не остаться READY.
+          this._health.recordFailure(venueId, accountId, reconcilerDefect(error), this._now());
           for (const waiter of [...waiters, ...slot.waiting]) waiter.reject(error);
           slot.waiting = [];
           slot.requestedAgain = false;
           return;
         }
 
+        let failure: AccountReconciliationError;
         if (result.ok) {
-          conflicts = 0;
           const pass = result.value;
           if (pass.event !== undefined) applied.push(pass.event);
           if ('handlerFailure' in pass) {
@@ -373,38 +425,57 @@ export class AccountReconciliationCoordinator {
             handlerFailures.push(pass.handlerFailure);
             this._health.recordHandlerFailure(venueId, accountId, pass.handlerFailure, this._now());
           }
-          if (pass.outcome === 'CORRECTION_APPLIED' || pass.outcome === 'PARTIALLY_CORRECTED') {
-            if (verifications < this._maxVerifications) {
-              // Коррекция применена, но ничего не подтвердила: те же
-              // ожидающие получают исход свежего проверочного прохода.
-              verifications += 1;
-              carried = waiters;
-              slot.requestedAgain = true;
-              continue;
+          // Проверка версии и запись READY — один синхронный участок: между
+          // ними живое событие вклиниться не может.
+          const stale = this._staleVerification(venueId, accountId, pass);
+          if (stale === undefined) {
+            conflicts = 0;
+            if (isCorrection(pass)) {
+              // Коррекция записана, но ничего не подтвердила: прежний READY
+              // относится к версии, которой больше нет, — снимаем его сразу, а
+              // не после исчерпания проверочных проходов.
+              this._health.recordIncomplete(
+                venueId,
+                accountId,
+                'VERIFICATION_PENDING',
+                deferralReasonsOf(pass),
+                this._now(),
+              );
+              if (verifications < this._maxVerifications) {
+                // Те же ожидающие получают исход свежего проверочного прохода.
+                verifications += 1;
+                carried = waiters;
+                slot.requestedAgain = true;
+                continue;
+              }
+            } else {
+              this._recordPass(venueId, accountId, pass);
             }
-            this._health.recordIncomplete(
-              venueId,
-              accountId,
-              'VERIFICATION_PENDING',
-              deferralReasonsOf(pass),
-              this._now(),
-            );
-          } else {
-            this._recordPass(venueId, accountId, pass);
+            settle(waiters, {
+              ok: true,
+              value: {
+                ...pass,
+                appliedCorrections: Object.freeze([...applied]),
+                ...(handlerFailures.length === 0 ? {} : { handlerFailures: Object.freeze([...handlerFailures]) }),
+              },
+            });
+            endChain();
+            continue;
           }
-          settle(
-            waiters,
-            Ok({
-              ...pass,
-              appliedCorrections: Object.freeze([...applied]),
-              ...(handlerFailures.length === 0 ? {} : { handlerFailures: Object.freeze([...handlerFailures]) }),
-            }),
-          );
-          endChain();
-          continue;
+          failure = stale;
+        } else {
+          failure = result.error;
         }
 
-        const failure = result.error;
+        const failed = (): AccountReconciliationRequestResult => ({
+          ok: false,
+          error: failure,
+          // Отказ не отменяет уже записанных коррекций: состояние изменилось,
+          // и вызывающий обязан это знать.
+          appliedCorrections: Object.freeze([...applied]),
+          ...(handlerFailures.length === 0 ? {} : { handlerFailures: Object.freeze([...handlerFailures]) }),
+        });
+
         if (failure instanceof AccountReconciliationVersionConflictError) {
           conflicts += 1;
           if (conflicts < this._maxConflicts) {
@@ -418,19 +489,53 @@ export class AccountReconciliationCoordinator {
           // READY снимается — актуальная версия не подтверждена.
           conflicts = 0;
           this._health.recordConflictsExhausted(venueId, accountId, this._now());
-          settle(waiters, result);
+          settle(waiters, failed());
           endChain();
           continue;
         }
 
         conflicts = 0;
         this._health.recordFailure(venueId, accountId, failure, this._now());
-        settle(waiters, result);
+        settle(waiters, failed());
         endChain();
       }
     } finally {
       slot.running = false;
     }
+  }
+
+  /**
+   * Проверяет, что подтверждённая проходом версия всё ещё текущая.
+   *
+   * @param venueId - Площадка аккаунта
+   * @param accountId - Аккаунт
+   * @param pass - Успешный проход
+   * @returns `undefined`, если проход не `verified` или его версия текущая;
+   *   иначе — конфликт версий (или `ACCOUNT_NOT_INITIALIZED`, если аккаунта
+   *   в состоянии нет)
+   *
+   * @remarks
+   * Reconciler проверил версию перед возвратом, но между возвратом и этим
+   * местом — асинхронная граница. Вызывается в одном синхронном участке с
+   * записью `READY`.
+   */
+  private _staleVerification(
+    venueId: VenueId,
+    accountId: AccountId,
+    pass: AccountReconciliationPass,
+  ): AccountReconciliationError | undefined {
+    if (!pass.verified) return undefined;
+    const current = this._options.accountState.getAccount(venueId, accountId);
+    if (current === undefined) {
+      return new AccountReconciliationValidationError(
+        'ACCOUNT_NOT_INITIALIZED',
+        venueId,
+        accountId,
+        'account disappeared from the private account state before the verification was recorded',
+      );
+    }
+    if (current.version === pass.accountVersion) return undefined;
+    return new AccountReconciliationVersionConflictError(venueId, accountId, pass.accountVersion, current.version);
   }
 
   /**
@@ -442,19 +547,28 @@ export class AccountReconciliationCoordinator {
    *
    * @remarks
    * `READY` — только проход, который сам подтвердил согласованность
-   * (`verified`). NO_OP без полного покрытия и DEFERRED — `DEGRADED`.
+   * (`verified`), с его версией и покрытием; актуальность версии проверена
+   * перед вызовом ({@link _staleVerification}). NO_OP без полного покрытия и
+   * DEFERRED — `DEGRADED`: позиции вне scope — `INCOMPLETE_SCOPE`, активы
+   * живых SELL вне scope — `UNVERIFIED_ASSETS`.
    */
   private _recordPass(venueId: VenueId, accountId: AccountId, pass: AccountReconciliationPass): void {
     const now = this._now();
     if (pass.verified) {
-      this._health.recordSuccess(venueId, accountId, now);
+      this._health.recordSuccess(
+        venueId,
+        accountId,
+        { accountVersion: pass.accountVersion, ...(pass.scope === undefined ? {} : { scope: pass.scope }) },
+        now,
+      );
       return;
     }
     if (pass.outcome === 'DEFERRED') {
       this._health.recordIncomplete(venueId, accountId, 'DEFERRED', deferralReasonsOf(pass), now);
       return;
     }
-    this._health.recordIncomplete(venueId, accountId, 'UNVERIFIED_ASSETS', deferralReasonsOf(pass), now);
+    const reason = (pass.uncoveredPositions?.length ?? 0) > 0 ? 'INCOMPLETE_SCOPE' : 'UNVERIFIED_ASSETS';
+    this._health.recordIncomplete(venueId, accountId, reason, deferralReasonsOf(pass), now);
   }
 
   /**
@@ -465,6 +579,40 @@ export class AccountReconciliationCoordinator {
   private _now(): Timestamp {
     return TimestampService.now(this._options.clock);
   }
+}
+
+/**
+ * Проход, записавший коррекцию.
+ *
+ * @param pass - Проход
+ * @returns `true` для `CORRECTION_APPLIED` и `PARTIALLY_CORRECTED`
+ */
+function isCorrection(pass: AccountReconciliationPass): pass is AccountReconciliationCorrectionPass {
+  return pass.outcome === 'CORRECTION_APPLIED' || pass.outcome === 'PARTIALLY_CORRECTED';
+}
+
+/**
+ * Отказ для health, когда reconciler бросил исключение вместо `Err`.
+ *
+ * @param error - Брошенное значение
+ * @returns Отказ `RECONCILER_DEFECT` с текстом исключения
+ */
+function reconcilerDefect(error: unknown): { readonly failureCode: 'RECONCILER_DEFECT'; readonly message: string } {
+  const detail = error instanceof Error ? error.message : String(error);
+  return { failureCode: 'RECONCILER_DEFECT', message: `Account reconciler threw instead of returning Err: ${detail}` };
+}
+
+/**
+ * Неизменяемая копия scope запроса.
+ *
+ * @param scope - Scope, переданный вызывающим
+ * @returns Замороженная копия массивов
+ */
+function freezeScope(scope: AccountVenueStateScope): AccountVenueStateScope {
+  return Object.freeze({
+    marketIds: Object.freeze([...scope.marketIds]),
+    assets: Object.freeze([...scope.assets]),
+  });
 }
 
 /**
@@ -513,6 +661,6 @@ function mergeScopes(scopes: readonly AccountVenueStateScope[]): AccountVenueSta
  * @param waiters - Обслуженные запросы
  * @param result - Исход прохода
  */
-function settle(waiters: readonly Waiter[], result: AccountReconciliationPassResult): void {
+function settle(waiters: readonly Waiter[], result: AccountReconciliationRequestResult): void {
   for (const waiter of waiters) waiter.resolve(result);
 }

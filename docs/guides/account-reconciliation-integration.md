@@ -51,10 +51,25 @@ critical-обработчик того же события, шина вернё�
 ### Старый путь не удаляется
 
 Прежний reconciler переименован в `TransitionalAccountReconciler` и помечен
-`DELETE AFTER MIGRATION`; его источник, фикстуры и тесты на месте. Один
-координатор обслуживает ровно один reconciler, поэтому один аккаунт никогда
-не сверяется обоими путями одновременно, а runtime-fallback со старого пути
-на новый нет.
+`DELETE AFTER MIGRATION`; его источник, фикстуры и тесты на месте. Координатор
+привязан к одному reconciler-у, runtime-fallback со старого пути на новый нет.
+Single-flight координатора работает внутри экземпляра, поэтому composition
+root обязан не создавать два координатора для одного аккаунта: иначе они
+сверяли бы его параллельно, каждый со своим health.
+
+### Готовность — это подтверждённая версия, а не вычисленный план
+
+`READY` значит «площадка подтвердила состояние аккаунта на версии N с
+покрытием S», и это должно быть правдой в момент, когда потребитель health
+его читает. Отсюда три правила:
+
+- коррекция снимает `READY` сразу — до проверочного прохода, который может
+  секундами ждать площадку;
+- координатор сверяет подтверждённую версию с текущей непосредственно перед
+  записью `READY`: между возвратом прохода и записью health есть асинхронная
+  граница, и живое событие может успеть поднять версию;
+- проверка ограниченного scope не выдаётся за проверку всего аккаунта:
+  локальная позиция вне scope не подтверждена.
 
 ## Шаги прохода
 
@@ -87,7 +102,8 @@ sequenceDiagram
    ходим.
 2. `captureAccountSnapshot` — версия, портфель, заявки и исполнения одним
    синхронным участком до первого `await`.
-3. `getAccountState(scope)` — scope из запроса, заморожен на проход.
+3. `getAccountState(scope)` — scope из запроса, заморожен на проход
+   (координатор копирует его ещё при постановке запроса в очередь).
 4. `matchAccountState` → `ordersToLookUp`. Отказ matcher-а —
    `AUTHORITATIVE_STATE_REJECTED` с исходной ошибкой в `originalError`.
 5. `getOrderState` только по `ordersToLookUp`, без повторов. Ответ обязан
@@ -97,18 +113,29 @@ sequenceDiagram
 6. `planAccountCorrection({ local, venue, scope, resolvedOrders,
    collateralDecimals })` — `collateralDecimals` приходит из зависимостей.
 7. Исход:
-   - `CORRECTION` → `publishConfirmed()` → исход проектора;
+   - `CORRECTION` → `publishConfirmed()` → исход проектора; `accountVersion`
+     — версия, которую он записал;
    - `NO_OP` / `DEFERRED` → проверка, что версия аккаунта всё ещё версия
-     снимка, иначе `VersionConflict`.
+     снимка, иначе `VersionConflict`; `accountVersion` — версия снимка.
+8. Покрытие: инструменты локальных позиций, которых scope не адресует, —
+   `uncoveredPositions`. `NO_OP` `verified`, только если нет ни их, ни
+   `unverifiedAssets` (активы живых SELL вне scope), ни неразрешённых заявок.
+
+Исход — discriminated union по `outcome`: `CORRECTION_APPLIED` с
+`verified: true` или `NO_OP` с `event` не компилируются.
 
 | исход проектора | ответ шины | исход прохода |
 | --- | --- | --- |
 | `APPLIED` / `UNCHANGED` | `Ok` | `CORRECTION_APPLIED` / `PARTIALLY_CORRECTED` |
-| `APPLIED` / `UNCHANGED` | `Err` | то же + `handlerFailure` (запись — факт, повтора нет) |
+| `APPLIED` / `UNCHANGED` | `Err` | то же + `handlerFailure` (`APPLIED`: запись — факт; `UNCHANGED`: мутации не было; повтора нет в обоих случаях) |
 | `REJECTED` (конфликт версий) | `Err` | `VersionConflict` → свежий проход |
 | `REJECTED` (иное) | `Err` | `CORRECTION_REJECTED` |
-| нет исхода | `Ok` | `CORRECTION_NOT_APPLIED` → `UNHEALTHY` |
+| нет исхода | `Ok` | `AccountReconciliationCorrectionNotAppliedError` (`CORRECTION_NOT_APPLIED`) → `UNHEALTHY` |
 | нет исхода | `Err` | `PUBLISH_FAILED` |
+
+Исход первой обработки события окончательный: повторная доставка того же
+`messageId` коррекцию второй раз не применяет и `APPLIED` на `REJECTED` не
+перезаписывает.
 
 ## Координатор
 
@@ -118,20 +145,29 @@ request(A, scope2) ─┐
 request(A, scope3) ─┴► проход 2 (scope2 ∪ scope3 ∪ scope перенесённых)
 
 CORRECTION_APPLIED / PARTIALLY_CORRECTED
+    → СРАЗУ DEGRADED (VERIFICATION_PENDING)
     → проверочный проход (≤ maxVerificationPasses, по умолчанию 3)
-    → предел исчерпан: DEGRADED (VERIFICATION_PENDING)
+    → предел исчерпан: остаётся DEGRADED (VERIFICATION_PENDING)
+verified NO_OP
+    → версия всё ещё текущая? да → READY (verifiedAccountVersion, verifiedScope)
+                               нет → как VersionConflict
 VersionConflict
     → полностью свежий проход (≤ maxConsecutiveVersionConflicts, по умолчанию 3)
     → предел исчерпан: READY → DEGRADED (VERSION_CONFLICTS_EXHAUSTED)
 DEFERRED
     → итог сразу, без немедленного повтора (нет busy loop)
+reconciler бросил
+    → UNHEALTHY (RECONCILER_DEFECT), promise ожидающих отвергнут
 ```
 
 - Scope прохода — объединение scope всех ожидающих; оно пересчитывается для
   каждого прохода цепочки, поэтому присоединившийся запрос свой scope не
-  теряет.
+  теряет. Scope запроса копируется в момент `request()`.
 - Итог `request()` — исход последнего прохода цепочки;
-  `appliedCorrections` и `handlerFailures` — за всю цепочку.
+  `appliedCorrections` и `handlerFailures` — за всю цепочку. Отказ цепочки
+  тоже несёт `appliedCorrections` (всегда, пусть пустой): коррекция могла
+  быть записана до того, как проверочный проход не прочитал площадку.
+- Один координатор на аккаунт — гарантия composition root.
 - Повтор того же неподтверждённого расхождения его не подтверждает:
   multi-pass confirmation — следующий этап.
 
@@ -140,12 +176,15 @@ DEFERRED
 | статус | когда |
 | --- | --- |
 | `INITIALIZING` | подтверждающей сверки ещё не было |
-| `READY` | verified `NO_OP`: совпало на актуальной версии, нет `unverifiedAssets` и неразрешённых заявок |
-| `DEGRADED` | `DEFERRED`, `UNVERIFIED_ASSETS`, `VERIFICATION_PENDING`, `VERSION_CONFLICTS_EXHAUSTED` (`incompleteReason`, `deferralReasons`) |
-| `UNHEALTHY` | технический отказ: источник, вход, состояние, шина, `CORRECTION_NOT_APPLIED` |
+| `READY` | verified `NO_OP` на версии, текущей в момент записи: нет `unverifiedAssets`, позиций вне scope и неразрешённых заявок; пишет `verifiedAccountVersion` и `verifiedScope` |
+| `DEGRADED` | `VERIFICATION_PENDING` (сразу после коррекции), `DEFERRED`, `INCOMPLETE_SCOPE`, `UNVERIFIED_ASSETS`, `VERSION_CONFLICTS_EXHAUSTED` (`incompleteReason`, `deferralReasons`) |
+| `UNHEALTHY` | технический отказ: источник, вход, состояние, шина, `CORRECTION_NOT_APPLIED`; дефект reconciler-а — `RECONCILER_DEFECT` |
 
-`lastSuccessAt` двигает только `READY`; неполная сверка ставит
-`lastIncompleteAt`. Отказ соседнего обработчика после записи коррекции
+`lastSuccessAt`, `verifiedAccountVersion` и `verifiedScope` двигает только
+`READY` (вне его это история последней подтверждающей сверки); неполная
+сверка ставит `lastIncompleteAt`. Живые мутации после `READY` его не снимают:
+сравнивать текущую версию с `verifiedAccountVersion` — политика будущего
+RiskGuard. Отказ соседнего обработчика после записи коррекции
 пишется отдельно (`lastHandlerFailureAt` / `lastHandlerFailureReason`) и
 статус не меняет. Health аккаунтов независим.
 
@@ -170,14 +209,21 @@ const reconciler = AccountReconciler.create({
   metadata,                        // MessageMetadataGenerator рантайма
   collateralDecimals: 6,           // pUSD: on-chain decimals() = 6
 });
-const coordinator = AccountReconciliationCoordinator.create({ reconciler, clock });
+// ОДИН координатор на аккаунт.
+const coordinator = AccountReconciliationCoordinator.create({
+  reconciler,
+  accountState: projector.state(), // проверка версии перед READY
+  clock,
+});
 
 const result = await coordinator.request(venueId, accountId, 'RECONNECT', {
   marketIds: [marketId],
   assets: [upAsset, downAsset],
 });
 if (result.ok && result.value.verified) {
-  // состояние подтверждено площадкой на актуальной версии
+  // состояние подтверждено площадкой на result.value.accountVersion
+} else if (!result.ok && result.appliedCorrections.length > 0) {
+  // проверка не удалась, но коррекции уже записаны
 }
 coordinator.health().get(venueId, accountId).status; // READY | DEGRADED | UNHEALTHY | INITIALIZING
 ```
@@ -199,6 +245,15 @@ matcher, план; fake только площадка и часы.
 устойчивое расхождение       → DEFERRED, без мутации, без READY, без повторов
 ```
 
+`__tests__/readiness.test.ts` — готовность по health:
+
+```text
+READY → коррекция            → DEGRADED, пока проверочный проход ждёт REST → READY
+verified v1, мутация → v2    → не READY по v1, свежий проход → READY (v2)
+позиция вне scope            → NO_OP, но DEGRADED (INCOMPLETE_SCOPE)
+коррекция, затем отказ       → Err с appliedCorrections, состояние изменено
+```
+
 ## Ограничения
 
 - Устойчивое неподтверждённое расхождение остаётся `DEFERRED` до
@@ -208,3 +263,9 @@ matcher, план; fake только площадка и часы.
 - Runtime сверку ещё не подключает (STARTUP / PERIODIC / RECONNECT).
 - Проверка неразрешённых заявок в `verified` — защитная: план при
   неразрешённой заявке всегда `DEFERRED`.
+- Scope не расширяется автоматически: позиции вне scope дают
+  `INCOMPLETE_SCOPE`, а не авто-запрос (динамический scope — будущий шаг).
+- «Один координатор на аккаунт» не проверяется в runtime: это гарантия
+  composition root.
+- Transitional-путь подтверждает снимок по ответу шины (legacy), а не по
+  исходу проектора — до своего удаления.

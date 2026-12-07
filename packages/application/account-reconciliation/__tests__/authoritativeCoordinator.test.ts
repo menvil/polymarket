@@ -28,6 +28,7 @@ import {
   UP,
   VENUE,
   fill,
+  instrumentOf,
   localOrder,
   portfolio,
   venue,
@@ -190,6 +191,7 @@ describe('19/24. свежие проходы', () => {
     const reconcile = runtime.reconciler.reconcile.bind(runtime.reconciler);
     const coordinator = AccountReconciliationCoordinator.create({
       clock: runtime.clock,
+      accountState: runtime.view,
       reconciler: {
         reconcile: (venueId, accountId, scope) => {
           versions.push(runtime.view.getAccount(venueId, accountId)?.version ?? -1);
@@ -246,7 +248,7 @@ describe('health', () => {
     expect(healthOf(runtime).status).toBe('READY');
   });
 
-  it('29. активы живых SELL вне scope учитываются: без них READY нет, со scope, который их покрывает, — есть', async () => {
+  it('29. актив живой SELL и позиция вне scope учитываются: без них READY нет, со scope, который их покрывает, — есть', async () => {
     const holding = portfolio({ available: '100', positions: [{ asset: OTHER, quantity: '10', reserved: '5' }] });
     const runtime = buildVenueRuntime();
     await runtime.initializeAccount(ACCOUNT, holding);
@@ -263,7 +265,10 @@ describe('health', () => {
     const narrow = await runtime.coordinator.request(VENUE, ACCOUNT, 'STARTUP', SCOPE);
     expect(summary(narrow)).toEqual({ outcome: 'NO_OP', verified: false, applied: 0 });
     expect(narrow.ok && narrow.value.plan?.comparison.unverifiedAssets).toEqual([OTHER]);
-    expect(healthOf(runtime)).toMatchObject({ status: 'DEGRADED', incompleteReason: 'UNVERIFIED_ASSETS' });
+    // Под SELL лежат токены: позиция OTHER тоже вне scope — это и есть
+    // неполное покрытие, а не подтверждение аккаунта.
+    expect(narrow.ok && narrow.value.uncoveredPositions?.map(String)).toEqual([String(instrumentOf(OTHER))]);
+    expect(healthOf(runtime)).toMatchObject({ status: 'DEGRADED', incompleteReason: 'INCOMPLETE_SCOPE' });
 
     const wide = await runtime.coordinator.request(VENUE, ACCOUNT, 'MANUAL', WIDE_SCOPE);
     expect(summary(wide)).toEqual({ outcome: 'NO_OP', verified: true, applied: 0 });
@@ -340,7 +345,7 @@ describe('health', () => {
     const version = runtime.view.getAccount(VENUE, ACCOUNT)?.version;
     const result = await runtime.coordinator.request(VENUE, ACCOUNT, 'RECONNECT', SCOPE);
     expect(result.ok).toBe(false);
-    expect(healthOf(runtime)).toMatchObject({ status: 'UNHEALTHY', failureCode: 'VALIDATION_FAILED' });
+    expect(healthOf(runtime)).toMatchObject({ status: 'UNHEALTHY', failureCode: 'CORRECTION_NOT_APPLIED' });
     expect(runtime.view.getAccount(VENUE, ACCOUNT)?.version).toBe(version);
   });
 
@@ -383,7 +388,9 @@ describe('параллельность и жизненный цикл', () => {
   it('36. разные аккаунты сверяются одновременно', async () => {
     const runtime = await cashAccount();
     const second = walletAccount(SECOND_WALLET);
-    await runtime.initializeAccount(second, walletPortfolio({ accountId: second }));
+    // Тот же collateral, что у площадки (pUSD): иначе B отвергнет matcher, и
+    // тест проверял бы отказ, а не параллельную сверку.
+    await runtime.initializeAccount(second, portfolio({ accountId: second, available: '100' }));
     runtime.source.account(ACCOUNT).setState(CLEAN);
     runtime.source.account(second).setState(UNEXPLAINED);
     const holdA = runtime.source.holdNext('getAccountState', ACCOUNT);
@@ -394,7 +401,11 @@ describe('параллельность и жизненный цикл', () => {
     expect(runtime.source.peakConcurrency('getAccountState')).toBe(2);
     holdA.release();
     holdB.release();
-    await Promise.all([requestA, requestB]);
+    const [resultA, resultB] = await Promise.all([requestA, requestB]);
+    expect(summary(resultA)).toEqual({ outcome: 'NO_OP', verified: true, applied: 0 });
+    expect(summary(resultB)).toEqual({ outcome: 'DEFERRED', verified: false, applied: 0 });
+    expect(healthOf(runtime, ACCOUNT).status).toBe('READY');
+    expect(healthOf(runtime, second)).toMatchObject({ status: 'DEGRADED', incompleteReason: 'DEFERRED' });
   });
 
   it('37. запросы, объединённые в один проход, не теряют scope; повтор после конфликта сохраняет scope перенесённых', async () => {
@@ -445,6 +456,7 @@ describe('параллельность и жизненный цикл', () => {
     let explode = true;
     const coordinator = AccountReconciliationCoordinator.create({
       clock: runtime.clock,
+      accountState: runtime.view,
       reconciler: {
         reconcile: (venueId, accountId, scope) => {
           if (explode) {

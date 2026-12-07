@@ -170,8 +170,9 @@ Default (`options` отсутствуют или `{ critical: false }`):
 `Ok` здесь значит «critical-обработчики этого события отработали без
 отказа», а не «состояние записано»: если нужный обработчик не подписан
 (остановлен), шина всё равно вернёт `Ok`. Потребитель, которому важна
-запись, спрашивает её у самого обработчика — так сверка читает
-`AccountStateProjector.correctionResult(messageId)`.
+запись, спрашивает её у самого обработчика — так сверка читает исход
+через порт `AccountCorrectionResultView.correctionResult(messageId)` из
+`@polymarket/account-state` (его реализует проектор состояния).
 
 ```text
 активен drain / в очереди backlog → дождаться (MessageBus.drain())

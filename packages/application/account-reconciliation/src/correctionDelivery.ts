@@ -1,17 +1,21 @@
 /**
- * Общие шаги прохода сверки: защищённое чтение источника и подтверждённая
- * публикация коррекции.
+ * Общие шаги прохода сверки: защищённое чтение источника и доставка
+ * коррекции.
  *
  * @remarks
- * Оба reconciler-а — целевой {@link AccountReconciler} и transitional
- * {@link TransitionalAccountReconciler} — читают источник и публикуют
- * `TRADING_ACCOUNT_RECONCILED` одинаково. Логика вынесена сюда без изменений,
- * чтобы гарантии доставки не разошлись между двумя путями, пока transitional-
- * путь не удалён.
+ * Чтение источника у обоих reconciler-ов — целевого {@link AccountReconciler}
+ * и transitional {@link TransitionalAccountReconciler} — общее. Доставка
+ * коррекции у них РАЗНАЯ:
  *
  * ```text
- * guardSourceRead     адаптер бросил вместо Err → SourceError (fail closed)
- * publishCorrection   publishConfirmed → исход ИМЕННО этого события
+ * guardSourceRead              оба пути: адаптер бросил вместо Err →
+ *                              SourceError (fail closed)
+ * deliverProjectedCorrection   целевой путь: publishConfirmed, затем исход
+ *                              ПРОЕКТОРА по messageId решает, записана ли
+ *                              коррекция; ответ шины — только про обработку
+ * publishCorrection            TRANSITIONAL: publishConfirmed → исход шины
+ *                              для ИМЕННО этого события (legacy-подтверждение
+ *                              уровня шины; проектор не спрашивается)
  * ```
  */
 import type { TradingAccountReconciledEvent } from '@polymarket/application-events';
@@ -26,6 +30,7 @@ import type { AccountId, OrderId, VenueId } from '@polymarket/ids';
 import type { MessageMetadataGenerator } from '@polymarket/messages';
 import { Err, Ok, type Result } from '@polymarket/result';
 import {
+  AccountReconciliationCorrectionNotAppliedError,
   AccountReconciliationPublishError,
   AccountReconciliationSourceError,
   AccountReconciliationValidationError,
@@ -210,7 +215,7 @@ export interface ProjectedCorrection {
  * проектор: APPLIED / UNCHANGED        → Ok; отказ шины (другой critical-
  *                                        обработчик того же события) — в
  *                                        handlerFailure, запись остаётся
- * проектор: нет исхода, шина Ok        → Err(CORRECTION_NOT_APPLIED) —
+ * проектор: нет исхода, шина Ok        → Err(CorrectionNotApplied) —
  *                                        проектор остановлен или не подписан
  * проектор: нет исхода, шина Err       → Err(PUBLISH_FAILED) — событие не
  *                                        обработано (чужой backlog, overflow)
@@ -272,14 +277,7 @@ export async function deliverProjectedCorrection(
     return Ok({ event, application, ...(busFailed ? { handlerFailure: busFailure } : {}) });
   }
   if (!busFailed) {
-    return Err(
-      new AccountReconciliationValidationError(
-        'CORRECTION_NOT_APPLIED',
-        venueId,
-        accountId,
-        'event bus confirmed the correction, but AccountStateProjector recorded no result for it',
-      ),
-    );
+    return Err(new AccountReconciliationCorrectionNotAppliedError(venueId, accountId, String(event.metadata.messageId)));
   }
   return Err(new AccountReconciliationPublishError(venueId, accountId, busFailure));
 }

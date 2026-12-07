@@ -20,8 +20,9 @@
  * (см. `AuthoritativeAccountState.ts`).
  *
  * Production-реализация — `PolymarketAccountVenueStateSource` в
- * `@polymarket/polymarket-v2/account`. Порт вызывает `AccountReconciler`
- * (целевой проход сверки); runtime его ещё не подключает. Старая сверка
+ * `@polymarket/polymarket-v2/account`. Этот порт вызывает
+ * `AccountReconciler` (целевой проход сверки); сам `AccountReconciler`
+ * runtime ещё не подключает. Старая сверка
  * (`TransitionalAccountReconciler`) работает через
  * `IAccountReconciliationSource` без изменений до удаления.
  *

@@ -13,6 +13,7 @@ import { AccountReconciliationVersionConflictError } from '@polymarket/account-s
 import { CriticalHandlerError } from '@polymarket/errors/event-bus';
 import { asPositionId, type PositionId } from '@polymarket/ids';
 import {
+  AccountReconciliationCorrectionNotAppliedError,
   AccountReconciliationSourceError,
   AccountReconciliationValidationError,
   AccountStateMatchError,
@@ -343,7 +344,9 @@ describe('INT-01: применена ли коррекция — решает п
     const before = versionOf(runtime);
 
     const pass = await runtime.reconciler.reconcile(VENUE, ACCOUNT, SCOPE);
-    expect(!pass.ok && (pass.error as AccountReconciliationValidationError).reason).toBe('CORRECTION_NOT_APPLIED');
+    const error = !pass.ok ? pass.error : undefined;
+    expect(error).toBeInstanceOf(AccountReconciliationCorrectionNotAppliedError);
+    expect((error as AccountReconciliationCorrectionNotAppliedError).failureCode).toBe('CORRECTION_NOT_APPLIED');
     // Шина событие обработала (наблюдатель его видел), состояние — нет.
     expect(runtime.reconciledEvents).toHaveLength(1);
     expect(versionOf(runtime)).toBe(before);

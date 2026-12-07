@@ -57,7 +57,9 @@
  * Свой исход каждой коррекции проектор запоминает по `messageId`
  * ({@link AccountStateProjector.correctionResult}): подтверждение шины
  * говорит, что обработчики отработали, а не что запись сделал именно
- * проектор. Сверка решает «применена ли коррекция» по этому исходу.
+ * проектор. Сверка решает «применена ли коррекция» по этому исходу. Исход
+ * первой обработки окончательный: повторная доставка того же события его не
+ * перезаписывает и коррекцию второй раз не применяет.
  *
  * ### Что на самом деле означает `critical: true`
  *
@@ -402,8 +404,17 @@ export class AccountStateProjector implements AccountCorrectionResultView {
    *
    * Коррекция, ничего не изменившая, проходит без ошибки и без изменения
    * версий.
+   *
+   * Повторная доставка события с уже известным `messageId` — та же
+   * коррекция, а не новая: она не применяется второй раз, не бросает и не
+   * перезаписывает исход первой обработки. Иначе повтор уже записанной
+   * коррекции упёрся бы в CAS (версия ушла вперёд) и заменил `APPLIED` на
+   * `REJECTED` — проектор сообщил бы, что записанная коррекция отвергнута.
+   * Исход, вытесненный из памяти (см. `MAX_REMEMBERED_CORRECTION_RESULTS`),
+   * уже не защищает: такой повтор отвергнет CAS.
    */
   private _onAccountReconciled(event: TradingAccountReconciledEvent): void {
+    if (this._correctionResults.has(String(event.metadata.messageId))) return;
     const { venueId, accountId } = event.payload;
     const before = this._state.getAccount(venueId, accountId)?.version;
     const applied = this._state.reconcileAccount(event.payload, event.metadata.createdAt);

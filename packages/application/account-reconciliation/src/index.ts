@@ -47,8 +47,10 @@
  * {@link TransitionalAccountReconciler} и {@link IAccountReconciliationSource}
  * — прежняя сверка через готовый локальный снимок источника. Сохранены вместе
  * с тестами до runtime checkpoint целевого пути. Координатор работает с
- * одним reconciler-ом, который выбирает composition root: два пути сверки
- * одного аккаунта одновременно не работают, fallback между ними нет.
+ * одним reconciler-ом, который выбирает composition root; fallback между
+ * путями нет. Single-flight координатора — внутри одного экземпляра, поэтому
+ * composition root обязан держать ОДИН координатор на аккаунт: второй
+ * координатор того же аккаунта сверял бы его параллельно с первым.
  *
  * ### Чего нет
  *
@@ -67,7 +69,11 @@
  *   metadata,
  *   collateralDecimals: 6,        // pUSD: on-chain decimals() = 6
  * });
- * const coordinator = AccountReconciliationCoordinator.create({ reconciler, clock });
+ * const coordinator = AccountReconciliationCoordinator.create({
+ *   reconciler,
+ *   accountState: projector.state(),  // актуальность версии перед READY
+ *   clock,
+ * });
  *
  * await coordinator.request(venueId, accountId, 'STARTUP', { marketIds: [market], assets: [up, down] });
  * coordinator.health().get(venueId, accountId).status; // → 'READY' | 'DEGRADED' | …
@@ -97,9 +103,15 @@ export {
   type TransitionalAccountReconcilerDependencies,
 } from './TransitionalAccountReconciler.js';
 export type {
+  AccountReconciliationCorrectionPass,
+  AccountReconciliationDeferredPass,
+  AccountReconciliationNoOpPass,
   AccountReconciliationOutcome,
   AccountReconciliationPass,
   AccountReconciliationPassResult,
+  AccountReconciliationRequestFailure,
+  AccountReconciliationRequestResult,
+  AccountReconciliationSnapshotPass,
 } from './reconciliationPass.js';
 export {
   AccountReconciliationCoordinator,
@@ -109,6 +121,7 @@ export {
 } from './AccountReconciliationCoordinator.js';
 export type {
   AccountReconciliationHealth,
+  AccountReconciliationHealthFailure,
   AccountReconciliationHealthStatus,
   AccountReconciliationHealthView,
   AccountReconciliationIncompleteReason,
@@ -152,6 +165,7 @@ export {
   type AccountStateMatchErrorReason,
 } from './errors.js';
 export {
+  AccountReconciliationCorrectionNotAppliedError,
   AccountReconciliationPublishError,
   AccountReconciliationSourceError,
   AccountReconciliationUnresolvedOrderError,

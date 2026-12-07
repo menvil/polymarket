@@ -49,6 +49,9 @@ export const MAX_REMEMBERED_CORRECTION_RESULTS = 1_024;
  * REJECTED   состояние отвергло коррекцию (CAS-конфликт или валидация);
  *            ни одного изменения
  * ```
+ *
+ * Исход первой обработки события окончательный: повторная доставка того же
+ * `messageId` его не перезаписывает и коррекцию второй раз не применяет.
  */
 export type AccountCorrectionApplication =
   | { readonly status: 'APPLIED'; readonly accountVersion: number }

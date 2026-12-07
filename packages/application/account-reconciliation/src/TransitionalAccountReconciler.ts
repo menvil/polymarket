@@ -119,10 +119,16 @@ export interface TransitionalAccountReconcilerDependencies {
  *
  * @remarks
  * Успех — `SNAPSHOT_APPLIED`: ИМЕННО опубликованное событие прошло critical-
- * обработчики и состояние приняло снимок, применив его одной мутацией либо
- * признав no-op. Различать эти случаи старой сверке не нужно: полный снимок
- * источника и есть истина, поэтому проход `verified`. Гарантию даёт
- * `IEventBus.publishConfirmed()`, а не обычный `publish()`.
+ * обработчики шины без отказа. Различать «применил» и «no-op» старой сверке
+ * не нужно: полный снимок источника и есть истина, поэтому проход
+ * `verified`. Это legacy-подтверждение УРОВНЯ ШИНЫ
+ * (`IEventBus.publishConfirmed()`), а не исход проектора: если проектор
+ * остановлен или не подписан, шина тоже вернёт `Ok`. Целевой
+ * `AccountReconciler` решает по исходу самого проектора; transitional-путь
+ * эту семантику сохраняет без изменений до удаления.
+ *
+ * `accountVersion` исхода — версия аккаунта сразу после подтверждения шины;
+ * координатор ещё раз сверяет её с текущей перед `READY`.
  *
  * Не планирует проходы, не повторяет их и не ведёт health — этим владеет
  * {@link AccountReconciliationCoordinator}.
@@ -237,7 +243,10 @@ export class TransitionalAccountReconciler {
       revertedFills: [],
     });
     if (!delivered.ok) return delivered;
-    return Ok({ outcome: 'SNAPSHOT_APPLIED', verified: true, event: delivered.value });
+    // Legacy: версия сразу после подтверждения шины, а не исход проектора.
+    // Если её уже нет к записи health, координатор сочтёт это конфликтом.
+    const accountVersion = this._deps.accountState.getAccount(venueId, accountId)?.version ?? expectedAccountVersion;
+    return Ok({ outcome: 'SNAPSHOT_APPLIED', verified: true, accountVersion, event: delivered.value });
   }
 
   /**
