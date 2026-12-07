@@ -326,6 +326,52 @@ describe('lifecycle-тайминги окружения: неверное зна
     process.env['COLLECTOR_SETTLEMENT_GRACE_MS'] = '0';
     expect(loadConfig().settlementGraceMs).toBe(0);
   });
+
+  it.each(KEYS)('%s из одних пробелов → отказ, а не молчаливый 0', (key) => {
+    // `Number('   ')` — это 0: settlement grace молча выключился бы.
+    process.env[key] = '   ';
+    expect(() => loadConfig()).toThrow(key);
+  });
+});
+
+describe('toDataCollectorConfig — программные длительности проверяются так же', () => {
+  const INVALID_DURATIONS: Array<[string, Partial<CollectorConfig>]> = [
+    ['settlementGraceMs', { settlementGraceMs: -1 }],
+    ['settlementGraceMs', { settlementGraceMs: Infinity }],
+    ['enrichmentRetryMs', { enrichmentRetryMs: -5 }],
+    ['enrichmentRetryMs', { enrichmentRetryMs: 0 }],
+    ['enrichmentMaxWaitMs', { enrichmentMaxWaitMs: Infinity }],
+    ['enrichmentMaxWaitMs', { enrichmentMaxWaitMs: 2.5 }],
+  ];
+
+  it.each(INVALID_DURATIONS)('%s = невалидное значение → отказ сборки рантайма', (field, overrides) => {
+    // Программный вызывающий иначе собрал бы рантайм с бесконечным бюджетом
+    // ожидания или с отрицательной каденцией Gamma-опроса.
+    expect(() => toDataCollectorConfig(baseConfig(overrides))).toThrow(field);
+  });
+
+  it('settlementGraceMs = 0 допустим и программно', () => {
+    expect(toDataCollectorConfig(baseConfig({ settlementGraceMs: 0 })).collection.settlementGraceMs).toBe(0);
+  });
+});
+
+describe('окно CEX-партиции', () => {
+  it.each([0, -1, Infinity, Number.NaN, 1e-9, 24 * 60 + 1, 1e9])(
+    'cexWindowMinutes = %p → отказ: окно в 1 мс или цикл таймера границы',
+    (cexWindowMinutes) => {
+      // Recorder молча поднимает нулевое окно до 1 мс, а `Infinity` даёт `NaN`
+      // в расчёте границы — таймер Node крутился бы с шагом 1 мс.
+      expect(() => toDataCollectorConfig(baseConfig({ cexWindowMinutes }))).toThrow('cexWindowMinutes');
+    },
+  );
+
+  it.each([5, 0.5, 60, 24 * 60])('cexWindowMinutes = %p принимается', (cexWindowMinutes) => {
+    expect(toDataCollectorConfig(baseConfig({ cexWindowMinutes })).cex.windowMinutes).toBe(cexWindowMinutes);
+  });
+
+  it('не задано → окно не передаётся (дефолт recorder-а)', () => {
+    expect(toDataCollectorConfig(baseConfig({ cexWindowMinutes: undefined })).cex.windowMinutes).toBeUndefined();
+  });
 });
 
 describe('COLLECTOR_SHUTDOWN_DEADLINE_MS', () => {

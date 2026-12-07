@@ -188,9 +188,10 @@ export function loadConfig(): CollectorConfig {
    *
    * @param name - Имя переменной окружения
    * @param options - `allowZero` — допустим ли ноль (выключенное ожидание)
-   * @returns Длительность либо `undefined`, если переменная не задана
-   * @throws {Error} Если значение нечисловое, нефинитное либо вне допустимого
-   *   диапазона
+   * @returns Длительность либо `undefined`, если переменная не задана (или
+   *   пустая строка)
+   * @throws {Error} Если значение нечисловое, нефинитное, вне допустимого
+   *   диапазона либо состоит из одних пробелов (`Number()` прочитал бы его как 0)
    *
    * @remarks
    * Отдельно от {@link optionalNumberOrUndefined} потому, что для тайминга
@@ -217,7 +218,9 @@ export function loadConfig(): CollectorConfig {
     const val = process.env[name];
     if (!val) return undefined;
     const n = Number(val);
-    if (!isTimerDelayMs(n, options)) {
+    // `Number('   ')` — это 0: строка из пробелов прошла бы как «ожидание
+    // выключено». Пустая строка — «не задано», пробелы — опечатка.
+    if (val.trim() === '' || !isTimerDelayMs(n, options)) {
       throw new Error(
         `Env var ${name} must be a finite number of milliseconds ` +
           `(integer ${options.allowZero ? '>= 0' : '> 0'} and <= ${String(MAX_TIMER_DELAY_MS)}), got: ${val}`,

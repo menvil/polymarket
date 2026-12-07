@@ -51,10 +51,19 @@ describe('createDataCollector — время metadata', () => {
     const { metadataGenerator } = compose({ nowEpochNanoseconds: () => paperNs });
     const metadata = metadataGenerator.nextRoot();
     expect(metadata.createdAt.toNumber()).toBe(PAPER_MS);
+    // Миллисекунды совпадают и у `clock`; доказывает источник только
+    // субмиллисекундная часть, которой у `clock` нет.
+    expect(metadata.microsecondOfMillisecond).toBe(123);
+    expect(metadata.nanosecondOfMicrosecond).toBe(456);
   });
 
   it('по умолчанию — live-источник (production без изменений)', () => {
     const { metadataGenerator } = compose();
-    expect(metadataGenerator.nextRoot().createdAt.toNumber()).toBeGreaterThan(Date.parse('2026-01-01T00:00:00.000Z'));
+    const before = Date.now();
+    const createdAtMs = metadataGenerator.nextRoot().createdAt.toNumber();
+    // Живое время, а не застывшие часы 2020 года: сверка с `Date.now()`, а не
+    // с календарной датой, чтобы тест не зависел от даты прогона.
+    expect(createdAtMs).toBeGreaterThanOrEqual(before - 1_000);
+    expect(createdAtMs).toBeLessThanOrEqual(Date.now() + 1_000);
   });
 });

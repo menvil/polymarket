@@ -306,7 +306,7 @@ CexPolicy → CexSubscriptionController → CexSource → ExternalMessageBus
 таймаут не наступает никогда и рынок не архивируется вовсе — обе опечатки
 выглядели бы как работающая конфигурация.
 | `control.acquireLimit` | `DATA_COLLECTION_MAX_MARKETS` | `10` | сколько первых кандидатов плана приобретать за тик |
-| `control.tickMs` | `COLLECTOR_CONTROL_TICK_MS` | `5000` | каденция каждого из трёх независимых control-циклов (границу датасета НЕ определяет) |
+| `control.tickMs` | `COLLECTOR_CONTROL_TICK_MS` | `5000` | каденция каждого активного независимого control-цикла (CEX-цикл есть, только если настроены биржи; границу датасета НЕ определяет) |
 
 ## Диагностика
 

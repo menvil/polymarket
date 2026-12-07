@@ -289,8 +289,11 @@ export function isTimerDelayMs(value: number, options: { readonly allowZero: boo
  *
  * @param name - Имя поля для текста ошибки
  * @param value - Задержка (мс)
+ * @param options - `allowZero` — допустим ли ноль («без ожидания»);
+ *   по умолчанию нет
  * @returns То же значение
  * @throws {Error} Если значение не целое число в `[1, MAX_TIMER_DELAY_MS]`
+ *   (с `allowZero` — в `[0, MAX_TIMER_DELAY_MS]`)
  *
  * @remarks
  * Программный ввод проверяется так же строго, как переменные окружения:
@@ -299,12 +302,64 @@ export function isTimerDelayMs(value: number, options: { readonly allowZero: boo
  * @example
  * ```typescript
  * requireTimerDelayMs('control.tickMs', 5_000); // 5000
+ * requireTimerDelayMs('settlementGraceMs', 0, { allowZero: true }); // 0
  * ```
  */
-export function requireTimerDelayMs(name: string, value: number): number {
-  if (!isTimerDelayMs(value, { allowZero: false })) {
+export function requireTimerDelayMs(
+  name: string,
+  value: number,
+  options: { readonly allowZero: boolean } = { allowZero: false },
+): number {
+  if (!isTimerDelayMs(value, options)) {
     throw new Error(
-      `${name} must be an integer number of milliseconds in 1..${String(MAX_TIMER_DELAY_MS)}, got: ${String(value)}`,
+      `${name} must be an integer number of milliseconds in ${options.allowZero ? '0' : '1'}..` +
+        `${String(MAX_TIMER_DELAY_MS)}, got: ${String(value)}`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Наибольшее окно CEX-партиции (минуты): сутки.
+ *
+ * @remarks
+ * Таймер границы ждёт до целого окна плюс grace. Окно больше предела таймера
+ * Node (~24.8 суток) он молча превращает в 1 мс, а `Infinity` даёт `NaN` в
+ * расчёте границы — тот же цикл с шагом 1 мс. Сутки далеко от этого предела и
+ * больше любой осмысленной партиции.
+ */
+export const MAX_CEX_WINDOW_MINUTES = 24 * 60;
+
+/**
+ * Проверяет размер окна CEX-партиции из конфигурации.
+ *
+ * @param value - Размер окна (минуты, допускается дробное)
+ * @returns То же значение
+ * @throws {Error} Если значение нефинитное, не больше нуля, округляется до
+ *   окна короче 1 мс либо больше {@link MAX_CEX_WINDOW_MINUTES}
+ *
+ * @remarks
+ * `CexWindowRecorder` берёт `Math.round(minutes * 60_000)` мс и молча
+ * поднимает ноль до 1 мс. Поэтому `CEX_WINDOW_MINUTES=0` (или строка из
+ * пробелов, которую `Number()` читает как 0) давала бы окно в 1 мс — файл на
+ * каждую миллисекунду, а `Infinity` — цикл таймера границы.
+ *
+ * @example
+ * ```typescript
+ * requireCexWindowMinutes(5);   // 5
+ * requireCexWindowMinutes(0.5); // 0.5 — окно 30 с
+ * ```
+ */
+export function requireCexWindowMinutes(value: number): number {
+  if (
+    !Number.isFinite(value) ||
+    value <= 0 ||
+    Math.round(value * 60_000) < 1 ||
+    value > MAX_CEX_WINDOW_MINUTES
+  ) {
+    throw new Error(
+      `cexWindowMinutes must be a finite number of minutes, at least 1 ms and at most ` +
+        `${String(MAX_CEX_WINDOW_MINUTES)}, got: ${String(value)}`,
     );
   }
   return value;
@@ -664,8 +719,10 @@ function toPolymarketPolicy(config: CollectorConfig): PolymarketPolicy {
  *
  * @param config - Загруженная из окружения `CollectorConfig`
  * @returns Конфигурация рантайма, готовая для `createDataCollector`
- * @throws {Error} Если policy-конфигурация невалидна либо задержка таймера
- *   (тик, бюджет остановки, сброс буферов) не целое число в `1..2^31−1`
+ * @throws {Error} Если policy-конфигурация невалидна, задержка таймера
+ *   (тик, бюджет остановки, сброс буферов, длительности lifecycle и
+ *   финализатора) не целое число в `1..2^31−1` (settlement grace — в
+ *   `0..2^31−1`) либо окно CEX-партиции вне `(0, 1440]` минут
  *
  * @remarks
  * Fail-fast: невалидная owner policy (в т.ч. `cex-config.json`) не даёт
@@ -710,19 +767,34 @@ export function toDataCollectorConfig(config: CollectorConfig): DataCollectorCon
           ? DEFAULT_SHUTDOWN_DEADLINE_MS
           : requireTimerDelayMs('shutdownDeadlineMs', config.shutdownDeadlineMs),
     },
+    // Длительности lifecycle и финализатора проверяются и здесь, а не только
+    // в `loadConfig()`: программный вызывающий иначе собрал бы рантайм с
+    // бесконечным бюджетом ожидания или отрицательной каденцией Gamma-опроса.
     collection: {
-      settlementGraceMs: config.settlementGraceMs ?? DEFAULT_SETTLEMENT_GRACE_MS,
+      settlementGraceMs: requireTimerDelayMs(
+        'settlementGraceMs',
+        config.settlementGraceMs ?? DEFAULT_SETTLEMENT_GRACE_MS,
+        { allowZero: true },
+      ),
     },
     finalization: {
-      enrichmentRetryMs: config.enrichmentRetryMs ?? DEFAULT_ENRICHMENT_RETRY_MS,
-      enrichmentMaxWaitMs: config.enrichmentMaxWaitMs ?? DEFAULT_ENRICHMENT_MAX_WAIT_MS,
+      enrichmentRetryMs: requireTimerDelayMs(
+        'enrichmentRetryMs',
+        config.enrichmentRetryMs ?? DEFAULT_ENRICHMENT_RETRY_MS,
+      ),
+      enrichmentMaxWaitMs: requireTimerDelayMs(
+        'enrichmentMaxWaitMs',
+        config.enrichmentMaxWaitMs ?? DEFAULT_ENRICHMENT_MAX_WAIT_MS,
+      ),
     },
     cex: {
       exchanges: config.cexConfig === null ? [] : parseCexExchangeConfigs(config.cexConfig),
       bufferSize: config.cexBufferSize,
       flushIntervalMs: requireTimerDelayMs('cexFlushIntervalMs', config.cexFlushIntervalMs),
       compression: config.compression,
-      ...(config.cexWindowMinutes !== undefined ? { windowMinutes: config.cexWindowMinutes } : {}),
+      ...(config.cexWindowMinutes !== undefined
+        ? { windowMinutes: requireCexWindowMinutes(config.cexWindowMinutes) }
+        : {}),
     },
   };
 }
