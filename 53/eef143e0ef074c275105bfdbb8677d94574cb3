@@ -1,0 +1,99 @@
+docs/guides/account-state-matcher.md
+  s_229ddb4e5aa529::t_39de1ee7dc99cc 358-362
+packages/application/account-reconciliation/src/TransitionalAccountReconciler.ts
+  s_229ddb4e5aa529::t_f58aaf217d323f 1-316
+packages/application/account-reconciliation/src/IAccountVenueStateSource.ts
+  s_229ddb4e5aa529::t_dc4a35016f8ebc 9-10,12-14,23-26
+packages/application/account-reconciliation/__tests__/publish.test.ts
+  s_229ddb4e5aa529::t_48990b3a884ee8 16,58
+docs/guides/account-venue-state.md
+  s_229ddb4e5aa529::t_39de1ee7dc99cc 14-15,23-25
+docs/guides/polymarket-clob-balance-semantics.md
+  s_229ddb4e5aa529::t_39de1ee7dc99cc 410
+packages/application/account-state/src/correctionResults.ts
+  s_229ddb4e5aa529::t_92b96765d86d93 1-79
+packages/application/account-reconciliation/__tests__/authoritativeCoordinator.test.ts
+  s_229ddb4e5aa529::t_5b3b5e7fe88f80 1-12,14-145,147-162,206-289,291-294,296-318,320-510,545-585
+  s_229ddb4e5aa529::t_23c34f9bc7fc57 13,146,163-205,290,511-515,537-538,542-544
+  s_229ddb4e5aa529::t_30d978a26a1e9e 295,319
+  s_229ddb4e5aa529::t_0d418201e06427 516-518,520,523-533,539
+  s_229ddb4e5aa529::t_2dcab07ec49f82 519,521-522,534-536,540-541
+packages/application/account-state/__tests__/correctionResults.test.ts
+  s_229ddb4e5aa529::t_daa9059e159589 1-9,11-77,79,81-101
+  s_229ddb4e5aa529::t_477088a76d7057 10,78,80
+packages/application/account-reconciliation/__tests__/helpers/venueRuntime.ts
+  s_229ddb4e5aa529::t_ded43ebd101a90 27-28,70,89
+  s_229ddb4e5aa529::t_c434f19c9a050c 1-26,29-69,71-88,90-111
+packages/application/account-reconciliation/src/IAccountReconciliationSource.ts
+  s_229ddb4e5aa529::t_dc4a35016f8ebc 4-5,7
+  s_229ddb4e5aa529::t_3935feee220c6a 6
+packages/application/events/README.md
+  s_229ddb4e5aa529::t_ffb291c251dcc5 243-245
+packages/application/account-state/src/AccountStateProjector.ts
+  s_229ddb4e5aa529::t_213bc3d3365d34 57-61,84,87-91,125,127-128,267-283,407-408,410-435
+packages/application/account-reconciliation/src/reconciliationPass.ts
+  s_229ddb4e5aa529::t_6580ec53c6b16f 1-77,89-95
+  s_229ddb4e5aa529::t_dd01cba5221b76 78-88
+packages/application/account-reconciliation/src/AccountReconciliationCoordinator.ts
+  s_229ddb4e5aa529::t_e8a96d941eade5 334,338,370-375,395-402
+  s_229ddb4e5aa529::t_34de719a514372 102,476
+  s_229ddb4e5aa529::t_b2f941ba75c2b1 40-88,96,98-99,104-105,110,123-132,135-141,151-156,163-164,191-192,199,204,210,212-213,225-228,247-251,256,269,277,287,309-313,330-333,335-337,339,351,356,368-369,376-394,403,417-418,420,422,429,436-459,470-475,477-507
+packages/application/account-reconciliation/README.md
+  s_229ddb4e5aa529::t_697ab5cedc0758 1107
+  s_229ddb4e5aa529::t_4fe19afd9d00dc 9-17,19-20,24-35,39,41-44,47,66-70,247-248,263-271,665,667,677-678,692,694,793-794,865-907,914,952-978,987-991,1015-1016,1020-1052,1065-1070,1073-1077,1080-1084,1087,1102,1105,1111-1116,1118,1123-1132,1151-1153,1155-1156,1160,1162,1168-1170,1181-1187
+packages/application/event-bus/README.md
+  s_229ddb4e5aa529::t_ffb291c251dcc5 170-175
+packages/application/account-state/src/index.ts
+  s_229ddb4e5aa529::t_213bc3d3365d34 110-113
+docs/guides/account-reconciliation-integration.md
+  s_229ddb4e5aa529::t_94fddfe206ac9f 1-210
+packages/application/account-reconciliation/src/health.ts
+  s_229ddb4e5aa529::t_27fea82eb98ff2 44-47
+  s_229ddb4e5aa529::t_c5785363592379 279,341-367
+  s_229ddb4e5aa529::t_e8a96d941eade5 120-131,255-278
+  s_229ddb4e5aa529::t_7cfec9ff11350c 21-30,33-43,54,60-82,92-95,112,114-119,209,216-254,280-298,316,324-340
+packages/application/account-reconciliation/src/errors.ts
+  s_229ddb4e5aa529::t_0318785ea3664f 214-219,224,226,359-362
+  s_229ddb4e5aa529::t_4116e2fe99d187 210-213,225
+packages/application/account-reconciliation/__tests__/authoritativePass.test.ts
+  s_229ddb4e5aa529::t_d6b6e781b100d6 1-237,241-245,248-252,265-364,366-372
+  s_229ddb4e5aa529::t_664bf94fb1c261 238-240,246-247,253-264,365
+packages/application/account-reconciliation/src/correctionDelivery.ts
+  s_229ddb4e5aa529::t_33a0e34c67bc7b 1-17,23-169,285
+  s_229ddb4e5aa529::t_4116e2fe99d187 18-22,170-284
+packages/application/account-reconciliation/__tests__/helpers/FakeAccountVenueStateSource.ts
+  s_229ddb4e5aa529::t_3b5450a4feda3e 1-282
+packages/application/account-reconciliation/src/AccountReconciler.ts
+  s_229ddb4e5aa529::t_0d5df9911252a0 381
+  s_229ddb4e5aa529::t_dd01cba5221b76 21,25,27-34,63,76,125,128-130,132,160,183-185,213-215,223-225,369,371,374,377
+  s_229ddb4e5aa529::t_697ab5cedc0758 107-109,161
+  s_229ddb4e5aa529::t_3901145a98993e 2-3,7-9,11,13,15,17,19-20,22,36,38-42,44,46-50,52,54-58,62,65,71-75,80,82-98,101,105-106,112-113,118-119,133,135-136,139-144,152-155,159,162-165,175-176,178-179,189-193,202-204,207-208,211-212,216-222,226-228,233,239,241-243,245-248,250-251,253-256,258-266,268-270,274,278-279,282-285,287-292,294,297-306,310-312,315,321,324,326-327,331,337,341,343,347-348,350-354,357-358,360-364,366,368,370,372-373,375-376,378-380,382,385-387,389,393-402,407-420,424-436,438-441,443,446-454
+docs/guides/account-correction-plan.md
+  s_229ddb4e5aa529::t_39de1ee7dc99cc 610,667-674
+packages/application/account-reconciliation/src/index.ts
+  s_229ddb4e5aa529::t_697ab5cedc0758 66,68
+  s_229ddb4e5aa529::t_cc1c30fd3b39a1 5-6,9-18,23-24,32-33,35-37,42-43,45-51,63,72-73
+  s_229ddb4e5aa529::t_34de719a514372 92,95-103,107,114
+packages/application/account-reconciliation/__tests__/helpers/runtime.ts
+  s_229ddb4e5aa529::t_029babfd1df16f 2-3,6-8,10-11,31,44,71
+packages/application/account-state/docs/account-state.md
+  s_229ddb4e5aa529::t_ffb291c251dcc5 591-594,599,603-604,606-608,612,614-616,620-624,944
+packages/application/account-state/README.md
+  s_229ddb4e5aa529::t_39de1ee7dc99cc 175-177,200-224,382-384
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "53eef143e0ef074c275105bfdbb8677d94574cb3",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
