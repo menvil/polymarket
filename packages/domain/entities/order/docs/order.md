@@ -292,14 +292,16 @@ VWAP = (currentSize × currentAvg + newSize × newPrice) / (currentSize + newSiz
 5. **Fill overflow** — fillSize > remainingSize → ошибка
 6. **Terminal lock** — команды над терминальными статусами → ошибка
 7. **Rehydrate consistency** — filledSize > size, PENDING+fills, FILLED без
-   завершения, PARTIALLY_FILLED с завершением → ошибка
+   завершения, PARTIALLY_FILLED без fills или с `filledSize = size` → ошибка
+   (пылевой остаток у `PARTIALLY_FILLED` допустим, даже когда `isFull()` истинен)
 8. **Одна завершённость** — `applyFill()` и `rehydrate()` решают «FILLED ли
    заявка» одним `isFull()`, поэтому любое состояние, созданное командами,
    переживает round-trip `toSnapshot()` → `OrderDeserializer.fromSnapshot()`.
    `PARTIALLY_FILLED` `rehydrate()` проверяет мягче: положительный fill и
-   положительный остаток, в том числе меньше порога пыли. Такую заявку площадка
-   держит `LIVE`, и импорт должен её принять, хотя `applyFill()` сам бы её не
-   создал (на нём она стала бы `FILLED`)
+   положительный остаток, в том числе меньше порога пыли. Площадка может
+   сообщать такую заявку как `LIVE` (на живых данных не проверено), и импорт
+   должен её принять, хотя `applyFill()` сам бы её не создал (на нём она стала
+   бы `FILLED`)
 
 ## Завершённость (FILLED) и порог пыли
 
@@ -346,8 +348,9 @@ OrderDeserializer.fromSnapshot(filled.value.toSnapshot()); // Ok, status 'FILLED
 
 `PARTIALLY_FILLED` проверяется не через `isFull()`, а по положительному fill и
 положительному остатку: остаток меньше порога пыли допустим. Заявка размером
-10.005 с `filledSize` 10 восстанавливается как `PARTIALLY_FILLED` — площадка
-держит такую заявку `LIVE`, и импорт не должен откладываться на каждом проходе.
+10.005 с `filledSize` 10 восстанавливается как `PARTIALLY_FILLED`: площадка может
+сообщать такую заявку как `LIVE` (на живых данных не проверено), и импорт не
+должен откладываться на каждом проходе.
 
 ## Тестовое покрытие
 

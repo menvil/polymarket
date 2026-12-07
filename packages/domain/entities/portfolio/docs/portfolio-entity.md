@@ -309,12 +309,11 @@ reservedTokens(id)      →  хранимая часть
 **Жизненный цикл SELL ордера (симметрия с BUY):**
 
 ```
-BUY  order cancelled: releaseReservation(USDC)   → balance.reserved -= notional
-
 BUY  order placed:    reserveForOrder(notional)  → деньги available → reserved
 BUY  fill received:   applyFill(fill, { positionId, reservedNotional })
                                                  → reserved −reservedNotional → available,
                                                    available −(номинал по цене сделки + комиссия)
+BUY  order cancelled: releaseReservation(notional) → reserved → available
 SELL order placed:    reserveTokens(id, qty)     → токены available → reserved
 SELL fill received:   applyFill(fill, { positionId })
                                                  → reserved −size, available +(номинал−комиссия)
