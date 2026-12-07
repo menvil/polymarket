@@ -1,0 +1,33 @@
+packages/foundation/message-bus/README.md
+  s_229ddb4e5aa529::t_e7bdd5b3211de3 241-245
+packages/foundation/message-bus/__tests__/MessageBus.observer.test.ts
+  s_229ddb4e5aa529::t_29bedc64e536ee 80,99-149
+packages/foundation/message-bus/src/MessageBus.ts
+  s_229ddb4e5aa529::t_e7bdd5b3211de3 450-454,468-470,481,484-490,494-495,498-505
+packages/infrastructure/polymarket-semantic-adapter/src/OrderbookReconstructionState.ts
+  s_229ddb4e5aa529::t_e7bdd5b3211de3 254-259,523-524,776-787
+packages/infrastructure/polymarket-semantic-adapter/docs/semantic-adapter.md
+  s_229ddb4e5aa529::t_e7bdd5b3211de3 389-390,395
+packages/infrastructure/polymarket-semantic-adapter/__tests__/OrderbookReconstructionState.test.ts
+  s_229ddb4e5aa529::t_5934fb7e5bc104 471
+  s_229ddb4e5aa529::t_29bedc64e536ee 466-470,472-485
+packages/infrastructure/cex-v2/__tests__/CexSource.closeFromHandler.test.ts
+  s_229ddb4e5aa529::t_29bedc64e536ee 53-55
+  s_229ddb4e5aa529::t_8eb1086aaf6fd0 18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "190cbef06373b234f1a6198f2004d04c5504b39b",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
