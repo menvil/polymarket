@@ -172,8 +172,9 @@ CONFIRMED ↔ FAILED               два исхода одной сделки  
 
 Портфель коррекции — локальный портфель, к которому план применил
 подтверждённые изменения доменными операциями (`Portfolio.applyFill`,
-`Portfolio.revertFill`, резервы). Переходный `AccountReconciler` пока
-публикует то же событие со снимком старого источника.
+`Portfolio.revertFill`, резервы); публикует его `AccountReconciler`.
+Переходный `TransitionalAccountReconciler` публикует то же событие со
+снимком старого источника.
 
 Два правила, которых нет у живых событий:
 
@@ -195,6 +196,31 @@ batch      весь снимок валидируется целиком → О�
 Коррекция, ничего не изменившая, — не мутация: версии и `lastMutationAt` не
 трогаются. Venue-ось исполнения (`venueStatus`, `venueStatusAt`) коррекция не
 стирает и не придумывает.
+
+### Исход коррекции — по `messageId`, от самого проектора
+
+`IEventBus.publishConfirmed()` подтверждает, что ШИНА обработала событие, а
+не что проектор его записал: остановленный проектор даёт шине `Ok` без
+записи, а упавший соседний critical-обработчик того же события — `Err`
+после записи. Поэтому `AccountStateProjector` реализует
+`AccountCorrectionResultView` и запоминает свой исход каждой коррекции:
+
+```text
+correctionResult(messageId)
+  { status: 'APPLIED',   accountVersion }   коррекция записана, версия +1
+  { status: 'UNCHANGED', accountVersion }   совпала с состоянием (no-op)
+  { status: 'REJECTED',  error }            отвергнута (CAS, идентичность, …)
+  undefined                                 проектор событие не обрабатывал
+                                            (остановлен) или исход вытеснен
+```
+
+Исход определяется по версии аккаунта до и после `reconcileAccount()`: она
+меняется ровно на один commit либо не меняется вовсе. Хранятся последние
+`MAX_REMEMBERED_CORRECTION_RESULTS` (1024) исходов — сверка читает свой сразу
+после `publishConfirmed()`, так что предел с запасом покрывает параллельные
+коррекции разных аккаунтов. В состояние аккаунта исходы не входят: это
+ответ проектора публикующей стороне, а не факт об аккаунте, и replay его не
+восстанавливает.
 
 **FIFO-провенанс.** При `TRADING_ACCOUNT_FILL_APPLIED` запись исполнения
 получает `positionBefore` — позицию инструмента из текущего портфеля до
@@ -353,9 +379,9 @@ IEventBus → AccountStateProjector
 ```
 
 **Reconciliation path** (authoritative REST) — контракт, адаптер источника,
-matcher и план коррекции уже есть (`@polymarket/account-reconciliation`,
-`@polymarket/polymarket-v2/account`); впереди проход сверки в координаторе и
-runtime wiring:
+matcher, план коррекции и проход сверки в координаторе уже есть
+(`@polymarket/account-reconciliation`, `@polymarket/polymarket-v2/account`);
+впереди runtime wiring:
 
 ```text
 authoritative REST

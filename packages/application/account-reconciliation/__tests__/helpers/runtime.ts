@@ -1,9 +1,14 @@
 /**
- * Сборка тестового рантайма сверки.
+ * Сборка тестового рантайма TRANSITIONAL-сверки (старый порт
+ * `IAccountReconciliationSource`).
  *
  * @remarks
+ * Рантайм целевой сверки через `IAccountVenueStateSource` — `venueRuntime.ts`.
+ * Этот сохранён ради регрессионных тестов старого пути до его удаления.
+ *
  * Всё НАСТОЯЩЕЕ, кроме источника: шина `EventBus`, `AccountStateProjector` с
- * critical-подписками, `AccountReconciler`, `AccountReconciliationCoordinator`.
+ * critical-подписками, `TransitionalAccountReconciler`,
+ * `AccountReconciliationCoordinator`.
  * Подмена шины или проектора заглушкой доказала бы работу заглушки, а не
  * контракта «reconciler → IEventBus → projector → AccountHotState».
  *
@@ -22,8 +27,8 @@ import type { Order } from '@polymarket/order';
 import type { Portfolio } from '@polymarket/portfolio';
 import { PaperClock } from '@polymarket/time';
 import {
-  AccountReconciler,
   AccountReconciliationCoordinator,
+  TransitionalAccountReconciler,
 } from '../../src/index.js';
 import { FakeAccountReconciliationSource } from './FakeAccountReconciliationSource.js';
 import { VENUE, portfolio, silentLogger } from './fixtures.js';
@@ -36,7 +41,7 @@ export interface ReconciliationRuntime {
   readonly clock: PaperClock;
   readonly metadata: MessageMetadataGenerator;
   readonly source: FakeAccountReconciliationSource;
-  readonly reconciler: AccountReconciler;
+  readonly reconciler: TransitionalAccountReconciler;
   readonly coordinator: AccountReconciliationCoordinator;
   /** Все `TRADING_ACCOUNT_RECONCILED`, дошедшие до шины, по порядку */
   readonly reconciledEvents: TradingAccountReconciledEvent[];
@@ -63,7 +68,7 @@ export function buildRuntime(
   projector.start();
   const metadata = new MessageMetadataGenerator({ clock });
   const source = new FakeAccountReconciliationSource();
-  const reconciler = AccountReconciler.create({
+  const reconciler = TransitionalAccountReconciler.create({
     source,
     eventBus: bus,
     accountState: projector.state(),

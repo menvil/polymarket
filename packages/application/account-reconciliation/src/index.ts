@@ -2,22 +2,26 @@
  * `@polymarket/account-reconciliation` — authoritative-сверка торгового аккаунта.
  *
  * @remarks
- * Получает authoritative-состояние аккаунта от внешнего источника, сравнивает
- * его с локальным `AccountHotState` и при расхождении корректирует локальное
- * состояние через ТУ ЖЕ canonical-шину:
+ * Сравнивает локальный `AccountHotState` с фактами площадки и при
+ * расхождении корректирует локальное состояние через ТУ ЖЕ canonical-шину:
  *
  * ```text
- * authoritative account source      IAccountReconciliationSource
- *         ↓
- * AccountReconciler                 один проход: снимок + expectedAccountVersion
- *         ↓
- * TRADING_ACCOUNT_RECONCILED
- *         ↓
- * IEventBus
+ * coordinator.request(venueId, accountId, trigger, scope)
+ *         ↓  single-flight на аккаунт, coalescing, объединение scope
+ * AccountReconciler                 один проход:
+ *   captureAccountSnapshot          ДО первого await
+ *   IAccountVenueStateSource        getAccountState(scope)
+ *   matchAccountState               → ordersToLookUp
+ *   getOrderState × N               только ordersToLookUp
+ *   planAccountCorrection           NO_OP / CORRECTION / DEFERRED
+ *         ↓ CORRECTION
+ * TRADING_ACCOUNT_RECONCILED → IEventBus.publishConfirmed
  *         ↓
  * AccountStateProjector             единственный писатель, CAS + одна мутация
  *         ↓
  * AccountHotState
+ *         ↓
+ * координатор: свежий проверочный проход → health (READY только verified)
  * ```
  *
  * Прямых мутаций `AccountHotState`, третьей шины и отдельного reconciliation
@@ -25,29 +29,26 @@
  *
  * ### Что входит
  *
- * - {@link IAccountReconciliationSource} — узкий порт источника, только
- *   canonical `Portfolio`/`Order`/`Fill`;
- * - {@link AccountReconciler} — один проход сверки;
+ * - {@link AccountReconciler} — один проход целевой сверки через
+ *   {@link IAccountVenueStateSource};
  * - {@link AccountReconciliationCoordinator} — per-account single-flight с
- *   coalescing, свежий проход при конфликте версий, health;
- * - типизированные ошибки с `failureCode`;
- * - {@link IAccountVenueStateSource} и `Authoritative*State` — target
- *   production-граница: authoritative ТЕКУЩЕЕ состояние аккаунта на площадке
- *   в пределах текущего торгового контура (account-wide collateral и живые
- *   заявки, балансы активов scope, свежий хвост сделок). Сверка его
- *   пока НЕ вызывает: она работает через transitional
- *   `IAccountReconciliationSource`, а переход — отдельный миграционный шаг;
+ *   coalescing и объединением scope, свежий проход при конфликте версий,
+ *   ограниченные проверочные проходы после коррекции, health
+ *   (`INITIALIZING` / `READY` / `DEGRADED` / `UNHEALTHY`);
  * - {@link matchAccountState} — чистая диагностика: локальный снимок против
  *   одного прохода площадки, класс каждого расхождения;
  * - {@link planAccountCorrection} — чистый план: что из найденного matcher-ом
  *   безопасно применить одной мутацией (payload `TRADING_ACCOUNT_RECONCILED`)
- *   и что отложить с причиной.
+ *   и что отложить с причиной;
+ * - типизированные ошибки с `failureCode`.
  *
- * ```text
- * AccountStateSnapshot + AuthoritativeAccountState
- *         ↓ matchAccountState → planAccountCorrection
- * TRADING_ACCOUNT_RECONCILED → AccountStateProjector (CAS + один commit)
- * ```
+ * ### Transitional — DELETE AFTER MIGRATION
+ *
+ * {@link TransitionalAccountReconciler} и {@link IAccountReconciliationSource}
+ * — прежняя сверка через готовый локальный снимок источника. Сохранены вместе
+ * с тестами до runtime checkpoint целевого пути. Координатор работает с
+ * одним reconciler-ом, который выбирает composition root: два пути сверки
+ * одного аккаунта одновременно не работают, fallback между ними нет.
  *
  * ### Чего нет
  *
@@ -59,15 +60,17 @@
  * @example
  * ```typescript
  * const reconciler = AccountReconciler.create({
- *   source,
+ *   source,                       // IAccountVenueStateSource
  *   eventBus,
  *   accountState: projector.state(),
+ *   corrections: projector,       // исходы коррекций самого проектора
  *   metadata,
+ *   collateralDecimals: 6,        // pUSD: on-chain decimals() = 6
  * });
  * const coordinator = AccountReconciliationCoordinator.create({ reconciler, clock });
  *
- * await coordinator.request(venueId, accountId, 'STARTUP');
- * coordinator.health().get(venueId, accountId).status; // → 'READY'
+ * await coordinator.request(venueId, accountId, 'STARTUP', { marketIds: [market], assets: [up, down] });
+ * coordinator.health().get(venueId, accountId).status; // → 'READY' | 'DEGRADED' | …
  * ```
  */
 export type { IAccountReconciliationSource } from './IAccountReconciliationSource.js';
@@ -86,19 +89,29 @@ export type {
 } from './AuthoritativeAccountState.js';
 export {
   AccountReconciler,
+  EMPTY_RECONCILIATION_SCOPE,
   type AccountReconcilerDependencies,
-  type AccountReconciliationPass,
-  type AccountReconciliationPassResult,
 } from './AccountReconciler.js';
+export {
+  TransitionalAccountReconciler,
+  type TransitionalAccountReconcilerDependencies,
+} from './TransitionalAccountReconciler.js';
+export type {
+  AccountReconciliationOutcome,
+  AccountReconciliationPass,
+  AccountReconciliationPassResult,
+} from './reconciliationPass.js';
 export {
   AccountReconciliationCoordinator,
   DEFAULT_MAX_CONSECUTIVE_VERSION_CONFLICTS,
+  DEFAULT_MAX_VERIFICATION_PASSES,
   type AccountReconciliationCoordinatorOptions,
 } from './AccountReconciliationCoordinator.js';
 export type {
   AccountReconciliationHealth,
   AccountReconciliationHealthStatus,
   AccountReconciliationHealthView,
+  AccountReconciliationIncompleteReason,
 } from './health.js';
 export type { AccountReconciliationTrigger } from './trigger.js';
 export {

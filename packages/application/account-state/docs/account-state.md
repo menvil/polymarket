@@ -588,29 +588,39 @@ IEventBus → AccountStateProjector → AccountHotState.reconcileAccount()
 ```
 
 Портфель коррекции план строит доменными операциями поверх локального
-снимка — `docs/guides/account-correction-plan.md` в корне репозитория.
-Переходный `AccountReconciler` пока публикует то же событие со снимком
-старого источника (`IAccountReconciliationSource`).
+снимка — `docs/guides/account-correction-plan.md` в корне репозитория;
+публикует его `AccountReconciler`. Переходный `TransitionalAccountReconciler`
+публикует то же событие со снимком старого источника
+(`IAccountReconciliationSource`).
 
 ```mermaid
 sequenceDiagram
     participant R as AccountReconciler
-    participant S as Source
+    participant S as IAccountVenueStateSource
     participant B as IEventBus
     participant P as AccountStateProjector
     participant H as AccountHotState
-    R->>H: view: version = 100
-    R->>S: getPortfolio / getOpenOrders / getFills
+    R->>H: captureAccountSnapshot: version = 100
+    R->>S: getAccountState(scope)
     Note over H: живое событие → version 101
-    S-->>R: снимок
-    R->>B: TRADING_ACCOUNT_RECONCILED(expected = 100)
+    S-->>R: состояние площадки
+    Note over R: matcher + план → CORRECTION
+    R->>B: publishConfirmed(TRADING_ACCOUNT_RECONCILED, expected = 100)
     B->>P: critical
     P->>H: reconcileAccount
     H-->>P: Err(VersionConflict), ноль мутаций
+    Note over P: correctionResult(messageId) = REJECTED
     P-->>B: throw
-    B-->>R: Err(CriticalHandlerError → VersionConflict)
+    B-->>R: Err(CriticalHandlerError)
+    R->>P: correctionResult(messageId)
+    P-->>R: REJECTED(VersionConflict)
     Note over R: свежий проход, expected = 101
 ```
+
+Применена ли коррекция, сверка решает по исходу проектора
+(`AccountStateProjector.correctionResult(messageId)`: `APPLIED` /
+`UNCHANGED` / `REJECTED` / нет исхода), а не по ответу шины: шина
+подтверждает обработку, а не запись (см. README пакета).
 
 ### Алгоритм `reconcileAccount`
 
@@ -931,7 +941,7 @@ Strategy/Execution. Для приватного состояния цена мо
 ## Чего в этом слое нет
 
 ```text
-reconciliation      IAccountReconciliationSource, AccountReconciler, health —
+reconciliation      IAccountVenueStateSource, AccountReconciler, health —
                     отдельный пакет @polymarket/account-reconciliation; здесь
                     только приём коррекции (CAS + одна мутация)
 strategy            TradingContext, DecisionScheduler, Strategy, indicators,

@@ -1,148 +1,168 @@
 /**
- * Один проход authoritative-сверки аккаунта.
+ * Один проход authoritative-сверки аккаунта — целевой путь через
+ * `IAccountVenueStateSource`.
  *
  * @remarks
  * ```text
- * reconcile(venueId, accountId)
+ * reconcile(venueId, accountId, scope)
+ *         ↓  синхронно, ДО первого await
+ * captureAccountSnapshot          версия, портфель, заявки, исполнения
  *         ↓
- * прочитать локальный аккаунт: version → expectedAccountVersion,
- *                              локально открытые заявки
+ * source.getAccountState(scope)   факты площадки за один проход
  *         ↓
- * source.getPortfolio ┐
- * source.getOpenOrders├ параллельно; любой отказ → Err, события НЕТ
- * source.getFills     ┘
+ * matchAccountState               → ordersToLookUp (решение matcher-а)
  *         ↓
- * локально открытые, которых нет среди открытых у источника
- *         → source.getOrder(orderId) для каждой
- *           найдена   → её настоящее состояние идёт в снимок
- *           undefined → Err(UnresolvedOrder), события НЕТ
+ * source.getOrderState × N        только ordersToLookUp, каждый OrderId один раз
  *         ↓
- * TRADING_ACCOUNT_RECONCILED(expectedAccountVersion, portfolio, orders, fills)
+ * planAccountCorrection(resolvedOrders)   NO_OP / CORRECTION / DEFERRED
  *         ↓
- * IEventBus → AccountStateProjector → AccountHotState
+ * CORRECTION → publishConfirmed(TRADING_ACCOUNT_RECONCILED = plan.correction)
+ *              → AccountStateProjector → CAS + атомарный commit
+ *              → исход ПРОЕКТОРА по messageId: применена ли коррекция
+ * NO_OP / DEFERRED → проверка, что версия аккаунта всё ещё версия снимка
  * ```
  *
- * ### Почему reconciler не пишет в состояние
+ * ### Применена ли коррекция — решает проектор, а не шина
  *
- * Единственный писатель `AccountHotState` — `AccountStateProjector`. Сверка
- * получает только read-only `AccountHotStateView` и публикует canonical-
- * событие в ту же шину, что и живой контур. Третьей шины, отдельного
- * reconciliation bus и прямой мутации нет: иначе у состояния стало бы два
- * писателя, и порядок их эффектов не определялся бы ничем.
+ * `publishConfirmed()` подтверждает, что ШИНА обработала событие. Проектор
+ * остановлен — шина вернёт `Ok`, а состояние не изменится; проектор записал,
+ * а упал другой critical-обработчик того же события — шина вернёт `Err`,
+ * хотя запись уже сделана. Поэтому `CORRECTION_APPLIED` ставится только по
+ * исходу самого `AccountStateProjector` для этого события
+ * (`AccountCorrectionResultView`): нет исхода — `CORRECTION_NOT_APPLIED`;
+ * запись есть, а соседний обработчик упал — запись остаётся фактом,
+ * отказ уходит в `handlerFailure`, коррекция повторно не применяется.
  *
- * ### Почему версия читается ДО запросов
+ * ### Чего здесь нет
  *
- * Снимок строится несколькими запросами к источнику, пока живой контур
- * продолжает менять аккаунт. Запомненная версия уходит в событие как
- * `expectedAccountVersion`, и состояние применит коррекцию, только если
- * аккаунт за это время не изменился (CAS). Заранее здесь конфликт не
- * проверяется: решение принимается в одном месте — там, где версия и
- * меняется.
+ * Ни классификации расхождений, ни бухгалтерии: класс расхождения решает
+ * matcher, что и как исправлять — планировщик, применяет — проектор. Проход
+ * только связывает их и переводит исход в {@link AccountReconciliationPass}.
+ * Состояние он не пишет: единственный писатель `AccountHotState` —
+ * `AccountStateProjector`.
  *
- * ### Почему отсутствие среди открытых требует `getOrder`
+ * ### Ответы getOrderState — не openOrders
  *
- * «Заявки нет в списке открытых» не говорит, что с ней стало: отменена,
- * исполнена, отвергнута, истекла или источник временно её не вернул. Поэтому
- * её настоящее состояние спрашивается отдельно, а ответ «не знаю» не
- * интерпретируется вовсе — снимок неполон, и коррекция не публикуется.
+ * Адресный ответ получен ПОСЛЕ основного прохода — это наблюдение другого
+ * момента. Он уходит планировщику как `resolvedOrders` и объясняет судьбу
+ * заявки, но в `openOrders` не добавляется и резерв не подтверждает: для
+ * этого нужен свежий проход. `undefined` — заявка остаётся неразрешённой,
+ * статус не угадывается, и проход не может считаться полностью согласованным.
  *
- * ### Валидация — не здесь
+ * ### Актуальность исхода без события
  *
- * Владелец, инструмент, идентичность и переходы проверяет `AccountHotState`
- * при применении события. Здесь — только то, без чего снимок не собрать:
- * существование аккаунта и то, что `getOrder(X)` вернул именно `X`.
+ * CORRECTION защищён CAS проектора. NO_OP и DEFERRED ничего не публикуют,
+ * поэтому сами проверяют, что версия аккаунта после всех await осталась
+ * версией снимка. Иначе NO_OP, посчитанный по v10, выдал бы за проверенное
+ * состояние v11, которого сверка не видела, — это `VersionConflict`, и
+ * координатор делает свежий проход.
  */
-import type {
-  TradingAccountReconciledEvent,
-} from '@polymarket/application-events';
 import {
   AccountReconciliationVersionConflictError,
+  captureAccountSnapshot,
+  type AccountCorrectionResultView,
   type AccountHotStateView,
+  type AccountStateSnapshot,
 } from '@polymarket/account-state';
-import { CriticalHandlerError } from '@polymarket/errors/event-bus';
 import type { IEventBus } from '@polymarket/event-bus';
 import type { AccountId, OrderId, VenueId } from '@polymarket/ids';
 import type { MessageMetadataGenerator } from '@polymarket/messages';
-import type { Order } from '@polymarket/order';
 import { Err, Ok, type Result } from '@polymarket/result';
+import type { AccountCorrectionPlan } from './accountCorrectionPlan.js';
+import type {
+  AccountVenueStateScope,
+  AuthoritativeOrderState,
+} from './AuthoritativeAccountState.js';
+import { deliverProjectedCorrection, guardSourceRead } from './correctionDelivery.js';
 import {
-  AccountReconciliationPublishError,
-  AccountReconciliationSourceError,
-  AccountReconciliationUnresolvedOrderError,
   AccountReconciliationValidationError,
   type AccountReconciliationError,
-  type AccountReconciliationSourceOperation,
+  type AccountStateMatchError,
 } from './errors.js';
-import type { IAccountReconciliationSource } from './IAccountReconciliationSource.js';
+import type { IAccountVenueStateSource } from './IAccountVenueStateSource.js';
+import { matchAccountState } from './matchAccountState.js';
+import { planAccountCorrection } from './planAccountCorrection.js';
+import type { AccountReconciliationPassResult } from './reconciliationPass.js';
 
 /**
- * Зависимости одного reconciler'а.
+ * Пустой scope: только account-wide части — collateral и живые заявки.
+ *
+ * @remarks
+ * Запрос без scope проверяет то, что площадка сообщает на весь аккаунт, и не
+ * подтверждает ни одного outcome-актива. Если у аккаунта есть живые SELL, их
+ * активы попадут в `unverifiedAssets`, и проход не будет `verified`.
+ */
+export const EMPTY_RECONCILIATION_SCOPE: AccountVenueStateScope = Object.freeze({
+  marketIds: Object.freeze([]),
+  assets: Object.freeze([]),
+});
+
+/**
+ * Зависимости reconciler'а.
  *
  * @remarks
  * `accountState` — только view: мутирующего API у сверки нет по построению.
+ * `collateralDecimals` — знаков базовой единицы collateral площадки; его
+ * передаёт composition root из canonical-конфигурации валюты площадки
+ * (для Polymarket pUSD — 6: on-chain `decimals()` = 6, см.
+ * `polymarket-collateral.ts` в `@polymarket/fill`). Сам пакет сверки
+ * Polymarket-констант не знает.
  */
 export interface AccountReconcilerDependencies {
-  /** Authoritative-источник состояния аккаунта */
-  readonly source: IAccountReconciliationSource;
+  /** Authoritative-источник текущего состояния площадки */
+  readonly source: IAccountVenueStateSource;
   /**
    * Canonical-шина — та же, по которой идут живые события аккаунта.
    *
    * @remarks
-   * Коррекция публикуется через `publishConfirmed()`: сверка — внешняя
-   * request/response-граница, и её исход обязан относиться к её событию.
-   * Поэтому reconcile() нельзя вызывать с `await` из handler'а шины.
+   * Коррекция публикуется через `publishConfirmed()`. Поэтому reconcile()
+   * нельзя вызывать с `await` из handler'а шины.
    */
   readonly eventBus: IEventBus;
   /** Read-only проекция приватного состояния */
   readonly accountState: AccountHotStateView;
   /**
-   * Генератор canonical metadata рантайма.
+   * Исходы коррекций самого `AccountStateProjector` по `messageId`.
    *
    * @remarks
-   * `metadata.createdAt` события коррекции — момент её публикации, то есть
-   * момент применения к локальному рантайму. Часы берутся из генератора, а
-   * не из `Date.now()`.
+   * Обычно — тот же проектор, что отдаёт `accountState`
+   * (`AccountStateProjector` реализует этот порт). По нему, а не по ответу
+   * шины, решается, записана ли коррекция.
    */
+  readonly corrections: AccountCorrectionResultView;
+  /** Генератор canonical metadata рантайма (время — только его часы) */
   readonly metadata: MessageMetadataGenerator;
+  /** Знаков в базовой единице collateral площадки */
+  readonly collateralDecimals: number;
 }
 
-/** Успешный проход: коррекция опубликована и принята canonical-путём. */
-export interface AccountReconciliationPass {
-  /**
-   * Опубликованное событие коррекции.
-   *
-   * @remarks
-   * Успех означает, что ИМЕННО это событие прошло critical-обработчики и
-   * состояние приняло снимок — применив его одной мутацией либо признав
-   * no-op. Различать эти случаи сверке не нужно: оба подтверждают, что
-   * локальное состояние совпадает с источником. Гарантию даёт
-   * `IEventBus.publishConfirmed()`, а не обычный `publish()`.
-   */
-  readonly event: TradingAccountReconciledEvent;
+/** Итог адресных запросов заявок. */
+interface OrderLookup {
+  /** Доказанные площадкой состояния */
+  readonly resolved: readonly AuthoritativeOrderState[];
+  /** Заявки, состояние которых площадка доказать не смогла */
+  readonly unresolved: readonly OrderId[];
 }
-
-/** Исход одного прохода сверки. */
-export type AccountReconciliationPassResult = Result<
-  AccountReconciliationPass,
-  AccountReconciliationError
->;
 
 /**
  * Выполняет один проход authoritative-сверки аккаунта.
  *
  * @remarks
  * Не планирует проходы, не повторяет их и не ведёт health — этим владеет
- * {@link AccountReconciliationCoordinator}. Reconciler только строит снимок и
- * публикует коррекцию. Параллельный вызов для ОДНОГО аккаунта безопасен для
- * состояния (CAS отвергнет устаревший снимок), но расточителен — поэтому
- * рантайм вызывает сверку через координатор.
+ * {@link AccountReconciliationCoordinator}. Параллельный вызов для ОДНОГО
+ * аккаунта безопасен для состояния (CAS и проверка версии отвергнут
+ * устаревший снимок), но расточителен — рантайм вызывает сверку через
+ * координатор.
  *
  * @example
  * ```typescript
- * const reconciler = AccountReconciler.create({ source, eventBus, accountState, metadata });
- * const pass = await reconciler.reconcile(venueId, accountId);
- * if (!pass.ok && pass.error instanceof AccountReconciliationVersionConflictError) {
- *   // снимок устарел — нужен свежий проход, а не повтор этого
+ * const reconciler = AccountReconciler.create({
+ *   source, eventBus, accountState: projector.state(), corrections: projector, metadata,
+ *   collateralDecimals: 6, // pUSD
+ * });
+ * const pass = await reconciler.reconcile(venueId, accountId, { marketIds: [market], assets: [up, down] });
+ * if (pass.ok && pass.value.outcome === 'NO_OP' && pass.value.verified) {
+ *   // аккаунт согласован с площадкой на этой версии
  * }
  * ```
  */
@@ -152,15 +172,25 @@ export class AccountReconciler {
   /**
    * Создаёт reconciler.
    *
-   * @param deps - Источник, шина, read-only состояние и генератор metadata
+   * @param deps - Источник площадки, шина, read-only состояние, генератор
+   *   metadata и точность collateral
    * @returns Готовый reconciler
+   * @throws {RangeError} Если `collateralDecimals` не целое ≥ 0 — дефект
+   *   конфигурации, а не отказ прохода
    *
    * @example
    * ```typescript
-   * const reconciler = AccountReconciler.create({ source, eventBus, accountState, metadata });
+   * const reconciler = AccountReconciler.create({
+   *   source, eventBus, accountState: projector.state(), corrections: projector, metadata, collateralDecimals: 6,
+   * });
    * ```
    */
   public static create(deps: AccountReconcilerDependencies): AccountReconciler {
+    if (!Number.isInteger(deps.collateralDecimals) || deps.collateralDecimals < 0) {
+      throw new RangeError(
+        `collateralDecimals must be a non-negative integer, got ${String(deps.collateralDecimals)}`,
+      );
+    }
     return new AccountReconciler(deps);
   }
 
@@ -169,269 +199,257 @@ export class AccountReconciler {
    *
    * @param venueId - Площадка аккаунта
    * @param accountId - Аккаунт
-   * @returns `Ok` с опубликованным событием либо отказ прохода
+   * @param scope - Рынки и outcome-активы текущего торгового контура; задаёт
+   *   вызывающий. По умолчанию — {@link EMPTY_RECONCILIATION_SCOPE}
+   * @returns Исход прохода
    *
    * @remarks
-   * Никогда не бросает: отказ источника, исключение адаптера или шины
-   * возвращаются как `Err`. Исходы относятся к ЭТОМУ событию коррекции:
+   * Никогда не бросает: отказ источника, исключение адаптера, отказ входа,
+   * состояния или шины — `Err`.
    *
    * ```text
-   * Ok                 оно прошло critical-обработчики; состояние приняло
-   *                    коррекцию или no-op
-   * Err(VersionConflict) именно оно получило CAS-конфликт
-   * Err(Validation)    именно оно отвергнуто состоянием (CORRECTION_REJECTED)
-   *                    либо снимок не собран (аккаунт не принят, ответ getOrder
-   *                    противоречит вопросу) — тогда события нет
-   * Err(Source / UnresolvedOrder) снимок не получен — события нет
-   * Err(Publish)       событие не подтверждено: шина его не приняла либо упал
-   *                    уже стоявший backlog, и событие в очередь не попало
+   * Ok(NO_OP)                 расхождений нет, версия актуальна; verified —
+   *                           если нет unverifiedAssets и неразрешённых заявок
+   * Ok(CORRECTION_APPLIED)    проектор ЗАПИСАЛ коррекцию; не verified; отказ
+   *                           соседнего обработчика того же события — в
+   *                           handlerFailure, запись остаётся фактом
+   * Ok(PARTIALLY_CORRECTED)   то же, но часть расхождений отложена
+   * Ok(DEFERRED)              безопасно применить нечего; версия актуальна
+   * Err(VersionConflict)      снимок устарел (CAS коррекции или проверка
+   *                           версии NO_OP/DEFERRED) — нужен свежий проход
+   * Err(Validation)           аккаунт не принят; getOrderState вернул чужую
+   *                           заявку; matcher/план отвергли вход
+   *                           (AUTHORITATIVE_STATE_REJECTED); проектор отверг
+   *                           коррекцию (CORRECTION_REJECTED); шина
+   *                           подтвердила, а проектор не записал
+   *                           (CORRECTION_NOT_APPLIED)
+   * Err(Source)               чтение площадки (getAccountState или любой
+   *                           getOrderState) не удалось — коррекции нет
+   * Err(Publish)              шина не подтвердила коррекцию
    * ```
-   *
-   * Применение этого события после `Err` невозможно: `publishConfirmed()` не
-   * ставит его в очередь, если backlog упал, а в собственном drain событие
-   * обрабатывается первым.
    *
    * @example
    * ```typescript
-   * const pass = await reconciler.reconcile(venueId, accountId);
+   * const pass = await reconciler.reconcile(venueId, accountId, scope);
    * ```
    */
   public async reconcile(
     venueId: VenueId,
     accountId: AccountId,
+    scope: AccountVenueStateScope = EMPTY_RECONCILIATION_SCOPE,
   ): Promise<AccountReconciliationPassResult> {
-    // Версия и локально открытые заявки читаются ОДНИМ синхронным участком:
-    // между ними не может вклиниться живое событие, и оба значения описывают
-    // одно и то же состояние аккаунта.
+    // Снимок — одним синхронным участком ДО первого await: версия, портфель,
+    // заявки и исполнения описывают одно и то же состояние. Незнакомый
+    // аккаунт к площадке не ведёт.
     const account = this._deps.accountState.getAccount(venueId, accountId);
-    if (account === undefined) {
-      return Err(
-        new AccountReconciliationValidationError(
-          'ACCOUNT_NOT_INITIALIZED',
-          venueId,
-          accountId,
-          'account is not initialized in the private account state',
-        ),
-      );
-    }
-    const expectedAccountVersion = account.version;
-    const localOpenOrderIds = account.openOrders().map((record) => record.order.id);
+    if (account === undefined) return Err(notInitialized(venueId, accountId));
+    const snapshot = captureAccountSnapshot(account);
+    const passScope = freezeScope(scope);
+    const { source, collateralDecimals } = this._deps;
 
-    const { source } = this._deps;
-    const [portfolio, openOrders, fills] = await Promise.all([
-      guardSource('getPortfolio', venueId, accountId, () => source.getPortfolio(venueId, accountId)),
-      guardSource('getOpenOrders', venueId, accountId, () => source.getOpenOrders(venueId, accountId)),
-      guardSource('getFills', venueId, accountId, () => source.getFills(venueId, accountId)),
-    ]);
-    if (!portfolio.ok) return portfolio;
-    if (!openOrders.ok) return openOrders;
-    if (!fills.ok) return fills;
-
-    const orders = await this._resolveOrders(
-      venueId,
-      accountId,
-      localOpenOrderIds,
-      openOrders.value,
+    const venue = await guardSourceRead('getAccountState', venueId, accountId, () =>
+      source.getAccountState(venueId, accountId, passScope),
     );
-    if (!orders.ok) return orders;
+    if (!venue.ok) return venue;
 
-    return this._publish({
-      venueId,
-      accountId,
-      expectedAccountVersion,
-      portfolio: portfolio.value,
-      orders: orders.value,
-      fills: fills.value,
-      // Старый источник сообщает только существующие исполнения: откатов в
-      // его снимке нет. Откаты строит `planAccountCorrection`.
-      revertedFills: [],
+    const initial = matchAccountState({ local: snapshot, venue: venue.value, scope: passScope, collateralDecimals });
+    if (!initial.ok) return Err(rejected(venueId, accountId, initial.error));
+
+    const lookup = await this._lookUpOrders(venueId, accountId, initial.value.ordersToLookUp);
+    if (!lookup.ok) return lookup;
+
+    const plan = planAccountCorrection({
+      local: snapshot,
+      venue: venue.value,
+      scope: passScope,
+      resolvedOrders: lookup.value.resolved,
+      collateralDecimals,
     });
+    if (!plan.ok) return Err(rejected(venueId, accountId, plan.error));
+
+    return this._conclude(snapshot, passScope, plan.value, lookup.value.unresolved);
   }
 
   /**
-   * Собирает authoritative-состояние заявок снимка.
+   * Запрашивает состояние заявок, которые назвал matcher.
    *
    * @param venueId - Площадка аккаунта
    * @param accountId - Аккаунт
-   * @param localOpenOrderIds - Заявки, открытые локально на момент чтения версии
-   * @param openOrders - Заявки, открытые у источника
-   * @returns Открытые заявки источника плюс настоящее состояние недостающих
+   * @param ordersToLookUp - `AccountStateComparison.ordersToLookUp`
+   * @returns Доказанные состояния и неразрешённые заявки либо отказ
    *
    * @remarks
-   * «Открытая» локально — ровно `OPEN_ORDER_STATUSES` из `@polymarket/order`
-   * (через `AccountRuntimeStateView.openOrders()`), без собственного списка
-   * статусов: `PENDING` входит, потому что под него уже зарезервированы
-   * деньги или токены.
+   * Запрашиваются ровно заявки matcher-а — и живые без ответа, и терминальные
+   * с исполнением `FAILED`, — каждый `OrderId` один раз, параллельно (их
+   * немного: заявки одного торгового контура). Гарантии старой сверки
+   * сохранены:
    *
-   * Все недостающие заявки спрашиваются параллельно. Отказ чтения и ответ,
-   * противоречащий вопросу, возвращаются сразу; неизвестные источнику заявки
-   * собираются все, чтобы отказ называл каждую.
+   * ```text
+   * ответ на чужой OrderId            → ORDER_ID_MISMATCH, коррекции нет
+   * отказ или исключение источника    → SourceError с заявкой, коррекции нет
+   *                                     (консервативно: весь проход)
+   * undefined                         → неразрешённая, статус не угадывается
+   * ```
    */
-  private async _resolveOrders(
+  private async _lookUpOrders(
     venueId: VenueId,
     accountId: AccountId,
-    localOpenOrderIds: readonly OrderId[],
-    openOrders: readonly Order[],
-  ): Promise<Result<readonly Order[], AccountReconciliationError>> {
-    const authoritativeOpen = new Set<OrderId>(openOrders.map((order) => order.id));
-    const missing = localOpenOrderIds.filter((orderId) => !authoritativeOpen.has(orderId));
-    if (missing.length === 0) return Ok(openOrders);
+    ordersToLookUp: readonly OrderId[],
+  ): Promise<Result<OrderLookup, AccountReconciliationError>> {
+    const unique: OrderId[] = [];
+    const seen = new Set<string>();
+    for (const orderId of ordersToLookUp) {
+      if (seen.has(String(orderId))) continue;
+      seen.add(String(orderId));
+      unique.push(orderId);
+    }
+    if (unique.length === 0) return Ok({ resolved: [], unresolved: [] });
 
     const { source } = this._deps;
     const answers = await Promise.all(
-      missing.map((orderId) =>
-        guardSource(
-          'getOrder',
+      unique.map((orderId) =>
+        guardSourceRead(
+          'getOrderState',
           venueId,
           accountId,
-          () => source.getOrder(venueId, accountId, orderId),
+          () => source.getOrderState(venueId, accountId, orderId),
           orderId,
         ),
       ),
     );
 
-    const resolved: Order[] = [...openOrders];
+    const resolved: AuthoritativeOrderState[] = [];
     const unresolved: OrderId[] = [];
     for (const [index, answer] of answers.entries()) {
-      const orderId = missing[index];
+      const orderId = unique[index]!;
       if (!answer.ok) return answer;
-
-      const order = answer.value;
-      if (order === undefined) {
-        // Не угадываем: «источник не знает» не означает ни отмены, ни
-        // исполнения.
+      const state = answer.value;
+      if (state === undefined) {
         unresolved.push(orderId);
         continue;
       }
-      if (order.id !== orderId) {
+      if (String(state.orderId) !== String(orderId)) {
         return Err(
           new AccountReconciliationValidationError(
             'ORDER_ID_MISMATCH',
             venueId,
             accountId,
-            `getOrder(${orderId}) returned order ${order.id}`,
+            `getOrderState(${String(orderId)}) returned order ${String(state.orderId)}`,
           ),
         );
       }
-      resolved.push(order);
+      resolved.push(state);
     }
-
-    if (unresolved.length > 0) {
-      return Err(new AccountReconciliationUnresolvedOrderError(venueId, accountId, unresolved));
-    }
-    return Ok(resolved);
+    return Ok({ resolved, unresolved });
   }
 
   /**
-   * Публикует коррекцию и переводит исход шины в исход прохода.
+   * Переводит план в исход прохода: публикует коррекцию либо проверяет
+   * актуальность снимка.
    *
-   * @param payload - Полный снимок и версия, на которой он основан
-   * @returns Проход либо отказ
+   * @param snapshot - Снимок, на котором построен план
+   * @param scope - Scope прохода
+   * @param plan - План
+   * @param unresolvedOrders - Заявки без доказанного состояния
+   * @returns Исход прохода
    *
    * @remarks
-   * Публикация — `IEventBus.publishConfirmed()`, а не `publish()`: обычный
-   * `publish()` при уже активном drain подтверждает только постановку в
-   * очередь, и `Ok` прохода не означал бы, что коррекция применена.
-   * `publishConfirmed()` дожидается существующего backlog, ставит событие
-   * первым в новый drain и возвращает исход ИМЕННО его обработки.
-   *
-   * Подписка проектора critical, поэтому отказ состояния приходит сюда как
-   * `CriticalHandlerError` с исходной ошибкой в `context.originalError`:
-   *
-   * ```text
-   * НАШЕ событие, originalError — VersionConflict → вернуть его как есть (гонка)
-   * НАШЕ событие, любая другая ошибка              → CORRECTION_REJECTED
-   * critical-ошибка на ДРУГОМ событии drain'а      → PUBLISH_FAILED
-   * QueueOverflowError / исключение               → PUBLISH_FAILED
-   * ```
-   *
-   * «Наше» определяется по `context.messageId`, а не по типу события:
-   * координатор сверяет разные аккаунты параллельно, и `publishConfirmed()`
-   * возвращает отказ уже стоявшего backlog — например, коррекции другого
-   * аккаунта. По одному `TRADING_ACCOUNT_RECONCILED` мы приняли бы чужой
-   * конфликт или отказ за свой. Чужой отказ означает, что наше событие не
-   * публиковалось, поэтому он — `PUBLISH_FAILED`, а не диагноз нашего
-   * снимка.
-   *
-   * Конфликт распознаётся по классу, а не по тексту.
+   * Проверка версии и возврат NO_OP/DEFERRED — один синхронный участок после
+   * последнего await: между ними живое событие вклиниться не может.
    */
-  private async _publish(
-    payload: TradingAccountReconciledEvent['payload'],
+  private async _conclude(
+    snapshot: AccountStateSnapshot,
+    scope: AccountVenueStateScope,
+    plan: AccountCorrectionPlan,
+    unresolvedOrders: readonly OrderId[],
   ): Promise<AccountReconciliationPassResult> {
-    const { venueId, accountId } = payload;
+    const { venueId, accountId } = snapshot;
 
-    let event: TradingAccountReconciledEvent;
-    let published: Awaited<ReturnType<IEventBus['publishConfirmed']>>;
-    try {
-      event = {
-        type: 'TRADING_ACCOUNT_RECONCILED',
-        payload,
-        metadata: this._deps.metadata.nextRoot(),
-      };
-      published = await this._deps.eventBus.publishConfirmed(event);
-    } catch (error) {
-      return Err(new AccountReconciliationPublishError(venueId, accountId, error));
+    if (plan.kind === 'CORRECTION') {
+      const delivered = await deliverProjectedCorrection(this._deps, plan.correction);
+      if (!delivered.ok) return delivered;
+      const { event, handlerFailure } = delivered.value;
+      return Ok({
+        outcome: plan.deferred.length > 0 ? 'PARTIALLY_CORRECTED' : 'CORRECTION_APPLIED',
+        // Записанная коррекция ещё ничего не подтвердила: состояние после
+        // неё проверяет только свежий проход.
+        verified: false,
+        event,
+        plan,
+        scope,
+        unresolvedOrders,
+        ...('handlerFailure' in delivered.value ? { handlerFailure } : {}),
+      });
     }
 
-    if (published.ok) return Ok({ event });
-
-    const failure = published.error;
-    if (
-      failure instanceof CriticalHandlerError &&
-      failure.context?.['eventType'] === event.type &&
-      failure.context['messageId'] === event.metadata.messageId
-    ) {
-      const original = failure.context['originalError'];
-      if (original instanceof AccountReconciliationVersionConflictError) return Err(original);
+    const current = this._deps.accountState.getAccount(venueId, accountId);
+    if (current === undefined) return Err(notInitialized(venueId, accountId));
+    if (current.version !== snapshot.version) {
       return Err(
-        new AccountReconciliationValidationError(
-          'CORRECTION_REJECTED',
-          venueId,
-          accountId,
-          original instanceof Error ? original.message : String(original),
-          original,
-        ),
+        new AccountReconciliationVersionConflictError(venueId, accountId, snapshot.version, current.version),
       );
     }
 
-    return Err(new AccountReconciliationPublishError(venueId, accountId, failure));
+    return Ok({
+      outcome: plan.kind,
+      verified:
+        plan.kind === 'NO_OP' &&
+        plan.comparison.unverifiedAssets.length === 0 &&
+        unresolvedOrders.length === 0,
+      plan,
+      scope,
+      unresolvedOrders,
+    });
   }
 }
 
 /**
- * Вызывает чтение источника, превращая нарушение контракта порта в `Err`.
+ * Неизменяемая копия scope прохода.
  *
- * @param operation - Какое чтение выполняется
+ * @param scope - Scope запроса
+ * @returns Замороженная копия: вызывающий не может поменять scope посреди прохода
+ */
+function freezeScope(scope: AccountVenueStateScope): AccountVenueStateScope {
+  return Object.freeze({
+    marketIds: Object.freeze([...scope.marketIds]),
+    assets: Object.freeze([...scope.assets]),
+  });
+}
+
+/**
+ * Отказ для аккаунта, не принятого приватным состоянием.
+ *
  * @param venueId - Площадка аккаунта
  * @param accountId - Аккаунт
- * @param read - Само чтение
- * @param orderId - Заявка для `getOrder`
- * @returns Результат чтения либо `Err`, если адаптер бросил исключение
- *
- * @remarks
- * Порт обещает `Result`, но адаптер может нарушить обещание — бросить или
- * отвергнуть promise. Такое чтение считается неудавшимся (fail closed): снимок
- * без него неполон, а исключение, выпущенное наружу, сорвало бы координатору
- * его single-flight.
+ * @returns `ACCOUNT_NOT_INITIALIZED`
  */
-async function guardSource<T>(
-  operation: AccountReconciliationSourceOperation,
+function notInitialized(venueId: VenueId, accountId: AccountId): AccountReconciliationValidationError {
+  return new AccountReconciliationValidationError(
+    'ACCOUNT_NOT_INITIALIZED',
+    venueId,
+    accountId,
+    'account is not initialized in the private account state',
+  );
+}
+
+/**
+ * Отказ входа matcher-а или планировщика с сохранённой исходной ошибкой.
+ *
+ * @param venueId - Площадка аккаунта
+ * @param accountId - Аккаунт
+ * @param error - Отказ matcher-а или планировщика
+ * @returns `AUTHORITATIVE_STATE_REJECTED` с исходной ошибкой в `originalError`
+ */
+function rejected(
   venueId: VenueId,
   accountId: AccountId,
-  read: () => Promise<Result<T, AccountReconciliationSourceError>>,
-  orderId?: OrderId,
-): Promise<Result<T, AccountReconciliationSourceError>> {
-  try {
-    return await read();
-  } catch (error) {
-    return Err(
-      new AccountReconciliationSourceError(
-        operation,
-        venueId,
-        accountId,
-        `source threw instead of returning Err: ${error instanceof Error ? error.message : String(error)}`,
-        { ...(orderId === undefined ? {} : { orderId }), originalError: error },
-      ),
-    );
-  }
+  error: AccountStateMatchError,
+): AccountReconciliationValidationError {
+  return new AccountReconciliationValidationError(
+    'AUTHORITATIVE_STATE_REJECTED',
+    venueId,
+    accountId,
+    `${error.reason}: ${error.message}`,
+    error,
+  );
 }

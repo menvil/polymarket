@@ -13,7 +13,7 @@ import { CriticalHandlerError, QueueOverflowError } from '@polymarket/errors/eve
 import type { IEventBus } from '@polymarket/event-bus';
 import { Err, Ok } from '@polymarket/result';
 import {
-  AccountReconciler,
+  TransitionalAccountReconciler,
   AccountReconciliationCoordinator,
   AccountReconciliationPublishError,
   AccountReconciliationVersionConflictError,
@@ -55,7 +55,7 @@ async function setup(bus: IEventBus) {
   const accountId = walletAccount();
   await runtime.initializeAccount(accountId);
   runtime.source.account(accountId).setPortfolio(portfolio({ accountId }));
-  const reconciler = AccountReconciler.create({
+  const reconciler = TransitionalAccountReconciler.create({
     source: runtime.source,
     eventBus: bus,
     accountState: runtime.view,

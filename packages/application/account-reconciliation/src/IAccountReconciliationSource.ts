@@ -1,6 +1,10 @@
 /**
  * Узкий порт authoritative-источника состояния аккаунта.
  *
+ * TRANSITIONAL — DELETE AFTER MIGRATION: порт старой сверки
+ * (`TransitionalAccountReconciler`). Целевая граница площадки —
+ * `IAccountVenueStateSource` (`AccountReconciler`).
+ *
  * @remarks
  * Это НЕ широкий `IExchangeClient` с десятками методов. Сверке нужно ровно
  * четыре чтения, и порт содержит ровно их: всё остальное (постановка и отмена

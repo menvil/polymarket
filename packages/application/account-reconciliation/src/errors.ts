@@ -207,11 +207,23 @@ export class AccountReconciliationUnresolvedOrderError extends TradingError {
  *   подписчик `TRADING_ACCOUNT_RECONCILED` (сегодня единственный —
  *   `AccountStateProjector`) нашёл снимок несогласованным. Исходная ошибка
  *   состояния — в `originalError`.
+ * - `CORRECTION_NOT_APPLIED` — шина подтвердила обработку события
+ *   (`publishConfirmed()` → `Ok`), но `AccountStateProjector` исхода по нему
+ *   не записал: проектор остановлен или не подписан. Коррекция в состояние
+ *   не попала — подтверждение шины не подтверждение записи.
+ * - `AUTHORITATIVE_STATE_REJECTED` — matcher или планировщик отверг вход
+ *   прохода: ответ площадки противоречит контракту порта или локальному
+ *   снимку (валюта collateral, балансы вне scope, исполнение чужого
+ *   аккаунта, ответ `getOrderState` не на тот вопрос, …). Исходная
+ *   {@link AccountStateMatchError} с причиной и контекстом — в
+ *   `originalError`. Коррекция по такому входу не строится.
  */
 export type AccountReconciliationValidationReason =
   | 'ACCOUNT_NOT_INITIALIZED'
   | 'ORDER_ID_MISMATCH'
-  | 'CORRECTION_REJECTED';
+  | 'CORRECTION_REJECTED'
+  | 'CORRECTION_NOT_APPLIED'
+  | 'AUTHORITATIVE_STATE_REJECTED';
 
 /**
  * Снимок получен, но применить его нельзя.
@@ -344,8 +356,10 @@ export type AccountStateMatchErrorReason =
  * Это не расхождение состояния, а дефект входа: matcher не сравнивает то, что
  * нельзя сравнить однозначно, и не подставляет «разумных умолчаний» (ноль
  * вместо отсутствующего баланса, курс между валютами). В
- * {@link AccountReconciliationFailure} не входит: matcher пока не вызывается
- * ни reconciler-ом, ни координатором.
+ * {@link AccountReconciliationFailure} напрямую не входит: проход сверки
+ * (`AccountReconciler`) оборачивает её в `AccountReconciliationValidationError`
+ * с причиной `AUTHORITATIVE_STATE_REJECTED` и сохраняет её в `originalError` —
+ * health видит `VALIDATION_FAILED`, а диагностика не теряется.
  *
  * @example
  * ```typescript
