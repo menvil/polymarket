@@ -129,6 +129,36 @@ describe('BUS-02: async-observer из другого realm изолирован'
     }
   });
 
+  it('thenable, асинхронно вызывающий resolve(value), получает настоящую функцию разрешения', async () => {
+    // `then(undefined, onRejected)` ломал такой thenable: `resolve` был бы
+    // `undefined`, и асинхронный вызов давал TypeError вне try/catch движка.
+    const resolveTypes: string[] = [];
+    const errors: unknown[] = [];
+    const thenable = {
+      then(resolve: unknown, _reject: unknown): void {
+        resolveTypes.push(typeof resolve);
+        setTimeout(() => {
+          try {
+            (resolve as (value: unknown) => void)('ok');
+          } catch (error) {
+            errors.push(error);
+          }
+        }, 0);
+      },
+    };
+    const bus = new MessageBus<TestMessage>({ observer: { onHandlerError: (() => thenable) as never } });
+    bus.subscribe('HEARTBEAT', () => {
+      throw new Error('handler boom');
+    });
+
+    const result = await bus.publish(heartbeat(1));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(result.ok).toBe(true);
+    expect(resolveTypes).toEqual(['function']);
+    expect(errors).toEqual([]);
+  });
+
   it('геттер then читается ровно один раз', async () => {
     let reads = 0;
     const thenable = {
