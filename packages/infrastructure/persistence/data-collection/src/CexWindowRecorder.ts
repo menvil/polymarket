@@ -203,8 +203,37 @@ interface WindowWriter {
 /** Час (мс) — шаг повторения местного времени при переводе часов. */
 const HOUR_MS = 60 * 60_000;
 
-/** Промежуточный файл CEX-партиции: `…_ET.jsonl.part` либо `…_ET-0400.jsonl.part`. */
-const CEX_STAGING_FILE = /_ET(?:[+-]\d{4})?\.jsonl\.part$/;
+/**
+ * Промежуточный файл CEX-партиции ПОСЛЕ префикса `{exchange}_`.
+ *
+ * @remarks
+ * Сопоставляется имя целиком, в формате, который строит
+ * `CexWindowRecorder._buildFilePath`:
+ * `{symbol}_{marketType}_{orderbook|trades}_{YYYY-Month-DD}_{HHMM[SS]AM}-{HHMM[SS]PM}_ET[±HHMM].jsonl.part`.
+ * Одного суффикса `_ET.jsonl.part` мало: cleanup обходит все подкаталоги даты,
+ * и посторонний файл с таким окончанием (в том числе в чужом каталоге, чьё имя
+ * совпало с префиксом) был бы удалён.
+ */
+const CEX_STAGING_NAME =
+  /^.+_(?:orderbook|trades)_\d{4}-[A-Za-z]+-\d{2}_\d{4}(?:\d{2})?[AP]M-\d{4}(?:\d{2})?[AP]M_ET(?:[+-]\d{4})?\.jsonl\.part$/;
+
+/**
+ * Свой ли это промежуточный файл CEX-партиции.
+ *
+ * @param exchangeDirName - Имя каталога биржи, в котором лежит файл
+ * @param fileName - Имя файла
+ * @returns `true` только для имени, построенного recorder-ом для этой биржи
+ *
+ * @example
+ * ```typescript
+ * isOwnCexStagingFile('binance', 'binance_BTC-USDT_spot_trades_2026-August-24_0955AM-1000AM_ET.jsonl.part'); // true
+ * isOwnCexStagingFile('foreign', 'foreign_copy_ET.jsonl.part'); // false
+ * ```
+ */
+function isOwnCexStagingFile(exchangeDirName: string, fileName: string): boolean {
+  const prefix = `${exchangeDirName}_`;
+  return fileName.startsWith(prefix) && CEX_STAGING_NAME.test(fileName.slice(prefix.length));
+}
 
 const DEFAULT_WINDOW_MINUTES = 5;
 const DEFAULT_BUFFER_SIZE = 200;
@@ -579,11 +608,11 @@ export class CexWindowRecorder {
 
         for (const file of files) {
           if (!file.isFile()) continue;
-          // Только СВОИ промежуточные файлы: имя начинается с биржи каталога
-          // (`{exchange}_…`) и кончается `…_ET[±HHMM].jsonl.part`. Готовые
-          // `.jsonl`/`.jsonl.gz` и файлы других writer-ов в той же папке даты
-          // (Polymarket, чужие каталоги, посторонний `.part`) не трогаются.
-          if (!file.name.startsWith(`${exchangeEntry.name}_`) || !CEX_STAGING_FILE.test(file.name)) continue;
+          // Только СВОИ промежуточные файлы: полное имя партиции биржи этого
+          // каталога (`isOwnCexStagingFile`). Готовые `.jsonl`/`.jsonl.gz` и
+          // файлы других writer-ов в той же папке даты (Polymarket, чужие
+          // каталоги, посторонний `.part`) не трогаются.
+          if (!isOwnCexStagingFile(exchangeEntry.name, file.name)) continue;
           try {
             await fs.promises.unlink(path.join(exchangeDir, file.name));
             deleted++;

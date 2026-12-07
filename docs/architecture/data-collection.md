@@ -184,7 +184,8 @@ cleanup не трогает. Что именно сканируется:
   `sourceSubDir` — сама date-директория. Другие подкаталоги не сканируются, и
   `.part`, оставшийся в них, переживёт cleanup;
 - **CEX** (`CexWindowRecorder.cleanup()`, при старте): каталоги бирж
-  `{date}/{exchange}`, и только свои файлы — `{exchange}_…_ET[±HHMM].jsonl.part`.
+  `{date}/{exchange}`, и только свои файлы — полное имя партиции этой биржи
+  `{exchange}_{symbol}_{marketType}_{orderbook|trades}_{дата ET}_{окно}_ET[±HHMM].jsonl.part`.
   `CexWindowRecorder.close()` каталоги не сканирует: он удаляет `.part` лишь своих
   открытых в памяти окон.
 
