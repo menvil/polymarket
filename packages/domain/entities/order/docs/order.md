@@ -334,11 +334,16 @@ OrderDeserializer.fromSnapshot(filled.value.toSnapshot()); // Ok, status 'FILLED
 | `filledSize > size`            | `filledSize (X) exceeds size (Y)`           |
 | `status=PENDING, filledSize>0` | `PENDING order cannot have fills`           |
 | `status=FILLED`, `filledSize = 0` или `!isFull(fill, size)` | `FILLED order must have fills and be complete: ...` |
-| `status=PARTIALLY_FILLED`, `filledSize = 0` или `isFull(fill, size)` | `PARTIALLY_FILLED order must have fills and remaining of at least 0.01 ...` |
+| `status=PARTIALLY_FILLED`, `filledSize = 0` или `filledSize >= size` | `PARTIALLY_FILLED order must have fills and a positive remaining size (filledSize: X, size: Y)` |
 
 `FILLED` без исполнений отвергается отдельно: на заявке меньше порога пыли
 `isFull()` истинен уже при нулевом `filledSize`, но `applyFill()` ставит
 `FILLED` только после положительного fill.
+
+`PARTIALLY_FILLED` проверяется не через `isFull()`, а по положительному fill и
+положительному остатку: остаток меньше порога пыли допустим. Заявка размером
+10.005 с `filledSize` 10 восстанавливается как `PARTIALLY_FILLED` — площадка
+держит такую заявку `LIVE`, и импорт не должен откладываться на каждом проходе.
 
 ## Тестовое покрытие
 
