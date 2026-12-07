@@ -1,0 +1,9 @@
+docs/guides/pnl-analytics.md
+  ai_agent 136-139
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "165fc5336b3f92974da09c7e14e26f277432685f",
+  "prompts": {}
+}
