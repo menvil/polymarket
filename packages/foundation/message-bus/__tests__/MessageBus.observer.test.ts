@@ -77,7 +77,7 @@ describe('BUS-02: async-observer из другого realm изолирован'
     }
   });
 
-  it('thenable с бросающим then — тоже изолирован, then вызван один раз', async () => {
+  it('thenable, отклоняющийся через reject, — изолирован, then вызван один раз', async () => {
     let thenCalls = 0;
     const thenable = {
       then(_resolve: unknown, reject: (reason: unknown) => void): void {
@@ -95,5 +95,57 @@ describe('BUS-02: async-observer из другого realm изолирован'
 
     expect(result.ok).toBe(true);
     expect(thenCalls).toBe(1);
+  });
+
+  it('thenable с then, бросающим синхронно, — изолирован, доставка продолжается', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let thenCalls = 0;
+      const thenable = {
+        then(_resolve: unknown, _reject: unknown): void {
+          thenCalls++;
+          throw new Error('then boom');
+        },
+      };
+      const bus = new MessageBus<TestMessage>({ observer: { onHandlerError: (() => thenable) as never } });
+      bus.subscribe('HEARTBEAT', () => {
+        throw new Error('handler boom');
+      });
+
+      const first = await bus.publish(heartbeat(1));
+      const second = await bus.publish(heartbeat(2));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(first.ok).toBe(true);
+      expect(second.ok).toBe(true);
+      expect(thenCalls).toBe(2); // по разу на каждое уведомление
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('геттер then читается ровно один раз', async () => {
+    let reads = 0;
+    const thenable = {
+      get then(): (resolve: unknown, reject: (reason: unknown) => void) => void {
+        reads++;
+        return (_resolve, reject) => reject(new Error('getter thenable boom'));
+      },
+    };
+    const bus = new MessageBus<TestMessage>({ observer: { onHandlerError: (() => thenable) as never } });
+    bus.subscribe('HEARTBEAT', () => {
+      throw new Error('handler boom');
+    });
+
+    const result = await bus.publish(heartbeat(1));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(result.ok).toBe(true);
+    expect(reads).toBe(1);
   });
 });

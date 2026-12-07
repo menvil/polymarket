@@ -251,6 +251,12 @@ export class OrderbookReconstructionState {
 
     // Коммит: полное замещение состояния, DESYNC снимается
     const existing = this._books.get(instrumentId);
+    if (existing !== undefined && existing.marketId !== marketId) {
+      // Снапшот перенёс инструмент в другой рынок: старая запись обратного
+      // индекса иначе осталась бы, и операции по прежнему рынку
+      // (`markMarketDesynced`, `forgetMarket`) задевали бы чужую книгу.
+      this._unindexMarket(existing.marketId, instrumentId);
+    }
     const version = (existing?.version ?? 0) + 1;
     const book: InstrumentBook = {
       marketId,
@@ -514,6 +520,8 @@ export class OrderbookReconstructionState {
   public markMarketDesynced(marketId: MarketId): readonly InstrumentId[] {
     const marked: InstrumentId[] = [];
     for (const instrumentId of this._marketIndex.get(marketId) ?? []) {
+      // Индекс поддерживается при смене рынка, но решает текущая книга.
+      if (this._books.get(instrumentId)?.marketId !== marketId) continue;
       if (this.markDesynced(instrumentId)) marked.push(instrumentId);
     }
     return marked;
@@ -764,5 +772,18 @@ export class OrderbookReconstructionState {
       this._marketIndex.set(marketId, siblings);
     }
     siblings.add(instrumentId);
+  }
+
+  /**
+   * Убирает инструмент из обратного индекса рынка.
+   *
+   * @param marketId - Рынок, под которым инструмент числился
+   * @param instrumentId - Токен/инструмент
+   */
+  private _unindexMarket(marketId: MarketId, instrumentId: InstrumentId): void {
+    const siblings = this._marketIndex.get(marketId);
+    if (siblings === undefined) return;
+    siblings.delete(instrumentId);
+    if (siblings.size === 0) this._marketIndex.delete(marketId);
   }
 }

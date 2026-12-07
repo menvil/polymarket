@@ -15,7 +15,7 @@ import { ExternalMessageBus } from '@polymarket/external-message-bus';
 import { LiveClock } from '@polymarket/time';
 import type { CcxtRawOrderBook, CexExternalMessage } from '../src/index.js';
 import { CexSource } from '../src/index.js';
-import { CapturingLogger, FakeExchangeFactory, sleep, waitUntil } from './helpers/fakes.js';
+import { CapturingLogger, FakeExchangeFactory, waitUntil } from './helpers/fakes.js';
 
 const SYMBOL = 'BTC/USDT:USDT';
 
@@ -50,7 +50,9 @@ async function scenario(yieldFirst: boolean): Promise<{ closed: boolean; running
   source.start();
   await waitUntil(() => factory.instances.length === 1 && factory.latest.obFeed(SYMBOL).hasWaiter);
   factory.latest.obFeed(SYMBOL).push(rawOb());
-  await sleep(150);
+  // Ждём сами проверяемые состояния, а не фиксированную паузу: на загруженном
+  // runner-е 150 мс могло не хватить. Взаимная блокировка — это таймаут.
+  await waitUntil(() => closed && !source.isRunning && !bus.getStats().dispatching, 3_000);
   return { closed, running: source.isRunning, dispatching: bus.getStats().dispatching };
 }
 

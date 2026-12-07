@@ -463,3 +463,23 @@ describe('границы памяти', () => {
     expect(state.getStats()).toEqual({ activeInstruments: 1, desyncedInstruments: 1 });
   });
 });
+
+describe('обратный индекс рынка при смене рынка инструмента', () => {
+  const OTHER_MARKET: MarketId = asMarketId('0x' + 'a'.repeat(64))!;
+
+  it('операции по прежнему рынку не задевают книгу, перешедшую в другой рынок', () => {
+    snapshot([{ price: '0.50', size: '10' }], [{ price: '0.52', size: '7' }]);
+    expect(
+      state.applySnapshot(TOKEN, OTHER_MARKET, [{ price: '0.40', size: '1' }], [{ price: '0.60', size: '1' }], RECEIVED_AT, VENUE_TS).ok,
+    ).toBe(true);
+
+    // Прежний рынок больше не владеет книгой: ни пауза, ни забывание её не трогают.
+    expect(state.markMarketDesynced(MARKET)).toEqual([]);
+    expect(state.isDesynced(TOKEN)).toBe(false);
+    expect(state.forgetMarket(MARKET)).toEqual([]);
+    // Новый рынок — владеет.
+    expect(state.markMarketDesynced(OTHER_MARKET)).toEqual([TOKEN]);
+    expect(state.forgetMarket(OTHER_MARKET)).toEqual([TOKEN]);
+  });
+});
+

@@ -447,9 +447,11 @@ export class MessageBus<TMessage extends TypedMessage> implements IMessageBus<TM
    *
    * Promise распознаётся как thenable, а не через `instanceof Promise`: Promise
    * из другого JS realm (`node:vm`, worker-обёртки) не проходит `instanceof`, и
-   * его rejection уходил на уровень процесса. `Promise.resolve` ассимилирует
-   * thenable, вызывая его `then` ровно один раз; бросающий геттер `then`
-   * превращается в rejection и тоже проглатывается.
+   * его rejection уходил на уровень процесса. Свойство `then` читается ровно
+   * ОДИН раз (у thenable с геттером повторное чтение могло бы вернуть другое),
+   * и прочитанная функция вызывается ровно один раз с обработчиком отказа —
+   * как при ассимиляции через `Promise.resolve`. Бросающий геттер или
+   * бросающий `then` перехватываются так же, как исключение sync-observer'а.
    *
    * @param notify - Замыкание вызова конкретного callback
    * @returns Ничего
@@ -463,8 +465,9 @@ export class MessageBus<TMessage extends TypedMessage> implements IMessageBus<TM
   private _notifyObserver(notify: () => void): void {
     try {
       const result = notify() as unknown;
-      if (isThenable(result)) {
-        void Promise.resolve(result).then(undefined, () => {
+      const then = readThen(result);
+      if (then !== undefined) {
+        then.call(result, undefined, () => {
           // Async-observer изолирован так же, как sync: rejection не покидает движок
         });
       }
@@ -475,21 +478,29 @@ export class MessageBus<TMessage extends TypedMessage> implements IMessageBus<TM
 }
 
 /**
- * Похоже ли значение на Promise (thenable) — независимо от JS realm.
+ * Читает `then` значения ОДИН раз и возвращает его, если это функция.
  *
  * @param value - Результат вызова observer'а
- * @returns `true`, если у значения есть метод `then`
- * @throws Бросает, только если бросает геттер `then` (вызывающий ловит)
+ * @returns Функция `then` (thenable из любого JS realm) либо `undefined`
+ * @throws Если геттер `then` бросает — вызывающий перехватывает это сам
+ *
+ * @remarks
+ * Отдельная проверка «thenable ли это» с последующим `Promise.resolve`
+ * читала бы `then` дважды: у thenable с геттером второе чтение могло бы
+ * вернуть другое значение, а побочный эффект геттера — сработать дважды.
  *
  * @example
  * ```typescript
- * isThenable(vm.runInNewContext('Promise.reject(1)')); // true
+ * const then = readThen(result);
+ * if (then !== undefined) then.call(result, undefined, () => {});
  * ```
  */
-function isThenable(value: unknown): value is PromiseLike<unknown> {
-  return (
-    value !== null &&
-    (typeof value === 'object' || typeof value === 'function') &&
-    typeof (value as { then?: unknown }).then === 'function'
-  );
+function readThen(value: unknown): ((onFulfilled: undefined, onRejected: () => void) => unknown) | undefined {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+    return undefined;
+  }
+  const then = (value as { then?: unknown }).then;
+  return typeof then === 'function'
+    ? (then as (onFulfilled: undefined, onRejected: () => void) => unknown)
+    : undefined;
 }
