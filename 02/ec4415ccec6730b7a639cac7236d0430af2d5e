@@ -1,0 +1,25 @@
+packages/infrastructure/polymarket-v2/docs/account-venue-state-source.md
+  s_229ddb4e5aa529::t_3e1460e59eb2f5 524
+packages/domain/entities/portfolio/docs/portfolio-entity.md
+  s_229ddb4e5aa529::t_6842d1659d7d1a 276,280-284,289,312
+packages/domain/entities/order/docs/order.md
+  s_229ddb4e5aa529::t_6842d1659d7d1a 296,298-302
+packages/domain/entities/portfolio/__tests__/unit/Portfolio.revertFill.test.ts
+  s_229ddb4e5aa529::t_6842d1659d7d1a 317,320-322
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "02ec4415ccec6730b7a639cac7236d0430af2d5e",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
