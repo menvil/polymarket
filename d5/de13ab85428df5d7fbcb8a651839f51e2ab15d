@@ -1,0 +1,23 @@
+docs/architecture/data-collection.md
+  s_229ddb4e5aa529::t_7b5fa409f03436 152-154,179-191
+scripts/checkpoint-raw-live.mts
+  s_229ddb4e5aa529::t_7b5fa409f03436 1224-1226
+packages/infrastructure/persistence/external-message-recorder/docs/cex-compatibility-audit.md
+  s_229ddb4e5aa529::t_7b5fa409f03436 20,40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "d5de13ab85428df5d7fbcb8a651839f51e2ab15d",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "unknown"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
