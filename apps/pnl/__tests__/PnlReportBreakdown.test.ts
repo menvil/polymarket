@@ -8,11 +8,16 @@
  * сделки строки, комиссии, Sold, Redeem, денежный поток, роль, а также итог
  * комиссий и число побед/поражений.
  */
-import { describe, it, expect } from '@jest/globals';
+import { describe, it, expect, jest } from '@jest/globals';
+import type { PolymarketTakerFeeRateResolver } from '@polymarket/fill';
+import { Ok } from '@polymarket/result';
 import { PnlCalculator } from '../src/core/PnlCalculator.js';
 import { TradesFetcher, type AccountTradesClient } from '../src/core/TradesFetcher.js';
 import { PositionsFetcher, type PositionsClient } from '../src/core/PositionsFetcher.js';
-import type { NormalizedFill, PositionPnl } from '../src/types.js';
+import { ReportTakerFeeRates, isCryptoUpDownSlug } from '../src/core/TakerFeeRates.js';
+import { DailyRenderer } from '../src/renderers/DailyRenderer.js';
+import { DetailedRenderer } from '../src/renderers/DetailedRenderer.js';
+import type { NormalizedFill, PnlReport, PositionPnl } from '../src/types.js';
 import { money, price, quantity, timestamp } from '../src/core/vo.js';
 
 const warnings: string[] = [];
@@ -91,6 +96,25 @@ describe('PNL-01: сделки сопоставляются позиции по 
   });
 });
 
+describe('семейство рынка по slug площадки', () => {
+  it.each([
+    ['btc-updown-15m-1774231200', undefined],
+    ['eth-updown-hourly-1774231200', undefined],
+    [undefined, 'bitcoin-up-or-down-august-19-8am-et'],
+    [undefined, 'btc-up-or-down-5m'],
+  ])('крипто Up/Down: slug %s, event %s', (slug, eventSlug) => {
+    expect(isCryptoUpDownSlug(slug, eventSlug)).toBe(true);
+  });
+
+  it.each([
+    ['will-trump-win-2028', 'presidential-election-2028'],
+    ['btc-updown', undefined],
+    [undefined, undefined],
+  ])('не крипто Up/Down: slug %s, event %s', (slug, eventSlug) => {
+    expect(isCryptoUpDownSlug(slug, eventSlug)).toBe(false);
+  });
+});
+
 describe('PNL-04: выплата не выдумывается при неполной истории', () => {
   it('лот куплен до окна, сделок в окне нет → «нет данных», а не 0 токенов и $0', () => {
     const report = new PnlCalculator(logger).compute({
@@ -112,6 +136,18 @@ describe('PNL-04: выплата не выдумывается при непол
       toDate: '2026-06-01',
     });
     expect(report.markets[0]!.redeemValue).toBeNull();
+  });
+
+  it('дробные покупки 0.1 + 0.7 при totalBought 0.8 — история полная (точная сумма, а не 0.7999…)', () => {
+    const report = new PnlCalculator(logger).compute({
+      positions: [position('Up', 'tok-up', true, 0.8, 0.4)],
+      fills: [buy('tok-up', 'Up', 0.1, 0, 60_000), buy('tok-up', 'Up', 0.7, 0, 120_000)],
+      fromDate: '2026-06-01',
+      toDate: '2026-06-01',
+    });
+    const market = report.markets[0]!;
+    expect(market.netShares?.toNumber()).toBe(0.8);
+    expect(market.redeemValue?.toNumber()).toBe(0.8);
   });
 
   it('вся история в окне → выплата 10 × $1', () => {
@@ -188,11 +224,19 @@ function tradesClient(trades: Record<string, unknown>[]): AccountTradesClient {
   } as unknown as AccountTradesClient;
 }
 
+/** Ставки по умолчанию: рынок сделок — крипто Up/Down (slug площадки). */
+const CRYPTO_RATES = ReportTakerFeeRates.fromPositions([
+  { ...position('Up', 'tok-up', true, 20, 0), slug: 'btc-updown-15m-1774231200' },
+]);
+
 /** Загружает сделки через аутентифицированный путь. */
-async function fetchTrades(trades: Record<string, unknown>[]): Promise<{ fills: NormalizedFill[]; skipped: number }> {
-  const fetcher = new TradesFetcher(tradesClient(trades), logger as never);
+async function fetchTrades(
+  trades: Record<string, unknown>[],
+  rates: PolymarketTakerFeeRateResolver = CRYPTO_RATES,
+): Promise<{ fills: NormalizedFill[]; skipped: number; unknownFees: number }> {
+  const fetcher = new TradesFetcher(tradesClient(trades), logger as never, rates);
   const fills = await fetcher.fetchAll({ makerAddress: OURS, fromTs: 0, toTs: 2_000_000_000 });
-  return { fills, skipped: fetcher.skippedWithoutOwnership };
+  return { fills, skipped: fetcher.skippedWithoutOwnership, unknownFees: fetcher.takerFillsWithUnknownFee };
 }
 
 describe('PNL-02: только сделки с доказанным владением', () => {
@@ -238,6 +282,40 @@ describe('PNL-03: суммы аутентифицированного пути �
     });
     expect(report.markets[0]!.fills[0]!.cashFlow.toNumber()).toBeCloseTo(-10.35, 9);
     expect(report.markets[0]!.fills[0]!.fee?.toNumber()).toBeCloseTo(0.35, 9);
+  });
+
+  it('рынок без опознанного семейства: комиссия неизвестна, крипто-ставка не подставляется', async () => {
+    // Прежде крипто-ставка применялась ко всем рынкам: у рынка без комиссии
+    // SELL 20 по 0.50 давал 9.65 вместо 10 и комиссию 0.35, которой не было.
+    const geopolitics = ReportTakerFeeRates.fromPositions([
+      { ...position('Yes', 'tok-up', true, 20, 0), slug: 'will-x-happen-2026', eventSlug: 'geopolitics-2026' },
+    ]);
+    const { fills, unknownFees } = await fetchTrades([trade({ side: 'SELL' })], geopolitics);
+    expect(fills[0]!.feeUsdc).toBeUndefined();
+    expect(fills[0]!.usdcSize.toNumber()).toBe(10);
+    expect(unknownFees).toBe(1);
+    const report = new PnlCalculator(logger).compute({
+      positions: [position('Up', 'tok-up', true, 20, 10)],
+      fills,
+      fromDate: '2026-06-01',
+      toDate: '2026-06-01',
+    });
+    expect(report.markets[0]!.fills[0]!.fee).toBeNull();
+  });
+
+  it('ставка рынка 0 — нулевая комиссия, перемещён ровно номинал', async () => {
+    const feeFree: PolymarketTakerFeeRateResolver = { getTakerFeeRate: () => Ok(0) };
+    const { fills } = await fetchTrades([trade({ side: 'SELL' })], feeFree);
+    expect(fills[0]!.feeUsdc?.toNumber()).toBe(0);
+    expect(fills[0]!.usdcSize.toNumber()).toBe(10);
+  });
+
+  it('ставка берётся у рынка КАЖДОЙ сделки', async () => {
+    const rates = jest.fn((_marketId: unknown) => Ok(0.07));
+    await fetchTrades([trade({ id: 'a', conditionId: '0xaaa' }), trade({ id: 'b', conditionId: '0xbbb' })], {
+      getTakerFeeRate: rates,
+    });
+    expect(rates.mock.calls.map(([marketId]) => String(marketId))).toEqual(['0xaaa', '0xbbb']);
   });
 
   it('MAKER: ровно номинал, комиссии нет', async () => {
@@ -304,6 +382,22 @@ describe('PNL-05: неполная позиция пропускается, а �
     expect(skipped).toBe(1);
   });
 
+  it('строка вне периода с неполными полями не считается пропущенной', async () => {
+    // Майская позиция без `curPrice` объявляла неполным июньский отчёт.
+    const may = { ...FULL, tokenId: 'tok-may', curPrice: null, timestamp: Date.parse('2026-05-15T12:00:00Z') };
+    const fetcher = new PositionsFetcher(positionsClient([FULL, may]), logger as never);
+    const { positions, skipped } = await fetcher.fetchAll({ wallet: '0xw', fromTs: FROM, toTs: TO });
+    expect(positions.map((p) => p.tokenId)).toEqual(['tok-up']);
+    expect(skipped).toBe(0);
+  });
+
+  it('slug рынка и события позиции доезжают до отчёта (по ним опознаётся ставка комиссии)', async () => {
+    const withSlugs = { ...FULL, slug: 'btc-updown-15m-1774231200', eventSlug: 'btc-up-or-down-15m' };
+    const fetcher = new PositionsFetcher(positionsClient([withSlugs]), logger as never);
+    const { positions } = await fetcher.fetchAll({ wallet: '0xw', fromTs: FROM, toTs: TO });
+    expect(positions[0]).toMatchObject({ slug: 'btc-updown-15m-1774231200', eventSlug: 'btc-up-or-down-15m' });
+  });
+
   it('число пропущенных доезжает до отчёта', () => {
     const report = new PnlCalculator(logger).compute({
       positions: [position('Up', 'tok-up', true, 10, 5)],
@@ -313,5 +407,49 @@ describe('PNL-05: неполная позиция пропускается, а �
       skippedPositions: 2,
     });
     expect(report.skippedPositions).toBe(2);
+  });
+});
+
+describe('пустой отчёт со всеми отброшенными позициями', () => {
+  /** Отчёт без рынков, в котором 3 позиции отброшены. */
+  function emptyReport(): PnlReport {
+    return new PnlCalculator(logger).compute({
+      positions: [],
+      fills: [],
+      fromDate: '2026-06-01',
+      toDate: '2026-06-01',
+      skippedPositions: 3,
+    });
+  }
+
+  it.each([
+    ['DailyRenderer', (report: PnlReport) => new DailyRenderer().render(report)],
+    ['DetailedRenderer', (report: PnlReport) => new DetailedRenderer().render(report)],
+  ])('%s показывает число пропущенных, а не только «нет рынков»', (_name, render) => {
+    const printed: string[] = [];
+    const spy = jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+    try {
+      render(emptyReport());
+    } finally {
+      spy.mockRestore();
+    }
+    const output = printed.join('\n');
+    expect(output).toContain('No resolved markets found');
+    expect(output).toContain('3 positions skipped: missing data');
+  });
+
+  it('по-настоящему пустой отчёт предупреждения не показывает', () => {
+    const printed: string[] = [];
+    const spy = jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+    try {
+      new DailyRenderer().render({ ...emptyReport(), skippedPositions: 0 });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(printed.join('\n')).not.toContain('positions skipped');
   });
 });

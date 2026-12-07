@@ -40,20 +40,30 @@
  * ### Суммы — после комиссии, как на публичном пути
  * `usdcSize` — фактически перемещённый USDC: BUY тейкера — номинал плюс
  * комиссия, SELL тейкера — номинал минус комиссия, мейкер — ровно номинал.
- * Комиссия по документированной ставке кладётся в `feeUsdc`. Раньше здесь
- * был номинал до комиссии, и выручка и денежный поток расходились с
- * публичным путём на величину комиссии.
+ * Комиссия кладётся в `feeUsdc`. Раньше здесь был номинал до комиссии, и
+ * выручка и денежный поток расходились с публичным путём на величину комиссии.
+ *
+ * ### Ставка — своего рынка, неизвестная — не подменяется
+ *
+ * Ставку taker-комиссии даёт порт `PolymarketTakerFeeRateResolver` по рынку
+ * КАЖДОЙ сделки. Раньше ко всем сделкам применялась крипто-ставка: у рынка без
+ * комиссии (или с другой ставкой) `usdcSize` и `feeUsdc` были неверны. Ставка
+ * `0` даёт нулевую комиссию. Неизвестная ставка — `feeUsdc` не заполняется
+ * (комиссия в отчёте — «—»), а `usdcSize` остаётся номиналом: сколько
+ * перемещено на самом деле, на этом пути не узнать.
  *
  * @example
  * ```typescript
- * const fetcher = new TradesFetcher(secureClient, logger);
+ * const fetcher = new TradesFetcher(secureClient, logger, ReportTakerFeeRates.fromPositions(positions));
  * const fills = await fetcher.fetchAll({ makerAddress, fromTs, toTs });
  * ```
  */
 
 import type { ILogger } from '@polymarket/logger';
 import type { ClobTrade } from '@polymarket/bindings/clob';
-import { POLYMARKET_CRYPTO_TAKER_FEE_RATE, calculatePolymarketTakerFeeNumber } from '@polymarket/fill/polymarket-fee';
+import type { PolymarketTakerFeeRateResolver } from '@polymarket/fill';
+import { calculatePolymarketTakerFeeNumber } from '@polymarket/fill/polymarket-fee';
+import { asMarketId } from '@polymarket/ids';
 import { money, price, quantity, timestamp } from './vo.js';
 import type { NormalizedFill } from '../types.js';
 
@@ -86,11 +96,21 @@ export class TradesFetcher {
   /**
    * @param _client - Аутентифицированный клиент SDK
    * @param _logger - Логгер
+   * @param _takerFeeRates - Ставка taker-комиссии по рынку сделки
    */
   constructor(
     private readonly _client: AccountTradesClient,
-    private readonly _logger: ILogger
+    private readonly _logger: ILogger,
+    private readonly _takerFeeRates: PolymarketTakerFeeRateResolver,
   ) {}
+
+  /** TAKER-сделки последней загрузки с неизвестной ставкой рынка. */
+  private _takerFillsWithUnknownFee = 0;
+
+  /** Сколько TAKER-сделок последней загрузки получили неизвестную комиссию. */
+  get takerFillsWithUnknownFee(): number {
+    return this._takerFillsWithUnknownFee;
+  }
 
   /** Сделки последней загрузки, пропущенные без доказательства владения. */
   private _skippedWithoutOwnership = 0;
@@ -141,6 +161,7 @@ export class TradesFetcher {
     });
 
     this._skippedWithoutOwnership = 0;
+    this._takerFillsWithUnknownFee = 0;
     const fills: NormalizedFill[] = [];
     for (const trade of confirmed) {
       fills.push(...this._normalizeTrade(trade, params.makerAddress));
@@ -152,6 +173,11 @@ export class TradesFetcher {
     );
     if (this._skippedWithoutOwnership > 0) {
       this._logger.warn(`Skipped ${this._skippedWithoutOwnership} trades without ownership proof`);
+    }
+    if (this._takerFillsWithUnknownFee > 0) {
+      this._logger.warn(
+        `${this._takerFillsWithUnknownFee} taker fills have an unknown fee: market fee rate is not known`,
+      );
     }
     return fills;
   }
@@ -214,28 +240,39 @@ export class TradesFetcher {
    * @returns Fill с суммой после комиссии
    *
    * @remarks
-   * Комиссия — по документированной ставке crypto-рынков (поле `feeRateBps`
-   * эндпоинт не заполняет). `usdcSize` — фактически перемещённый USDC: BUY
-   * платит номинал плюс комиссию, SELL получает номинал минус комиссию.
+   * Комиссия — по ставке РЫНКА сделки из `PolymarketTakerFeeRateResolver`
+   * (поле `feeRateBps` эндпоинт не заполняет). `usdcSize` — фактически
+   * перемещённый USDC: BUY платит номинал плюс комиссию, SELL получает номинал
+   * минус комиссию. Ставка рынка неизвестна — комиссия не заполняется, а
+   * `usdcSize` остаётся номиналом.
    */
   private _topLevelTakerFill(trade: ClobTrade): NormalizedFill {
     const size = Number(trade.size);
     const executionPrice = Number(trade.price);
     const gross = size * executionPrice;
-    const fee = calculatePolymarketTakerFeeNumber(size, executionPrice, POLYMARKET_CRYPTO_TAKER_FEE_RATE);
     const side = trade.side as NormalizedFill['side'];
-    return {
+    const base = {
       transactionHash: trade.transactionHash,
       market: trade.conditionId,
       asset_id: trade.tokenId,
       side,
       size: quantity(size),
       price: price(executionPrice),
-      usdcSize: money(side === 'BUY' ? gross + fee : gross - fee),
-      feeUsdc: money(fee),
       matchedAt: timestamp(Date.parse(trade.matchedAt)),
       outcome: trade.outcome,
-      liquidityRole: 'TAKER',
+      liquidityRole: 'TAKER' as const,
+    };
+    const marketId = asMarketId(String(trade.conditionId));
+    const rate = marketId === undefined ? undefined : this._takerFeeRates.getTakerFeeRate(marketId);
+    if (rate === undefined || !rate.ok) {
+      this._takerFillsWithUnknownFee += 1;
+      return { ...base, usdcSize: money(gross) };
+    }
+    const fee = calculatePolymarketTakerFeeNumber(size, executionPrice, rate.value);
+    return {
+      ...base,
+      usdcSize: money(side === 'BUY' ? gross + fee : gross - fee),
+      feeUsdc: money(fee),
     };
   }
 }

@@ -61,7 +61,7 @@
 
 import type { ILogger } from '@polymarket/logger';
 import type { Money } from '@polymarket/value-objects';
-import { money, ratio, signedQuantity, subMoney, sumMoney } from './vo.js';
+import { money, quantityDifference, ratio, subMoney, sumMoney, sumQuantities } from './vo.js';
 import type {
   DailyPnl,
   FillRecord,
@@ -149,8 +149,10 @@ export class PnlCalculator {
     // Иначе сумма выдавала бы частичное значение за полное.
     const allFeesKnown = records.length > 0 && records.every((r) => r.fee !== null);
 
-    const shares = (side: FillRecord['side']): number =>
-      records.reduce((acc, r) => (r.side === side ? acc + r.size.toNumber() : acc), 0);
+    // Точные суммы: в `number` 0.1 + 0.7 = 0.7999999999999999, и покупки,
+    // целиком лежащие в окне, выглядели бы неполной историей.
+    const shares = (side: FillRecord['side']) =>
+      sumQuantities(records.filter((r) => r.side === side).map((r) => r.size));
 
     const sellProceeds = sumMoney(
       records.filter((r) => r.side === 'SELL').map((r) => r.notional)
@@ -161,8 +163,9 @@ export class PnlCalculator {
     // иначе давал «0 токенов, $0 выплаты» при реальной выплате, а продажа
     // части такого лота — отрицательный остаток. Неполная история — `null`
     // («нет данных»), а не ноль.
-    const historyInWindow = shares('BUY') >= position.totalBought.toNumber();
-    const netShares = historyInWindow ? signedQuantity(shares('BUY') - shares('SELL')) : null;
+    const bought = shares('BUY');
+    const historyInWindow = bought.isGreaterThanOrEqual(position.totalBought);
+    const netShares = historyInWindow ? quantityDifference(bought, shares('SELL')) : null;
     const redeemable = netShares !== null && netShares.isPositive() ? netShares.toNumber() : 0;
     const redeemValue = netShares === null ? null : money(redeemable * redemptionPrice(position.valuation));
     const netPnl = position.realizedPnl;

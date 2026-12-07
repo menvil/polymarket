@@ -213,6 +213,16 @@ export interface PositionPnl {
   realizedPnl: Money;
   /** Позиция закрыта (из `listClosedPositions`) */
   closed: boolean;
+  /**
+   * Slug рынка у площадки (`btc-updown-15m-1765…`); `undefined`, если не дан.
+   *
+   * @remarks
+   * Нужен, чтобы узнать семейство рынка и его ставку taker-комиссии: поле
+   * ставки в сделках CLOB приходит `"0"`.
+   */
+  slug?: string;
+  /** Slug события у площадки (`bitcoin-up-or-down-august-19-8am-et`) */
+  eventSlug?: string;
   /** Момент закрытия; для открытых позиций отсутствует */
   closedAt?: Timestamp;
   /** Дата окончания рынка (ISO) */

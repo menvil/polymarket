@@ -53,6 +53,10 @@ type SdkPosition = {
   readonly curPrice?: unknown;
   readonly timestamp?: unknown;
   readonly endDate?: string | null;
+  /** Slug рынка у площадки — по нему опознаётся семейство и ставка комиссии */
+  readonly slug?: string | null;
+  /** Slug события у площадки */
+  readonly eventSlug?: string | null;
 };
 
 /** Результат загрузки позиций. */
@@ -143,6 +147,13 @@ export class PositionsFetcher {
     for await (const page of this._client.listClosedPositions({ user: params.wallet })) {
       for (const p of page.items) {
         scanned += 1;
+        // Строка с валидным моментом закрытия вне периода к отчёту не
+        // относится — её прочие поля не проверяются и в «пропущенные» она не
+        // попадает. Иначе майская позиция без `curPrice` объявляла бы неполным
+        // июньский отчёт. Строки без момента и неполные строки периода
+        // считаются как раньше.
+        const knownClosedAtMs = finite(p.timestamp);
+        if (knownClosedAtMs !== undefined && (knownClosedAtMs < fromMs || knownClosedAtMs > toMs)) continue;
         const read = this._readPosition(p, true);
         if (typeof read === 'string') {
           skip(read);
@@ -242,6 +253,8 @@ export class PositionsFetcher {
       closed,
       ...(closedAt !== undefined ? { closedAt } : {}),
       endDate: p.endDate ?? undefined,
+      ...(typeof p.slug === 'string' && p.slug.length > 0 ? { slug: p.slug } : {}),
+      ...(typeof p.eventSlug === 'string' && p.eventSlug.length > 0 ? { eventSlug: p.eventSlug } : {}),
     };
   }
 }

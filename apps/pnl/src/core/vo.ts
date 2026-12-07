@@ -198,6 +198,46 @@ export function sumMoney(values: Money[]): Money {
 }
 
 /**
+ * Точная сумма количеств — в десятичной арифметике VO, а не в `number`.
+ *
+ * @param values - Слагаемые
+ * @returns Сумма (`0` для пустого списка)
+ * @throws {Error} Если сложение не удалось
+ *
+ * @remarks
+ * Сумма `number` теряет точность: `0.1 + 0.7` даёт `0.7999999999999999`, и
+ * сравнение с итогом площадки `0.8` ломалось. Сравнивать нужно точные суммы.
+ *
+ * @example
+ * ```typescript
+ * sumQuantities([quantity(0.1), quantity(0.7)]).equals(quantity(0.8)); // true
+ * ```
+ */
+export function sumQuantities(values: readonly Quantity[]): Quantity {
+  return values.reduce<Quantity>(
+    (acc, q) => expect(QuantityService.add(acc, q), 'quantity sum'),
+    quantity(0)
+  );
+}
+
+/**
+ * Точная знаковая разность количеств.
+ *
+ * @param a - Уменьшаемое
+ * @param b - Вычитаемое
+ * @returns `a − b` без ошибки округления `number`
+ * @throws {Error} Если разность не удалось представить
+ *
+ * @example
+ * ```typescript
+ * quantityDifference(quantity(0.8), sumQuantities([quantity(0.1), quantity(0.7)])).isZero(); // true
+ * ```
+ */
+export function quantityDifference(a: Quantity, b: Quantity): SignedQuantity {
+  return expect(SignedQuantityService.create(a.value().minus(b.value())), 'quantity difference');
+}
+
+/**
  * Вычитает одну денежную величину из другой.
  *
  * @param a - Уменьшаемое

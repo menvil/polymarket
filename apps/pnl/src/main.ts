@@ -40,6 +40,7 @@ import { parseConfig } from './PnlConfig.js';
 import { ActivityFetcher } from './core/ActivityFetcher.js';
 import { PositionsFetcher } from './core/PositionsFetcher.js';
 import { TradesFetcher } from './core/TradesFetcher.js';
+import { ReportTakerFeeRates } from './core/TakerFeeRates.js';
 import { createEthersSigner } from './core/EthersSigner.js';
 import { PnlCalculator } from './core/PnlCalculator.js';
 import { DailyRenderer } from './renderers/DailyRenderer.js';
@@ -82,10 +83,19 @@ async function main(): Promise<void> {
 
   const period = { fromTs: config.fromTs, toTs: config.toTs };
 
-  // ── Шаг 1: Сделки ───────────────────────────────────────────────────────────
-  // С креденшелами берём аутентифицированный путь — только он несёт ставку
-  // комиссии и роль MAKER/TAKER. Без них публичная лента: те же сделки,
-  // но комиссия останется внутри realizedPnl и в отчёте будет `—`.
+  // ── Шаг 1: Позиции с реализованным PnL ──────────────────────────────────────
+  // Позиции — первыми: их slug-и рынков определяют ставку taker-комиссии
+  // сделок аутентифицированного пути (поле ставки в сделках приходит "0").
+  const { positions: closedPositions, skipped: skippedPositions } = await positions.fetchAll({
+    wallet: config.wallet,
+    includeOpen: config.includeOpen,
+    ...period,
+  });
+
+  // ── Шаг 2: Сделки ───────────────────────────────────────────────────────────
+  // С креденшелами берём аутентифицированный путь — только он несёт роль
+  // MAKER/TAKER. Без них публичная лента: те же сделки, комиссия там
+  // измеряется по фактически перемещённому USDC.
   const fills = config.credentials === undefined
     ? await activity.fetchAll({ wallet: config.wallet, ...period })
     : await (async () => {
@@ -99,7 +109,7 @@ async function main(): Promise<void> {
             passphrase: apiPassphrase,
           },
         });
-        return new TradesFetcher(secure, logger).fetchAll({
+        return new TradesFetcher(secure, logger, ReportTakerFeeRates.fromPositions(closedPositions)).fetchAll({
           makerAddress: config.wallet,
           ...period,
         });
@@ -110,13 +120,6 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(fills, null, 2));
     return;
   }
-
-  // ── Шаг 2: Позиции с реализованным PnL ──────────────────────────────────────
-  const { positions: closedPositions, skipped: skippedPositions } = await positions.fetchAll({
-    wallet: config.wallet,
-    includeOpen: config.includeOpen,
-    ...period,
-  });
 
   // В машинном режиме пустой период — тоже результат: отдаём отчёт
   // установленной формы с нулями, а не прозу, которую нечем разобрать.
