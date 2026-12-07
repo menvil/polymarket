@@ -1,0 +1,23 @@
+packages/domain/entities/portfolio/docs/portfolio-entity.md
+  s_229ddb4e5aa529::t_6effae98fbaba1 316,323-326
+packages/domain/entities/order/docs/order.md
+  s_229ddb4e5aa529::t_6effae98fbaba1 156-160
+packages/domain/entities/order/src/Order.ts
+  s_229ddb4e5aa529::t_6effae98fbaba1 305-308
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "ac361d338377c1bac82abf0cb65a81a8d4d8ef45",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
