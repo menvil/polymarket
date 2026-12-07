@@ -186,10 +186,13 @@ describe('CTRL-01: claim рынка без единой записи снима�
     await dispose(contour);
   });
 
-  it('claim в OPENING не снимается и после истечения; когда приобретение завершилось — снимает следующий проход', async () => {
+  it('claim в OPENING не снимается и после истечения; завершившись, просроченное приобретение откатывается само', async () => {
     // Сверка трогает только ACTIVE: снять claim идущей транзакции значило бы
-    // вмешаться в её откат. Завершившись, приобретение либо откатывается само
-    // (claim-а нет), либо даёт ACTIVE — и тогда рынок подхватывает сверка.
+    // вмешаться в её откат. Просроченное приобретение ACTIVE не станет вовсе:
+    // при коммите контроллер перепроверяет старт рынка и откатывает
+    // транзакцию (`already-started`) — claim исчезает вместе с ней. Утечь может
+    // только приобретение, которое не завершается никогда (нет срока у
+    // `subscribeMarket()`), — это отдельная задача.
     const entry = makeEntry({ id: 'btc-5m-1' });
     const contour = makeContour([entry]);
     contour.recorder.start();
@@ -209,10 +212,13 @@ describe('CTRL-01: claim рынка без единой записи снима�
 
     contour.subscriptions.source.rtdsHold = undefined;
     gate.resolve();
-    await acquiring;
+    // Ноль claim-ов дал бы и любой другой исход — проверяем, что это именно откат.
+    await expect(acquiring).resolves.toMatchObject({ status: 'rejected', reason: 'already-started' });
+    expect(controller.getStats().claims).toBe(0);
     await contour.lifecycle.runOnce();
     expect(controller.getStats().claims).toBe(0);
     expect(controller.getStats().activeMarkets).toBe(0);
+    expect(contour.lifecycle.getStats().silentClaimsReleased).toBe(0);
     await dispose(contour);
   });
 
