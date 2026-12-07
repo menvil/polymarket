@@ -518,6 +518,10 @@ function checkpointConfig(runDir: string): DataCollectorConfig {
     control: {
       acquireLimit: MAX_MARKETS,
       tickMs: 5_000,
+      // Обязательное поле: без него таймер получал undefined (1 мс), и
+      // лестница остановки бросалась сразу; рантайм теперь отвергает такой
+      // конфиг. Production-бюджет.
+      shutdownDeadlineMs: 30_000,
     },
     // Production-значения границы и резолюции: прогон проверяет ТУ ЖЕ
     // политику, что работает в бою, а не облегчённую.

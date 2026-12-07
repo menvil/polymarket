@@ -44,6 +44,7 @@ import { createPublicClient } from '@polymarket/client';
 import type { ILogger } from '@polymarket/logger';
 import type { IClock } from '@polymarket/time';
 import { LiveHighResolutionClock, MessageMetadataGenerator } from '@polymarket/messages';
+import type { IHighResolutionClock } from '@polymarket/messages';
 import { ExternalMessageBus } from '@polymarket/external-message-bus';
 import { PolymarketMarketDiscovery, PolymarketSource } from '@polymarket/polymarket-v2';
 import type { PolymarketExternalMessage } from '@polymarket/polymarket-v2';
@@ -112,6 +113,20 @@ export interface CreateDataCollectorOptions {
   readonly bus?: ContourBus;
   /** Общий SDK-клиент. Если не передан — создаётся фабрикой. */
   readonly client?: ContourPolymarketClient;
+  /**
+   * High-resolution источник времени metadata.
+   *
+   * @defaultValue `new LiveHighResolutionClock()` — production-поведение
+   *
+   * @remarks
+   * Генератор metadata при наличии этого источника НЕ читает `clock` вовсе.
+   * Поэтому композиция с инъецированными часами (replay, PaperClock) и
+   * безусловным live-источником расходилась: lifecycle жил по инъецированным
+   * часам, а `createdAt` сообщений (и через ingress — `firstObservedAtMs` и
+   * окна CEX) — по настоящим. `null` — без high-resolution источника: время
+   * metadata берётся из `clock` с точностью до миллисекунды.
+   */
+  readonly highResolutionClock?: IHighResolutionClock | null;
 }
 
 /** Результат сборки контура. */
@@ -122,6 +137,8 @@ export interface CreatedDataCollector {
   readonly bus: ContourBus;
   /** Общий SDK-клиент контура (для диагностики; закрывает его `collector.close()`). */
   readonly client: ContourPolymarketClient;
+  /** Генератор metadata контура (один на процесс; для проверки источника времени). */
+  readonly metadataGenerator: MessageMetadataGenerator;
 }
 
 /**
@@ -230,9 +247,11 @@ export function createDataCollector(options: CreateDataCollectorOptions): Create
         ? { environment: config.polymarket.environment }
         : {},
     );
+  const highResolutionClock =
+    options.highResolutionClock === undefined ? new LiveHighResolutionClock() : options.highResolutionClock;
   const metadataGenerator = new MessageMetadataGenerator({
     clock,
-    highResolutionClock: new LiveHighResolutionClock(),
+    ...(highResolutionClock !== null ? { highResolutionClock } : {}),
   });
 
   // ── Storage-политики (общий корень датасетов) ─────────────────────────
@@ -382,5 +401,5 @@ export function createDataCollector(options: CreateDataCollectorOptions): Create
     logger,
   });
 
-  return { collector, bus, client };
+  return { collector, bus, client, metadataGenerator };
 }

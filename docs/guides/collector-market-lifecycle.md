@@ -273,6 +273,11 @@ CEX controller close → PM controller close → PM source close
 (иначе истёкший рынок остался бы без архива, а его незавершённый `.jsonl`
 забрал бы startup cleanup), и только потом снимаются физические подписки.
 
+`PM controller close` и `client.closeSubscriptions` ждут неотменяемых вызовов
+SDK без срока (приобретение рынка на зависшем рукопожатии). Поэтому каждый из них
+получает четверть оставшегося бюджета, после чего лестница идёт к `bus.drain` и
+`recorder.close` без него. Подробно — в `apps/collect-data/docs/collect-data.md`.
+
 ## CEX не привязан к PM lifecycle
 
 Истёкший BTC 5m рынок Polymarket НЕ означает остановку Binance/Bybit/OKX. CEX
@@ -301,7 +306,7 @@ CexPolicy → CexSubscriptionController → CexSource → ExternalMessageBus
 таймаут не наступает никогда и рынок не архивируется вовсе — обе опечатки
 выглядели бы как работающая конфигурация.
 | `control.acquireLimit` | `DATA_COLLECTION_MAX_MARKETS` | `10` | сколько первых кандидатов плана приобретать за тик |
-| `control.tickMs` | `COLLECTOR_CONTROL_TICK_MS` | `5000` | каденция control-цикла (границу датасета НЕ определяет) |
+| `control.tickMs` | `COLLECTOR_CONTROL_TICK_MS` | `5000` | каденция каждого активного независимого control-цикла (CEX-цикл есть, только если настроены биржи; границу датасета НЕ определяет) |
 
 ## Диагностика
 

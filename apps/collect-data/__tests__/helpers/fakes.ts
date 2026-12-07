@@ -211,12 +211,17 @@ export class FakeRecorder implements CollectorRecorder {
 export class FakePolymarketStorage implements CollectorPolymarketStorage {
   public cleanupFailure: Error | undefined;
   public cleanupCalls = 0;
+  /** Если задан — cleanup завершается только после него (зависший диск). */
+  public cleanupHold: Promise<void> | undefined;
 
   public constructor(private readonly _log: CallLog) {}
 
   public async cleanup(): Promise<void> {
     this._log.record('polymarketStorage.cleanup');
     this.cleanupCalls++;
+    if (this.cleanupHold !== undefined) {
+      await this.cleanupHold;
+    }
     if (this.cleanupFailure !== undefined) {
       throw this.cleanupFailure;
     }
@@ -289,11 +294,16 @@ export class FakePolymarketSource implements CollectorPolymarketSource {
 /** Порт SDK-клиента: закрытие shared realtime. */
 export class FakePolymarketClient implements CollectorPolymarketClient {
   public closeCalls = 0;
+  /** `closeSubscriptions()` не завершается: SDK ждёт зависшее рукопожатие. */
+  public holdCloseSubscriptions = false;
 
   public constructor(private readonly _log: CallLog) {}
 
   public async closeSubscriptions(): Promise<void> {
     this._log.record('polymarketClient.closeSubscriptions');
+    if (this.holdCloseSubscriptions) {
+      await new Promise<void>(() => undefined);
+    }
     this.closeCalls++;
   }
 }
@@ -344,11 +354,16 @@ const EMPTY_PM_CONTROLLER_STATS: PolymarketSubscriptionControllerStats = {
 /** Порт PM-контроллера: close + статистика. */
 export class FakePolymarketController implements CollectorPolymarketController {
   public closeCalls = 0;
+  /** `close()` не завершается: контроллер ждёт приобретение, повисшее в `subscribeMarket()`. */
+  public holdClose = false;
 
   public constructor(private readonly _log: CallLog) {}
 
   public async close(): Promise<void> {
     this._log.record('polymarketController.close');
+    if (this.holdClose) {
+      await new Promise<void>(() => undefined);
+    }
     this.closeCalls++;
   }
   public getStats(): PolymarketSubscriptionControllerStats {

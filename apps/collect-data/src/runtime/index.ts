@@ -22,6 +22,8 @@ export type {
   CollectorRecorder,
   DataCollectorComponents,
   DataCollectorDependencies,
+  ControlLaneName,
+  ControlLaneStatus,
   DataCollectorState,
   DataCollectorStatus,
 } from './DataCollector.js';

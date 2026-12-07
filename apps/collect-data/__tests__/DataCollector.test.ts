@@ -103,19 +103,15 @@ describe('DataCollector.tick() — спрос через control-plane', () => {
     await collector.close();
   });
 
-  it('CEX-сверка получает `ranAt` PM-прохода, а не момент ДО обхода каталога', async () => {
+  it('CEX-сверка читает часы сама — не ждёт и не наследует момент PM-прохода', async () => {
+    // CEX-решение не должно делить судьбу Gamma и SDK Polymarket: циклы
+    // независимы, и CEX берёт свежие показания часов прямо перед сверкой.
     const { contour, collector } = makeCollector({ cex: true });
     await collector.start();
     await collector.tick();
 
-    // `runOnce` читает часы уже после discovery.refresh() и возвращает этот
-    // момент как `ranAt` — именно он и есть момент решения тика.
-    const ranAt = contour.polymarketControlRuntime.ranAt;
-    expect(ranAt).toBeDefined();
-    expect(contour.cexController.momentsSeen).toContain(ranAt);
-    // Момент тика строго ПОЗЖЕ показаний часов рантайма (18:00:00), то есть
-    // это не устаревший снимок, взятый до сетевого обхода каталога.
-    expect(ranAt?.toNumber()).toBeGreaterThan(Date.parse('2026-09-01T18:00:00.000Z'));
+    expect(contour.cexController.momentsSeen.length).toBeGreaterThanOrEqual(1);
+    expect(contour.cexController.momentsSeen[0]?.toNumber()).toBe(Date.parse('2026-09-01T18:00:00.000Z'));
 
     await collector.close();
   });
@@ -143,12 +139,10 @@ describe('DataCollector.tick() — спрос через control-plane', () => {
 
     expect(contour.lifecycle.runOnceCalls).toBeGreaterThanOrEqual(1);
     expect(contour.finalizer.runOnceCalls).toBeGreaterThanOrEqual(1);
-    // Порядок внутри тика: спрос → lifecycle → финализация замороженных.
-    expect(contour.log.orderOf('cexController.reconcile')).toBeLessThan(
+    // Lifecycle — в PM-цикле, строго ПОСЛЕ его прохода: снос сирот опирается
+    // на то, что claim-ы приобретений этого тика уже на месте.
+    expect(contour.log.orderOf('pmControlRuntime.runOnce')).toBeLessThan(
       contour.log.orderOf('lifecycle.runOnce'),
-    );
-    expect(contour.log.orderOf('lifecycle.runOnce')).toBeLessThan(
-      contour.log.orderOf('finalizer.runOnce'),
     );
 
     await collector.close();
@@ -233,6 +227,39 @@ describe('DataCollector.close() — лестница остановки', () => 
     expect(collector.state).toBe('stopped');
   });
 
+  it('приобретение, повисшее в subscribeMarket(), не лишает recorder сброса буферов', async () => {
+    // PM-контроллер дожидается идущих приобретений, а `subscribeMarket()` на
+    // зависшем рукопожатии ждёт до ~301 с. Без доли бюджета шаг съедал всю
+    // остановку: bus.drain и recorder.close не выполнялись вовсе.
+    const { contour, collector } = makeCollector();
+    await collector.start();
+    contour.polymarketController.holdClose = true;
+
+    const startedAt = Date.now();
+    await collector.close();
+
+    // Главная проверка — recorder закрыт; время — с запасом на планировщик CI,
+    // как в соседних тестах бюджета.
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(contour.log.calls).toContain('polymarketSource.close');
+    expect(contour.log.calls).toContain('bus.drain');
+    expect(contour.recorder.closeCalls).toBe(1);
+    expect(contour.log.calls).toContain('bus.close');
+    expect(collector.state).toBe('stopped');
+  });
+
+  it('closeSubscriptions(), ждущий зависшее рукопожатие, не лишает recorder сброса буферов', async () => {
+    const { contour, collector } = makeCollector();
+    await collector.start();
+    contour.polymarketClient.holdCloseSubscriptions = true;
+
+    await collector.close();
+
+    expect(contour.log.calls).toContain('bus.drain');
+    expect(contour.recorder.closeCalls).toBe(1);
+    expect(contour.log.calls).toContain('bus.close');
+  });
+
   it('идемпотентна: повторный close() возвращает тот же результат', async () => {
     const { contour, collector } = makeCollector();
     await collector.start();
@@ -265,14 +292,109 @@ describe('DataCollector.close() — лестница остановки', () => 
 });
 
 describe('DataCollector — гонка запуска и остановки', () => {
-  it('close(), пришедший во время start(), дожидается подъёма и гасит контур', async () => {
+  it('close(), пришедший во время start(), прерывает подъём: recorder и тики не стартуют', async () => {
     const { contour, collector } = makeCollector();
     const starting = collector.start();
     const closing = collector.close();
     await Promise.all([starting, closing]);
 
     expect(collector.state).toBe('stopped');
+    // Остановку запросили до старта recorder — поднимать контур, чтобы тут же
+    // его гасить, незачем: откатывается только общая шина.
+    expect(contour.recorder.startCalls).toBe(0);
+    expect(contour.log.calls).toContain('bus.close');
+    expect(contour.log.calls).not.toContain('pmControlRuntime.runOnce');
+  });
+
+  it('бюджет остановки идёт от запроса: зависший startup cleanup не держит close()', async () => {
+    // RUN-02: раньше close() ждал запуск без предела, а таймер бюджета
+    // создавался только в лестнице — после того, как запуск закончится.
+    const { contour, collector } = makeCollector();
+    let releaseCleanup!: () => void;
+    contour.polymarketStorage.cleanupHold = new Promise<void>((resolve) => {
+      releaseCleanup = resolve;
+    });
+    const starting = collector.start();
+
+    const startedAt = Date.now();
+    await collector.close();
+    expect(Date.now() - startedAt).toBeLessThan(2_000); // бюджет 500 мс
+    expect(collector.state).toBe('stopped');
+
+    // Cleanup освободился ПОСЛЕ остановки: контур не должен подняться.
+    releaseCleanup();
+    await starting;
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(collector.state).toBe('stopped');
+    expect(contour.recorder.startCalls).toBe(0);
+    // После запроса остановки запуск не делает больше никакой работы.
+    expect(contour.cexStorage.cleanupCalls).toBe(0);
+    expect(contour.log.calls).not.toContain('pmControlRuntime.runOnce');
+  });
+});
+
+describe('циклы control-тика независимы (CTRL-05)', () => {
+  it('зависший PM-проход не останавливает CEX-сверку и финализатор', async () => {
+    // Раньше все шаги шли одной цепочкой, и повисший PM-проход (subscribe()
+    // SDK без таймаута) останавливал всё остальное молча.
+    const contour = makeFakeContour({ cex: true });
+    const collector = new DataCollector({
+      components: contour.components,
+      control: { ...CONTROL, tickMs: 10 },
+      clock: new FakeClock(),
+      logger: new CapturingLogger(),
+    });
+    contour.polymarketControlRuntime.hold = true;
+    await collector.start();
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+
+    // PM-цикл single-flight: повисший проход не плодит параллельные копии.
+    expect(contour.polymarketControlRuntime.demandsSeen).toHaveLength(1);
+    // Lifecycle — в PM-цикле и ждёт его, а CEX и финализатор работают.
+    expect(contour.lifecycle.runOnceCalls).toBe(0);
+    expect(contour.cexController.demandsSeen.length).toBeGreaterThanOrEqual(3);
+    expect(contour.finalizer.runOnceCalls).toBeGreaterThanOrEqual(3);
+
+    const lanes = collector.status().controlLanes;
+    expect(lanes.map((lane) => lane.name)).toEqual(['polymarket', 'cex', 'finalization']);
+    expect(lanes[0]?.running).toBe(true);
+    expect(lanes[0]?.runningForMs).toBeGreaterThanOrEqual(100);
+    expect(lanes[0]?.runs).toBe(0);
+    expect(lanes[2]?.runs).toBeGreaterThanOrEqual(3);
+
+    const startedAt = Date.now();
+    await collector.close();
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+  });
+
+  it('остановка при повисшем PM-проходе всё равно проходит лестницу: буферы сбрасываются', async () => {
+    // Ждать повисший проход весь бюджет значило бы не выполнить ни одного
+    // шага: recorder не закрыт (буферы не сброшены), source не закрыт.
+    const { contour, collector } = makeCollector();
+    contour.polymarketControlRuntime.hold = true;
+    await collector.start();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+    const startedAt = Date.now();
+    await collector.close();
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
     expect(contour.recorder.closeCalls).toBe(1);
+    expect(contour.log.calls).toContain('polymarketSource.close');
+    expect(contour.log.calls).toContain('bus.close');
+  });
+
+  it('ручной tick() присоединяется к идущему проходу, а не запускает второй', async () => {
+    const { contour, collector } = makeCollector();
+    contour.polymarketControlRuntime.hold = true;
+    await collector.start();
+    const first = collector.tick();
+    const second = collector.tick();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+    expect(contour.polymarketControlRuntime.demandsSeen).toHaveLength(1);
+    await collector.close();
+    void first.catch(() => undefined);
+    void second.catch(() => undefined);
   });
 });
 
