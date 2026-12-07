@@ -313,12 +313,17 @@ BUY  order placed:    reserveForOrder(notional)  → деньги available → 
 BUY  fill received:   applyFill(fill, { positionId, reservedNotional })
                                                  → reserved −reservedNotional → available,
                                                    available −(номинал по цене сделки + комиссия)
-BUY  order cancelled: releaseReservation(notional) → reserved → available
+BUY  order cancelled: releaseReservation(remainingReservation) → остаток резерва → available
 SELL order placed:    reserveTokens(id, qty)     → токены available → reserved
 SELL fill received:   applyFill(fill, { positionId })
                                                  → reserved −size, available +(номинал−комиссия)
 SELL order cancelled: releaseTokens(id, qty)     → reserved → available
 ```
+
+При отмене BUY освобождается только **остаток** резервации заявки: часть уже
+снята исполнениями (`reservedNotional` каждого `applyFill`). Освобождение полного
+номинала после частичного исполнения превысило бы резерв
+(`INSUFFICIENT_RESERVED`).
 
 **BUY: снятие резервации и оплата — разные суммы.** Резервация держалась по
 цене ЗАЯВКИ, а оплачивается поток самой сделки (`fill.getNetCashFlow()`):
