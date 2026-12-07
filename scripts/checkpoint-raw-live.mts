@@ -1221,7 +1221,9 @@ function validateArtifacts(
 
   // ── Polymarket ────────────────────────────────────────────────────────
   for (const file of pmFiles) {
-    if (file.endsWith('.jsonl') && !file.endsWith('.jsonl.gz')) {
+    // Незавершённый PM-датасет — staging `.jsonl.part`. Готовый `.jsonl` (запуск
+    // без сжатия) незавершённым не считается.
+    if (file.endsWith('.jsonl.part')) {
       report.pmIncompleteFiles.push(file);
       continue;
     }
