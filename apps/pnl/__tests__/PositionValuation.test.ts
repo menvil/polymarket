@@ -8,7 +8,7 @@
  */
 import { PnlCalculator } from '../src/core/PnlCalculator.js';
 import { hasWon, redemptionPrice } from '../src/types.js';
-import type { PositionPnl, PositionValuation } from '../src/types.js';
+import type { NormalizedFill, PositionPnl, PositionValuation } from '../src/types.js';
 import { money, price, quantity, timestamp } from '../src/core/vo.js';
 
 const silentLogger = {
@@ -23,6 +23,7 @@ const silentLogger = {
 function positionWith(valuation: PositionValuation, realizedPnl: number): PositionPnl {
   return {
     conditionId: '0xabc',
+    tokenId: 'tok-up',
     title: 'Bitcoin Up or Down',
     outcome: 'Up',
     outcomeIndex: 0,
@@ -67,19 +68,28 @@ describe('PnlCalculator: выплата по оценке позиции', () =>
   const period = { fromDate: '2026-06-01', toDate: '2026-06-06' };
 
   it('открытая позиция оценивается по котировке, а не по 1/0', () => {
+    // Вся история позиции в окне (купили 10), иначе выплата неизвестна.
+    const bought: NormalizedFill = {
+      transactionHash: '0xtx',
+      market: '0xabc',
+      asset_id: 'tok-up',
+      side: 'BUY',
+      size: quantity(10),
+      price: price(0.5),
+      usdcSize: money(5),
+      matchedAt: timestamp(1780272000_000),
+    };
     const report = calc.compute({
       positions: [positionWith({ state: 'OPEN', price: price(0.62) }, 1.2)],
-      fills: [],
+      fills: [bought],
       ...period,
     });
 
     const market = report.markets[0];
     expect(market).toBeDefined();
     expect(market?.valuation.state).toBe('OPEN');
-    // Сделок нет → остаток нулевой → выплата нулевая. Проверяем, что
-    // открытая позиция не подставила выплату 1.0 просто потому, что
-    // котировка высокая.
-    expect(market?.redeemValue.toNumber()).toBe(0);
+    // 10 × котировка 0.62, а не 10 × 1.0 просто потому, что котировка высокая.
+    expect(market?.redeemValue?.toNumber()).toBeCloseTo(6.2, 9);
   });
 
   it('netPnl берётся у площадки, а не выводится из оценки', () => {

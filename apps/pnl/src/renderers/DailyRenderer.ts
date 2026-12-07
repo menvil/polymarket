@@ -70,6 +70,11 @@ export class DailyRenderer {
 
     if (report.totalMarkets === 0) {
       lines.push('  No resolved markets found for the given period.');
+      // Пустой отчёт, в котором все позиции отброшены, не должен выглядеть
+      // как «торгов не было».
+      if (report.skippedPositions > 0) {
+        lines.push(`  ${report.skippedPositions} positions skipped: missing data`);
+      }
       lines.push('');
       console.log(lines.join('\n'));
       return;
@@ -109,6 +114,10 @@ export class DailyRenderer {
     }
 
     lines.push(`  Total fees: ${fmtOptional(report.fees, fmtMoney)}`);
+    if (report.skippedPositions > 0) {
+      // Итоги не должны выглядеть полными, когда часть позиций выпала.
+      lines.push(`  ${report.skippedPositions} positions skipped: missing data`);
+    }
     lines.push('');
 
     console.log(lines.join('\n'));

@@ -16,7 +16,8 @@
  * ```text
  * entryCost    = avgPrice × totalBought        // из позиции
  * sellProceeds = Σ SELL.usdcSize               // из ленты сделок
- * netShares    = Σ BUY.size − Σ SELL.size      // из ленты сделок
+ * netShares    = Σ BUY.size − Σ SELL.size      // из ленты сделок; null, если
+ *                                              // покупки позиции не все в окне
  * redeemValue  = netShares × redemptionPrice   // 1/0 после резолюции, котировка до
  * netPnl       = realizedPnl                   // ← авторитет площадки
  * roi          = netPnl / entryCost
@@ -60,11 +61,7 @@
 
 import type { ILogger } from '@polymarket/logger';
 import type { Money } from '@polymarket/value-objects';
-import { money, ratio, signedQuantity, subMoney, sumMoney } from './vo.js';
-import {
-  POLYMARKET_CRYPTO_TAKER_FEE_RATE,
-  calculatePolymarketTakerFeeNumber,
-} from '@polymarket/fill/polymarket-fee';
+import { money, quantityDifference, ratio, subMoney, sumMoney, sumQuantities } from './vo.js';
 import type {
   DailyPnl,
   FillRecord,
@@ -85,6 +82,8 @@ export interface ComputeParams {
   fromDate: string;
   /** Конец периода (ISO-дата) */
   toDate: string;
+  /** Позиции, пропущенные загрузчиком из-за неполных данных */
+  skippedPositions?: number;
 }
 
 /**
@@ -108,15 +107,19 @@ export class PnlCalculator {
    * ```
    */
   compute(params: ComputeParams): PnlReport {
-    const fillsByMarket = new Map<string, NormalizedFill[]>();
+    // Сделки сопоставляются позиции по ТОКЕНУ исхода, а не по рынку: у рынка
+    // два исхода, и группировка по conditionId отдавала строке UP и сделки
+    // DOWN — токены, комиссия и выплата удваивались. Сделка по исходу, чьей
+    // позиции в отчёте нет, не попадает ни в чью строку.
+    const fillsByToken = new Map<string, NormalizedFill[]>();
     for (const f of params.fills) {
-      const list = fillsByMarket.get(f.market);
-      if (list === undefined) fillsByMarket.set(f.market, [f]);
+      const list = fillsByToken.get(f.asset_id);
+      if (list === undefined) fillsByToken.set(f.asset_id, [f]);
       else list.push(f);
     }
 
     const markets = params.positions.map((position) =>
-      this._buildMarketPnl(position, fillsByMarket.get(position.conditionId) ?? [])
+      this._buildMarketPnl(position, fillsByToken.get(position.tokenId) ?? [])
     );
 
     const withoutFills = markets.filter((m) => m.fills.length === 0).length;
@@ -146,18 +149,29 @@ export class PnlCalculator {
     // Иначе сумма выдавала бы частичное значение за полное.
     const allFeesKnown = records.length > 0 && records.every((r) => r.fee !== null);
 
-    const shares = (side: FillRecord['side']): number =>
-      records.reduce((acc, r) => (r.side === side ? acc + r.size.toNumber() : acc), 0);
+    // Точные суммы: в `number` 0.1 + 0.7 = 0.7999999999999999, и покупки,
+    // целиком лежащие в окне, выглядели бы неполной историей.
+    const shares = (side: FillRecord['side']) =>
+      sumQuantities(records.filter((r) => r.side === side).map((r) => r.size));
 
-    const sellProceeds = sumMoney(
-      records.filter((r) => r.side === 'SELL').map((r) => r.notional)
-    );
+    // Строго, как и комиссия: выручка известна, только если известна сумма
+    // КАЖДОЙ продажи. Номинал вместо неизвестной суммы после комиссии выдал
+    // бы модель за измерение.
+    const sellNotionals = records.filter((r) => r.side === 'SELL').map((r) => r.notional);
+    const sellProceeds = sellNotionals.every((n): n is Money => n !== null)
+      ? sumMoney(sellNotionals)
+      : null;
     const entryCost = money(position.avgPrice.toNumber() * position.totalBought.toNumber());
-    const netShares = signedQuantity(shares('BUY') - shares('SELL'));
-    // Отрицательный остаток к выплате не идёт: продали больше, чем держим
-    // внутри окна отчёта — значит на резолюцию ничего не осталось.
-    const redeemable = netShares.isPositive() ? netShares.toNumber() : 0;
-    const redeemValue = money(redeemable * redemptionPrice(position.valuation));
+    // Остаток к выплате считается по сделкам окна, поэтому он осмыслен,
+    // только если ВСЕ покупки позиции внутри окна. Лот, купленный до окна,
+    // иначе давал «0 токенов, $0 выплаты» при реальной выплате, а продажа
+    // части такого лота — отрицательный остаток. Неполная история — `null`
+    // («нет данных»), а не ноль.
+    const bought = shares('BUY');
+    const historyInWindow = bought.isGreaterThanOrEqual(position.totalBought);
+    const netShares = historyInWindow ? quantityDifference(bought, shares('SELL')) : null;
+    const redeemable = netShares !== null && netShares.isPositive() ? netShares.toNumber() : 0;
+    const redeemValue = netShares === null ? null : money(redeemable * redemptionPrice(position.valuation));
     const netPnl = position.realizedPnl;
 
     return {
@@ -207,14 +221,17 @@ export class PnlCalculator {
     return {
       id: fill.transactionHash,
       side: fill.side,
-      liquidityRole: fill.liquidityRole ?? 'TAKER',
+      // Публичная лента роль не сообщает: это неизвестность, а не тейкер.
+      liquidityRole: fill.liquidityRole ?? 'UNKNOWN',
       outcomeName: fill.outcome ?? fallbackOutcome,
       size: fill.size,
       price: fill.price,
       notional: fill.usdcSize,
       fee,
       cashFlow:
-        fill.side === 'BUY' ? subMoney(money(0), fill.usdcSize) : fill.usdcSize,
+        fill.usdcSize === null
+          ? null
+          : fill.side === 'BUY' ? subMoney(money(0), fill.usdcSize) : fill.usdcSize,
       matchedAt: fill.matchedAt,
       matchDate: this._isoDate(matchedAtMs),
       matchTime: new Date(matchedAtMs).toISOString().slice(11, 19),
@@ -226,23 +243,25 @@ export class PnlCalculator {
    *
    * @param fill - Наш fill
    * @returns Комиссия, либо `null` если величина недоступна
+   * @throws Не бросает
    *
    * @remarks
-   * Приоритет у измерения (`feeUsdc` из публичной ленты). Формула по
-   * документированной ставке — запасной путь для аутентифицированного
-   * пути, где `amount` не приходит. Мейкер не платит никогда.
+   * Комиссию кладёт в `feeUsdc` сам источник: публичная лента — измерение
+   * (`size × price` против фактически перемещённого USDC), аутентифицированный
+   * путь — документированная ставка, тем же расчётом, что и его `usdcSize`.
+   * Формула живёт в одном месте — в загрузчике, — иначе комиссия в отчёте и
+   * комиссия внутри денежного потока могли бы разойтись. Мейкер не платит
+   * никогда; без измерения и без роли комиссия неизвестна (`null`, не ноль).
+   *
+   * @example
+   * ```typescript
+   * this._resolveFee(fill); // Money | null
+   * ```
    */
   private _resolveFee(fill: NormalizedFill): Money | null {
     if (fill.feeUsdc !== undefined) return fill.feeUsdc;
-    if (fill.liquidityRole === undefined) return null;
     if (fill.liquidityRole === 'MAKER') return money(0);
-    return money(
-      calculatePolymarketTakerFeeNumber(
-        fill.size.toNumber(),
-        fill.price.toNumber(),
-        POLYMARKET_CRYPTO_TAKER_FEE_RATE
-      )
-    );
+    return null;
   }
 
   /**
@@ -321,6 +340,7 @@ export class PnlCalculator {
       ),
       dailyBreakdown,
       markets,
+      skippedPositions: params.skippedPositions ?? 0,
     };
   }
 

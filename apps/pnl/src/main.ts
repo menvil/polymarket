@@ -40,6 +40,7 @@ import { parseConfig } from './PnlConfig.js';
 import { ActivityFetcher } from './core/ActivityFetcher.js';
 import { PositionsFetcher } from './core/PositionsFetcher.js';
 import { TradesFetcher } from './core/TradesFetcher.js';
+import { ReportTakerFeeRates } from './core/TakerFeeRates.js';
 import { createEthersSigner } from './core/EthersSigner.js';
 import { PnlCalculator } from './core/PnlCalculator.js';
 import { DailyRenderer } from './renderers/DailyRenderer.js';
@@ -82,10 +83,27 @@ async function main(): Promise<void> {
 
   const period = { fromTs: config.fromTs, toTs: config.toTs };
 
-  // ── Шаг 1: Сделки ───────────────────────────────────────────────────────────
-  // С креденшелами берём аутентифицированный путь — только он несёт ставку
-  // комиссии и роль MAKER/TAKER. Без них публичная лента: те же сделки,
-  // но комиссия останется внутри realizedPnl и в отчёте будет `—`.
+  // Публичный --raw выводит сделки ленты как есть: позиции ему не нужны, и
+  // сбой их загрузки не должен лишать вывода сделок.
+  if (config.rawOutput && config.credentials === undefined) {
+    const publicFills = await activity.fetchAll({ wallet: config.wallet, ...period });
+    console.log(JSON.stringify(publicFills, null, 2));
+    return;
+  }
+
+  // ── Шаг 1: Позиции с реализованным PnL ──────────────────────────────────────
+  // Позиции — первыми: их slug-и рынков определяют ставку taker-комиссии
+  // сделок аутентифицированного пути (поле ставки в сделках приходит "0").
+  const { positions: closedPositions, skipped: skippedPositions } = await positions.fetchAll({
+    wallet: config.wallet,
+    includeOpen: config.includeOpen,
+    ...period,
+  });
+
+  // ── Шаг 2: Сделки ───────────────────────────────────────────────────────────
+  // С креденшелами берём аутентифицированный путь — только он несёт роль
+  // MAKER/TAKER. Без них публичная лента: те же сделки, комиссия там
+  // измеряется по фактически перемещённому USDC.
   const fills = config.credentials === undefined
     ? await activity.fetchAll({ wallet: config.wallet, ...period })
     : await (async () => {
@@ -99,28 +117,24 @@ async function main(): Promise<void> {
             passphrase: apiPassphrase,
           },
         });
-        return new TradesFetcher(secure, logger).fetchAll({
+        return new TradesFetcher(secure, logger, ReportTakerFeeRates.fromPositions(closedPositions)).fetchAll({
           makerAddress: config.wallet,
           ...period,
         });
       })();
 
-  // Режим --raw: вывод приведённых сделок и выход
+  // Режим --raw аутентифицированного пути: позиции загружены ради ставок
+  // комиссии приведённых сделок
   if (config.rawOutput) {
     console.log(JSON.stringify(fills, null, 2));
     return;
   }
 
-  // ── Шаг 2: Позиции с реализованным PnL ──────────────────────────────────────
-  const closedPositions = await positions.fetchAll({
-    wallet: config.wallet,
-    includeOpen: config.includeOpen,
-    ...period,
-  });
-
   // В машинном режиме пустой период — тоже результат: отдаём отчёт
-  // установленной формы с нулями, а не прозу, которую нечем разобрать.
-  if (closedPositions.length === 0 && !config.jsonOutput) {
+  // установленной формы с нулями, а не прозу, которую нечем разобрать. Период,
+  // где все позиции отброшены из-за неполных данных, пустым не считается:
+  // отчёт должен сказать, сколько отброшено, а не «позиций нет».
+  if (closedPositions.length === 0 && skippedPositions === 0 && !config.jsonOutput) {
     console.log('\nNo positions found for the given period.\n');
     return;
   }
@@ -129,7 +143,7 @@ async function main(): Promise<void> {
   const calc     = new PnlCalculator(logger);
   const fromDate = new Date(config.fromTs * 1000).toISOString().slice(0, 10);
   const toDate   = new Date(config.toTs   * 1000).toISOString().slice(0, 10);
-  const report   = calc.compute({ positions: closedPositions, fills, fromDate, toDate });
+  const report   = calc.compute({ positions: closedPositions, fills, fromDate, toDate, skippedPositions });
 
   // ── Шаг 4: Вывод ─────────────────────────────────────────────────────────────
   if (config.jsonOutput) {

@@ -60,6 +60,11 @@ export class DetailedRenderer {
     if (report.totalMarkets === 0) {
       lines.push('');
       lines.push('  No resolved markets found for the given period.');
+      // Пустой отчёт, в котором все позиции отброшены, не должен выглядеть
+      // как «торгов не было».
+      if (report.skippedPositions > 0) {
+        lines.push(`  ${report.skippedPositions} positions skipped: missing data`);
+      }
       lines.push('');
       console.log(lines.join('\n'));
       return;
@@ -113,6 +118,11 @@ export class DetailedRenderer {
     if (report.worstDay && report.worstDay !== report.bestDay) {
       const wd = report.worstDay;
       lines.push(`  Worst day:    ${wd.date}  ${fmtPnl(wd.netPnl)}  (${wd.wins}W/${wd.losses}L)`);
+    }
+
+    if (report.skippedPositions > 0) {
+      // Итоги не должны выглядеть полными, когда часть позиций выпала.
+      lines.push(`  ${report.skippedPositions} positions skipped: missing data`);
     }
 
     lines.push('');
@@ -176,7 +186,7 @@ export class DetailedRenderer {
       const side     = fill.side.padEnd(6);
       const size     = fmtNum(fill.size.toNumber(), 1).padEnd(7);
       const price    = fmtNum(fill.price.toNumber(), 3).padEnd(7);
-      const notional = fmtMoney(fill.notional).padEnd(9);
+      const notional = fmtOptional(fill.notional, fmtMoney).padEnd(9);
       const fee      = fmtOptional(fill.fee, fmtMoney).padEnd(6);
       const earlyTag = fill.side === 'SELL' ? ' [!]' : '    ';
 
@@ -208,12 +218,13 @@ export class DetailedRenderer {
       `   cost ${fmtCost(market.entryCost)}`
     );
 
-    if (market.sellProceeds.isPositive()) {
-      const sellFills = market.fills.filter(f => f.side === 'SELL');
-      // Выручка НЕ равна shares × avg: она уже за вычетом комиссии.
+    const sellFills = market.fills.filter(f => f.side === 'SELL');
+    if (sellFills.length > 0 && (market.sellProceeds === null || market.sellProceeds.isPositive())) {
+      // Выручка НЕ равна shares × avg: она уже за вычетом комиссии. Неизвестна
+      // сумма хотя бы одной продажи — «—», а не номинал.
       lines.push(
         `  Sold:    ${fmtNum(sumShares(sellFills), 1)} shares @ avg ${fmtNum(avgPrice(sellFills), 3)}` +
-        `   proceeds ${fmtPnl(market.sellProceeds)}  (early exit)`
+        `   proceeds ${fmtOptional(market.sellProceeds, fmtPnl)}  (early exit)`
       );
     }
 
@@ -223,10 +234,16 @@ export class DetailedRenderer {
           ? '(token won)'
           : '(token lost)'
         : '(open position)';
-    lines.push(
-      `  Redeem:  ${fmtNum(market.netShares.isPositive() ? market.netShares.toNumber() : 0, 1)} shares` +
-      ` × $${fmtNum(redemptionPrice(market.valuation), 2)}      =  ${fmtPnl(market.redeemValue)}  ${redeemLabel}`
-    );
+    if (market.netShares === null || market.redeemValue === null) {
+      // Покупки позиции не все в окне: остаток по сделкам окна — это
+      // изменение инвентаря за период, а не выплата. Нет данных — не $0.
+      lines.push(`  Redeem:  —  (entry before period)  ${redeemLabel}`);
+    } else {
+      lines.push(
+        `  Redeem:  ${fmtNum(market.netShares.isPositive() ? market.netShares.toNumber() : 0, 1)} shares` +
+        ` × $${fmtNum(redemptionPrice(market.valuation), 2)}      =  ${fmtPnl(market.redeemValue)}  ${redeemLabel}`
+      );
+    }
 
     lines.push(`  Fees:    ${' '.repeat(37)}${fmtOptional(market.fees, (v) => fmtCost(v))}`);
     lines.push(`  ${hline(FILL_TABLE_WIDTH + 2)}`);

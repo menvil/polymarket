@@ -33,6 +33,9 @@
       "path": "../../packages/domain/entities/fill/tsconfig.build.json"
     },
     {
+      "path": "../../packages/foundation/ids/tsconfig.build.json"
+    },
+    {
       "path": "../../packages/foundation/result/tsconfig.build.json"
     },
     {
