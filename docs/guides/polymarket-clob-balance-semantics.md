@@ -407,7 +407,7 @@ const state = await source.getAccountState(KnownVenues.POLYMARKET, accountId, {
 if (!state.ok) return state; // проход целиком не удался
 
 // Источник: collateralBalance = 100 pUSD — ПОЛНОЕ владение.
-// Matcher (следующий MR) выводит сам:
+// Matcher (matchAccountState) выводит сам:
 //   reserved  = Σ BUY (size − filledSize) × price   → 50
 //   available = 100 − 50                              → 50
 // и сравнивает 100 с Balance.available + Balance.reserved.

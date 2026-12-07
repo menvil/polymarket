@@ -54,6 +54,13 @@
  * другой отказ, возвращается публикующей стороне через critical-подписку — и
  * сверка распознаёт его по классу ошибки.
  *
+ * Свой исход каждой коррекции проектор запоминает по `messageId`
+ * ({@link AccountStateProjector.correctionResult}): подтверждение шины
+ * говорит, что обработчики отработали, а не что запись сделал именно
+ * проектор. Сверка решает «применена ли коррекция» по этому исходу. Исход
+ * первой обработки окончательный: повторная доставка того же события его не
+ * перезаписывает и коррекцию второй раз не применяет.
+ *
  * ### Что на самом деле означает `critical: true`
  *
  * Ровно одно: отказ обработчика возвращается публикующей стороне как `Err` из
@@ -76,8 +83,14 @@ import type {
   TradingAccountOrderCommittedEvent,
   TradingAccountReconciledEvent,
 } from '@polymarket/application-events';
+import type { MessageId } from '@polymarket/ids';
 import { isErr } from '@polymarket/result';
 import { AccountHotState } from './AccountHotState.js';
+import {
+  MAX_REMEMBERED_CORRECTION_RESULTS,
+  type AccountCorrectionApplication,
+  type AccountCorrectionResultView,
+} from './correctionResults.js';
 import type { AccountHotStateView } from './views.js';
 
 /**
@@ -111,8 +124,10 @@ const PROJECTED_EVENT_TYPES = [
  * projector.stop();
  * ```
  */
-export class AccountStateProjector {
+export class AccountStateProjector implements AccountCorrectionResultView {
   private _unsubscribes: Array<() => void> = [];
+  /** Исходы последних коррекций по `messageId` (в порядке записи) */
+  private readonly _correctionResults = new Map<string, AccountCorrectionApplication>();
 
   private constructor(
     private readonly _eventBus: IEventBus,
@@ -252,6 +267,23 @@ export class AccountStateProjector {
   }
 
   /**
+   * Исход коррекции с этим `messageId` — как его записал сам проектор.
+   *
+   * @param messageId - `metadata.messageId` события `TRADING_ACCOUNT_RECONCILED`
+   * @returns `APPLIED` / `UNCHANGED` / `REJECTED` либо `undefined`, если
+   *   проектор это событие не обрабатывал (был остановлен, событие не дошло)
+   *   или исход вытеснен
+   *
+   * @example
+   * ```typescript
+   * projector.correctionResult(event.metadata.messageId)?.status; // → 'APPLIED'
+   * ```
+   */
+  public correctionResult(messageId: MessageId): AccountCorrectionApplication | undefined {
+    return this._correctionResults.get(String(messageId));
+  }
+
+  /**
    * Принимает аккаунт к работе.
    *
    * @param event - Canonical `TRADING_ACCOUNT_INITIALIZED`
@@ -372,10 +404,46 @@ export class AccountStateProjector {
    *
    * Коррекция, ничего не изменившая, проходит без ошибки и без изменения
    * версий.
+   *
+   * Повторная доставка события с уже известным `messageId` — та же
+   * коррекция, а не новая: она не применяется второй раз, не бросает и не
+   * перезаписывает исход первой обработки. Иначе повтор уже записанной
+   * коррекции упёрся бы в CAS (версия ушла вперёд) и заменил `APPLIED` на
+   * `REJECTED` — проектор сообщил бы, что записанная коррекция отвергнута.
+   * Исход, вытесненный из памяти (см. `MAX_REMEMBERED_CORRECTION_RESULTS`),
+   * уже не защищает: такой повтор отвергнет CAS.
    */
   private _onAccountReconciled(event: TradingAccountReconciledEvent): void {
+    if (this._correctionResults.has(String(event.metadata.messageId))) return;
+    const { venueId, accountId } = event.payload;
+    const before = this._state.getAccount(venueId, accountId)?.version;
     const applied = this._state.reconcileAccount(event.payload, event.metadata.createdAt);
-    if (isErr(applied)) throw applied.error;
+    if (isErr(applied)) {
+      this._rememberCorrection(event, { status: 'REJECTED', error: applied.error });
+      throw applied.error;
+    }
+    // reconcileAccount() меняет версию ровно на один commit либо не меняет
+    // её вовсе (no-op): по версии исход и определяется.
+    const after = this._state.getAccount(venueId, accountId)?.version ?? before ?? 0;
+    this._rememberCorrection(
+      event,
+      after !== before ? { status: 'APPLIED', accountVersion: after } : { status: 'UNCHANGED', accountVersion: after },
+    );
+  }
+
+  /**
+   * Запоминает исход коррекции, вытесняя самые старые сверх предела.
+   *
+   * @param event - Событие коррекции
+   * @param application - Исход
+   */
+  private _rememberCorrection(event: TradingAccountReconciledEvent, application: AccountCorrectionApplication): void {
+    this._correctionResults.set(String(event.metadata.messageId), application);
+    while (this._correctionResults.size > MAX_REMEMBERED_CORRECTION_RESULTS) {
+      const oldest = this._correctionResults.keys().next().value;
+      if (oldest === undefined) break;
+      this._correctionResults.delete(oldest);
+    }
   }
 
   /**

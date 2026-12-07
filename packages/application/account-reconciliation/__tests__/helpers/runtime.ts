@@ -1,32 +1,32 @@
 /**
- * Сборка тестового рантайма сверки.
+ * Сборка тестового рантайма TRANSITIONAL-сверки (старый порт
+ * `IAccountReconciliationSource`).
  *
  * @remarks
+ * Рантайм целевой сверки через `IAccountVenueStateSource` — `venueRuntime.ts`.
+ * Этот сохранён ради регрессионных тестов старого пути до его удаления.
+ *
  * Всё НАСТОЯЩЕЕ, кроме источника: шина `EventBus`, `AccountStateProjector` с
- * critical-подписками, `AccountReconciler`, `AccountReconciliationCoordinator`.
+ * critical-подписками (общий каркас `runtimeScaffold.ts`),
+ * `TransitionalAccountReconciler`, `AccountReconciliationCoordinator`.
  * Подмена шины или проектора заглушкой доказала бы работу заглушки, а не
  * контракта «reconciler → IEventBus → projector → AccountHotState».
- *
- * Время — только `PaperClock`: и metadata событий, и health координатора
- * читают одни управляемые часы.
  */
-import type {
-  ApplicationEvent,
-  TradingAccountReconciledEvent,
-} from '@polymarket/application-events';
-import { AccountStateProjector, type AccountHotStateView } from '@polymarket/account-state';
-import { EventBus } from '@polymarket/event-bus';
+import type { ApplicationEvent, TradingAccountReconciledEvent } from '@polymarket/application-events';
+import type { AccountHotStateView } from '@polymarket/account-state';
+import type { EventBus } from '@polymarket/event-bus';
 import type { AccountId } from '@polymarket/ids';
-import { MessageMetadataGenerator } from '@polymarket/messages';
+import type { MessageMetadataGenerator } from '@polymarket/messages';
 import type { Order } from '@polymarket/order';
 import type { Portfolio } from '@polymarket/portfolio';
-import { PaperClock } from '@polymarket/time';
+import type { PaperClock } from '@polymarket/time';
 import {
-  AccountReconciler,
   AccountReconciliationCoordinator,
+  TransitionalAccountReconciler,
 } from '../../src/index.js';
 import { FakeAccountReconciliationSource } from './FakeAccountReconciliationSource.js';
-import { VENUE, portfolio, silentLogger } from './fixtures.js';
+import { VENUE, portfolio } from './fixtures.js';
+import { buildRuntimeScaffold } from './runtimeScaffold.js';
 
 /** Готовый рантайм сверки. */
 export interface ReconciliationRuntime {
@@ -36,7 +36,7 @@ export interface ReconciliationRuntime {
   readonly clock: PaperClock;
   readonly metadata: MessageMetadataGenerator;
   readonly source: FakeAccountReconciliationSource;
-  readonly reconciler: AccountReconciler;
+  readonly reconciler: TransitionalAccountReconciler;
   readonly coordinator: AccountReconciliationCoordinator;
   /** Все `TRADING_ACCOUNT_RECONCILED`, дошедшие до шины, по порядку */
   readonly reconciledEvents: TradingAccountReconciledEvent[];
@@ -57,63 +57,35 @@ export interface ReconciliationRuntime {
 export function buildRuntime(
   options: { maxConsecutiveVersionConflicts?: number } = {},
 ): ReconciliationRuntime {
-  const clock = new PaperClock(new Date(1_000));
-  const bus = new EventBus(silentLogger);
-  const projector = AccountStateProjector.create(bus);
-  projector.start();
-  const metadata = new MessageMetadataGenerator({ clock });
+  const scaffold = buildRuntimeScaffold();
   const source = new FakeAccountReconciliationSource();
-  const reconciler = AccountReconciler.create({
+  const reconciler = TransitionalAccountReconciler.create({
     source,
-    eventBus: bus,
-    accountState: projector.state(),
-    metadata,
+    eventBus: scaffold.bus,
+    accountState: scaffold.view,
+    metadata: scaffold.metadata,
   });
   const coordinator = AccountReconciliationCoordinator.create({
     reconciler,
-    clock,
+    accountState: scaffold.view,
+    clock: scaffold.clock,
     ...options,
   });
 
-  // Наблюдатель: НЕ critical и ничего не меняет — только считает, сколько
-  // коррекций реально дошло до шины.
-  const reconciledEvents: TradingAccountReconciledEvent[] = [];
-  bus.subscribe('TRADING_ACCOUNT_RECONCILED', (event) => {
-    reconciledEvents.push(event as TradingAccountReconciledEvent);
-  });
-
-  const publishLive = async (event: ApplicationEvent): Promise<void> => {
-    const published = await bus.publish(event);
-    if (!published.ok) throw new Error(`expected Ok for ${event.type}, got ${String(published.error)}`);
-  };
-
   return {
-    bus,
-    view: projector.state(),
-    clock,
-    metadata,
+    bus: scaffold.bus,
+    view: scaffold.view,
+    clock: scaffold.clock,
+    metadata: scaffold.metadata,
     source,
     reconciler,
     coordinator,
-    reconciledEvents,
-    publishLive,
+    reconciledEvents: scaffold.reconciledEvents,
+    publishLive: scaffold.publishLive,
     initializeAccount: (accountId, initial) =>
-      publishLive({
-        type: 'TRADING_ACCOUNT_INITIALIZED',
-        payload: { venueId: VENUE, accountId, portfolio: initial ?? portfolio({ accountId }) },
-        metadata: metadata.nextRoot(),
-      }),
+      scaffold.initializeAccount(accountId, initial ?? portfolio({ accountId })),
     commitOrder: (accountId, order, after) =>
-      publishLive({
-        type: 'TRADING_ACCOUNT_ORDER_COMMITTED',
-        payload: {
-          venueId: VENUE,
-          accountId,
-          order,
-          portfolio: after ?? portfolio({ accountId, available: 9_935, reserved: 65 }),
-        },
-        metadata: metadata.nextRoot(),
-      }),
+      scaffold.commitOrder(accountId, order, after ?? portfolio({ accountId, available: 9_935, reserved: 65 })),
   };
 }
 

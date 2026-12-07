@@ -11,7 +11,8 @@ Target production-граница `IAccountVenueStateSource`, scope
 > Статус: граница объявлена; production-адаптер
 > `PolymarketAccountVenueStateSource` реализован в `@polymarket/polymarket-v2/account`
 > (`packages/infrastructure/polymarket-v2/docs/account-venue-state-source.md`);
-> сверка его пока не вызывает.
+> его вызывает `AccountReconciler` (целевой проход сверки); runtime сверку
+> ещё не подключает.
 >
 > - сделано — authoritative venue state boundary;
 > - сделано — `PolymarketAccountVenueStateSource`;
@@ -19,8 +20,9 @@ Target production-граница `IAccountVenueStateSource`, scope
 >   `docs/guides/account-state-matcher.md`);
 > - сделано — план атомарной коррекции `planAccountCorrection`
 >   (`docs/guides/account-correction-plan.md`);
-> - затем — проход сверки на этом источнике (координатор), runtime wiring
->   `STARTUP` / `PERIODIC` / `RECONNECT`.
+> - сделано — проход сверки на этом источнике в координаторе
+>   (`docs/guides/account-reconciliation-integration.md`);
+> - затем — runtime wiring `STARTUP` / `PERIODIC` / `RECONNECT`.
 
 ## Главный принцип: сходимость к текущему состоянию площадки
 
