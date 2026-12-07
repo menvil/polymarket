@@ -17,7 +17,8 @@ CexSource                       (@polymarket/cex-v2)
       ↓ toRecordedObservation(message)  (конверт V2 ВОКРУГ payload)
 CexWindowRecorder               (@polymarket/data-collection, оконная policy)
       ↓
-{outputDir}/{utcDate}/{exchange}/{exchange}_{symbol}_{marketType}_{stream}_{окно ET}.jsonl.part → .jsonl.gz
+{outputDir}/{utcDate}/{exchange}/{exchange}_{symbol}_{marketType}_{stream}_{окно ET}.jsonl.part
+      → .jsonl.gz (compression: 'gzip')  |  .jsonl (compression: 'none')
 ```
 
 Один Recorder-СЕРВИС — две storage/writer-policy:

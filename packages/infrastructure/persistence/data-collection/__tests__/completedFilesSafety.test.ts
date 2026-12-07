@@ -157,16 +157,21 @@ describe('DATA-00: готовые датасеты переживают close() 
     expect(completed).toHaveLength(1);
 
     const dateDir = completed[0]!.split(path.sep)[0]!;
+    const exchangeDir = path.dirname(completed[0]!);
     const pmDataset = path.join(dateDir, 'polymarket', 'Done___0xabc.jsonl');
     const foreign = path.join(dateDir, 'foreign', 'data.jsonl');
-    for (const file of [pmDataset, foreign]) {
+    // Посторонний файл с тем же суффиксом, но без префикса биржи — не наш.
+    const foreignPart = path.join(exchangeDir, 'manual-copy_ET.jsonl.part');
+    // Наш оставшийся от краша staging-файл — удаляется.
+    const ownStale = path.join(exchangeDir, 'binance_BTC-USDT_spot_trades_2026-12-06_0850-0855_ET.jsonl.part');
+    for (const file of [pmDataset, foreign, foreignPart, ownStale]) {
       fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
       fs.writeFileSync(path.join(dir, file), 'x\n');
     }
 
     const next = new CexWindowRecorder(config, makeLogger(), () => now);
     await next.cleanup();
-    expect(listFiles(dir)).toEqual([...completed, foreign, pmDataset].sort());
+    expect(listFiles(dir)).toEqual([...completed, foreign, foreignPart, pmDataset].sort());
     await next.close();
   });
 });

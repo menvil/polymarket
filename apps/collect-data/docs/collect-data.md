@@ -163,7 +163,9 @@ finalization:  pendingFinalizations, archivedTotal, archiveFailures,
 Пишущийся файл — `.jsonl.part`; готовый датасет — `.jsonl.gz` (gzip, по умолчанию)
 либо `.jsonl` (`DATA_COLLECTION_COMPRESSION=none`). Незавершённые `.part` прошлого
 запуска удаляются при старте: восстановлению они не подлежат. Готовые файлы
-(включая `.jsonl` режима без сжатия) и чужие файлы cleanup не трогает. Смещение
+(включая `.jsonl` режима без сжатия) cleanup не трогает. Суффикс `.jsonl.part`
+зарезервирован за staging: PM-cleanup удаляет любой такой файл в своём каталоге
+источника, CEX-cleanup — только свои `{exchange}_…_ET[±HHMM].jsonl.part`. Смещение
 `±HHMM` есть только у CEX-окон ночи осеннего перевода часов, чьё начало в ET
 повторяется (иначе два окна получали одно имя). Подробно —
 `docs/architecture/data-collection.md`.

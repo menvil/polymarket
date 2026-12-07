@@ -579,10 +579,11 @@ export class CexWindowRecorder {
 
         for (const file of files) {
           if (!file.isFile()) continue;
-          // Только СВОИ промежуточные файлы: `…_ET[-HHMM].jsonl.part`. Готовые
+          // Только СВОИ промежуточные файлы: имя начинается с биржи каталога
+          // (`{exchange}_…`) и кончается `…_ET[±HHMM].jsonl.part`. Готовые
           // `.jsonl`/`.jsonl.gz` и файлы других writer-ов в той же папке даты
-          // (Polymarket, чужие каталоги) не трогаются.
-          if (!CEX_STAGING_FILE.test(file.name)) continue;
+          // (Polymarket, чужие каталоги, посторонний `.part`) не трогаются.
+          if (!file.name.startsWith(`${exchangeEntry.name}_`) || !CEX_STAGING_FILE.test(file.name)) continue;
           try {
             await fs.promises.unlink(path.join(exchangeDir, file.name));
             deleted++;

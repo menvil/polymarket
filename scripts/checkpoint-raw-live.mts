@@ -1357,7 +1357,7 @@ function validateArtifacts(
 
   if (report.pmIncompleteFiles.length > 0) {
     report.violations.push(
-      `stale incomplete PM .jsonl after shutdown: ${report.pmIncompleteFiles.join(', ')}`,
+      `stale PM staging .jsonl.part after shutdown: ${report.pmIncompleteFiles.join(', ')}`,
     );
   }
   // MR-B hard-инвариант: `timeout` — это триггер fallback, а не итог. Для
@@ -1622,7 +1622,7 @@ function validateArtifacts(
   }
   if (report.cex.incompleteFiles.length > 0) {
     report.violations.push(
-      `stale incomplete CEX .jsonl after shutdown: ${report.cex.incompleteFiles.join(', ')}`,
+      `stale CEX staging .jsonl.part after shutdown: ${report.cex.incompleteFiles.join(', ')}`,
     );
   }
   if (requireFullLifecycle) {

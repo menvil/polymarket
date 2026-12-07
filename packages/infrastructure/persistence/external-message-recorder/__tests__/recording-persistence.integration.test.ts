@@ -437,6 +437,8 @@ describe('finalize and shutdown (PART 19/20)', () => {
     const gz = files.find((f) => f.endsWith('.jsonl.gz'));
     expect(gz).toBeDefined();
     expect(files.some((f) => f.endsWith('.jsonl.part'))).toBe(false);
+    // Режим gzip: несжатой копии не должно остаться ни под одним именем.
+    expect(files.some((f) => f.endsWith('.jsonl'))).toBe(false);
 
     // Gzip round-trip: буфер флашнут до сжатия, данные не потеряны
     const lines = zlib.gunzipSync(fs.readFileSync(gz!)).toString('utf-8').trimEnd().split('\n');
@@ -492,9 +494,11 @@ describe('finalize and shutdown (PART 19/20)', () => {
     expect(files.filter((f) => f.endsWith('.jsonl.gz'))).toHaveLength(1);
     // Незавершённый рынок B — удалён политикой shutdown-cleanup
     expect(files.some((f) => f.endsWith('.jsonl.part'))).toBe(false);
+    // Режим gzip: несжатой копии не должно остаться ни под одним именем.
+    expect(files.some((f) => f.endsWith('.jsonl'))).toBe(false);
 
     // Сообщение после close не создаёт новых файлов (TEST G, persistence-уровень)
     await publish(marketMessage(createBookEvent({ market: MARKET_CONDITION_ID_B })));
-    expect(listFiles().filter((f) => f.endsWith('.jsonl.part'))).toHaveLength(0);
+    expect(listFiles().filter((f) => f.endsWith('.jsonl.part') || f.endsWith('.jsonl'))).toHaveLength(0);
   });
 });
