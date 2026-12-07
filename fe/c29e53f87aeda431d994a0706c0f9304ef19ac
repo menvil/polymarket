@@ -1,0 +1,24 @@
+packages/infrastructure/collector/docs/collector.md
+  s_229ddb4e5aa529::t_01cd0f8c020fb0 244,248-253
+packages/infrastructure/collector/src/PolymarketCollectionLifecycle.ts
+  s_229ddb4e5aa529::t_1390203c9014d6 528-538,549-551,570-588
+packages/infrastructure/collector/__tests__/collection-claims.integration.test.ts
+  s_229ddb4e5aa529::t_e21b2eea2a7ade 179
+  s_229ddb4e5aa529::t_01cd0f8c020fb0 127-178,180-184
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "fec29e53f87aeda431d994a0706c0f9304ef19ac",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
