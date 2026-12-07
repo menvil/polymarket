@@ -124,6 +124,64 @@ describe('CTRL-01: claim рынка без единой записи снима�
     await dispose(contour);
   });
 
+  it('первая строка, пришедшая после снимка прохода, спасает claim: датасет не сносится как сирота', async () => {
+    // Проход смотрит recorder в начале (`syncSessions`), а потом ждёт границ
+    // других рынков. Строка, пришедшая в этом окне, не видна снимку. Снятие
+    // claim-а по снимку обрекало датасет: следующий проход сносил ACTIVE-сессию
+    // без claim-а через finalizeMarket(SHUTDOWN), удаляя файл.
+    const entry = makeEntry({ id: 'btc-5m-1' });
+    const contour = makeContour([entry]);
+    await acquireFor(contour.subscriptions, entry, COLLECTOR_RAW_OWNER_KEY);
+    contour.recorder.start();
+    await publishBook(contour, 'btc-5m-1');
+
+    // Recorder, чьи снимки начала прохода строку ещё не видят.
+    let snapshotsBlind = true;
+    const recorder = contour.recorder;
+    const lagging = {
+      listMarketSessions: () => (snapshotsBlind ? [] : recorder.listMarketSessions()),
+      beginMarketFinalization: recorder.beginMarketFinalization.bind(recorder),
+      sealMarket: recorder.sealMarket.bind(recorder),
+      finalizeMarket: recorder.finalizeMarket.bind(recorder),
+    };
+    const subscriptions = contour.subscriptions.controller;
+    const lifecycle = new PolymarketCollectionLifecycle(
+      {
+        recorder: lagging,
+        // Снимок начала прохода сделан; к моменту сверки claim-ов строка уже есть.
+        subscriptions: new Proxy(subscriptions, {
+          get(target, prop, receiver) {
+            if (prop === 'listSubscriptions') {
+              return () => {
+                snapshotsBlind = false;
+                return target.listSubscriptions();
+              };
+            }
+            const value: unknown = Reflect.get(target, prop, receiver);
+            return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+          },
+        }),
+        clock: contour.subscriptions.clock,
+        logger: new CapturingLogger(),
+      },
+      { settlementGraceMs: 0 },
+    );
+
+    contour.subscriptions.clock.set(EXPIRES_AT_MS + 1_000);
+    await lifecycle.runOnce();
+    expect(lifecycle.getStats().silentClaimsReleased).toBe(0);
+    expect(subscriptions.getStats().claims).toBe(1);
+
+    // Следующий проход видит строку: сессия принимается, а не сносится.
+    snapshotsBlind = true; // снова «начало прохода»
+    await lifecycle.runOnce();
+    expect(lifecycle.getStats().orphanSessionsDiscarded).toBe(0);
+    expect(contour.pmStorage.finalized.filter((call) => call.reason === 'SHUTDOWN')).toHaveLength(0);
+
+    await lifecycle.close();
+    await dispose(contour);
+  });
+
   it('рынок с записью снимается своей границей, а не как молчащий', async () => {
     const entry = makeEntry({ id: 'btc-5m-1' });
     const contour = makeContour([entry]);

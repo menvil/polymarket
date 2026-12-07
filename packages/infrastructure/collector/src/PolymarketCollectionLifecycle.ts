@@ -525,6 +525,17 @@ export class PolymarketCollectionLifecycle<
    * физический ресурс освобождает контроллер по счётчику владельцев.
    * Датасета у такого рынка нет — архив не создаётся. Отказ release
    * наблюдаем (`finalizationFailures`) и не повторяется.
+   *
+   * ### Строки проверяются у recorder-а, а не по снимку прохода
+   *
+   * `syncSessions()` смотрит recorder в начале прохода, а затем проход ждёт
+   * границ других рынков. В этом окне рынок мог получить первую строку. Снять
+   * его claim значило бы обречь датасет: следующий проход увидел бы
+   * `ACTIVE`-сессию со строками без claim-а и снёс бы её как сироту
+   * (`finalizeMarket(SHUTDOWN)` удаляет незавершённый файл). Поэтому наличие
+   * строк проверяется у recorder-а непосредственно перед `release()` — между
+   * проверкой и вызовом нет `await`. Такой рынок не молчит: его примет
+   * `syncSessions()` следующего прохода, и он уйдёт штатной границей.
    */
   private async _releaseSilentClaims(nowMs: number): Promise<void> {
     for (const subscription of this._subscriptions.listSubscriptions()) {
@@ -535,6 +546,9 @@ export class PolymarketCollectionLifecycle<
       if (held === undefined) continue;
       const expiresAtMs = held.entry.market.expiresAt.toNumber();
       if (expiresAtMs + this._settlementGraceMs > nowMs) continue;
+      // Не по снимку `syncSessions()`: первая строка могла прийти, пока проход
+      // ждал границы другого рынка (см. remarks). Без `await` до `release()`.
+      if (this._hasRecordedRows(key)) continue;
       this._silentReleaseAttempted.add(key);
       this._logger.warn('Releasing collector claim of an expired market that never recorded', {
         marketId: key,
@@ -551,6 +565,27 @@ export class PolymarketCollectionLifecycle<
         });
       }
     }
+  }
+
+  /**
+   * Есть ли у рынка записанные строки по ТЕКУЩЕМУ состоянию recorder-а.
+   *
+   * @param marketKey - Строковый `MarketId` рынка
+   * @returns `true`, если recorder держит по рынку сессию хотя бы с одной строкой
+   *
+   * @remarks
+   * Читает recorder заново, а не снимок прохода: используется там, где между
+   * снимком и решением были `await`.
+   *
+   * @example
+   * ```typescript
+   * if (this._hasRecordedRows(String(marketId))) return; // рынок не молчит
+   * ```
+   */
+  private _hasRecordedRows(marketKey: string): boolean {
+    return this._recorder
+      .listMarketSessions()
+      .some((snapshot) => String(snapshot.marketId) === marketKey && snapshot.firstObservedAtMs !== undefined);
   }
 
   /**
