@@ -74,6 +74,15 @@ import type {
   PolymarketTwapRtdsFeed,
 } from '@polymarket/external-message-recorder';
 import { COLLECTOR_RAW_OWNER_KEY } from './collectorOwner.js';
+
+/**
+ * Наибольшая задержка, которую исполняет таймер Node (мс).
+ *
+ * @remarks
+ * Больше Node ставит 1 мс — лишь с предупреждением `TimeoutOverflowWarning`
+ * в stderr, без ошибки.
+ */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 import type {
   CollectionLifecycleEvent,
   CollectionLifecycleKind,
@@ -109,18 +118,28 @@ export interface CollectionLifecycleRecorder {
  * @typeParam TPrepared - Тип vendor-подготовки рынка контура
  *
  * @remarks
- * Ровно два действия: узнать, что рынок реально удерживается коллектором
- * (и с какой подготовкой), и снять claim. Ни `acquire`, ни `close`
+ * Три действия: узнать, что рынок реально удерживается коллектором (и с
+ * какой подготовкой), перечислить удерживаемые рынки и снять claim. Ни `acquire`, ни `close`
  * контроллера: приобретением владеет control-runtime, остановкой —
  * composition root.
  */
 export interface CollectionLifecycleSubscriptions<
   TPrepared extends CollectionMarketPreparation = CollectionMarketPreparation,
 > {
+  /**
+   * Удерживаемый владельцем рынок: vendor-подготовка и canonical запись, по
+   * которой он приобретался.
+   */
   getHeldMarket(
     ownerKey: string,
     marketId: MarketId,
-  ): { readonly selected: TPrepared } | undefined;
+  ): { readonly selected: TPrepared; readonly entry: { readonly market: { readonly expiresAt: Timestamp } } } | undefined;
+  /** Все рынки контроллера: стадия и владельцы (для сверки claim-ов без сессии). */
+  listSubscriptions(): readonly {
+    readonly marketId: MarketId;
+    readonly state: 'OPENING' | 'ACTIVE';
+    readonly ownerKeys: readonly string[];
+  }[];
   release(ownerKey: string, marketId: MarketId): Promise<unknown>;
 }
 
@@ -206,6 +225,18 @@ export interface PolymarketCollectionLifecycleStats {
    * а не дефект записи.
    */
   readonly orphanSessionsDiscarded: number;
+  /**
+   * Claim-ы истёкших рынков, по которым так и не началась запись.
+   *
+   * @remarks
+   * Снятие claim-а привязано к сессии записи (`grace → seal → release`), а
+   * сессия появляется только с первой записанной строкой. Рынок, по
+   * которому не пришло ни одного допущенного сообщения (CLOB молчал, gate
+   * отбросил всё), держал бы CLOB- и RTDS-подписки до рестарта процесса.
+   * Такие claim-ы снимаются после `expiresAt + settlementGraceMs`; датасета у
+   * них нет, архив не создаётся.
+   */
+  readonly silentClaimsReleased: number;
 }
 
 /** Внутреннее состояние одной сессии. */
@@ -291,6 +322,15 @@ export class PolymarketCollectionLifecycle<
   private _finalizationFailures = 0;
   private _sessionsWithoutClaim = 0;
   private _orphanSessionsDiscarded = 0;
+  private _silentClaimsReleased = 0;
+  /**
+   * Рынки, claim которых уже пытались снять как молчащий.
+   *
+   * @remarks
+   * Одна попытка на рынок: повторять release, отказавший по причине
+   * состояния контроллера, значило бы множить одинаковые ошибки в логе.
+   */
+  private readonly _silentReleaseAttempted = new Set<string>();
 
   /**
    * Создаёт lifecycle поверх инъецированных recorder/control-plane.
@@ -436,7 +476,12 @@ export class PolymarketCollectionLifecycle<
    * 1. снос сирот failed acquisition   (датасет без claim-а — удалить)
    * 2. приём новых recording-сессий    (attach + immutable selected)
    * 3. страховка по просроченным       (ACTIVE due → FINALIZING)
+   * 4. claim-ы без записи              (истёк + grace, сессии нет — release)
    * ```
+   *
+   * Шаг 4 закрывает рынки, по которым не записано ни строки: у них нет
+   * сессии, а значит, и границы, которая сняла бы claim. Рынок в `OPENING`
+   * (приобретение идёт) и рынок с сессией или идущей границей не трогаются.
    *
    * Штатную границу держит таймер сессии; шаг 3 — safety net на случай
    * пропущенного таймера (перегруженный event loop, восстановление после
@@ -464,6 +509,84 @@ export class PolymarketCollectionLifecycle<
         });
       }
     }
+    await this._releaseSilentClaims(nowMs);
+  }
+
+  /**
+   * Снимает claim-ы истёкших рынков, по которым не записано ни строки.
+   *
+   * @param nowMs - Момент прохода (epoch ms)
+   * @returns Promise завершения снятий
+   *
+   * @remarks
+   * Claim снимается только у рынка, который коллектор держит в `ACTIVE`, у
+   * которого нет сессии lifecycle и идущей границы и чей
+   * `expiresAt + settlementGraceMs` уже прошёл. Снимается ТОЛЬКО claim
+   * коллектора: другие владельцы того же рынка не затрагиваются, а
+   * физический ресурс освобождает контроллер по счётчику владельцев.
+   * Датасета у такого рынка нет — архив не создаётся. Отказ release
+   * наблюдаем (`finalizationFailures`) и не повторяется.
+   *
+   * ### Строки проверяются у recorder-а, а не по снимку прохода
+   *
+   * `syncSessions()` смотрит recorder в начале прохода, а затем проход ждёт
+   * границ других рынков. В этом окне рынок мог получить первую строку. Снять
+   * его claim значило бы обречь датасет: следующий проход увидел бы
+   * `ACTIVE`-сессию со строками без claim-а и снёс бы её как сироту
+   * (`finalizeMarket(SHUTDOWN)` удаляет незавершённый файл). Поэтому наличие
+   * строк проверяется у recorder-а непосредственно перед `release()` — между
+   * проверкой и вызовом нет `await`. Такой рынок не молчит: его примет
+   * `syncSessions()` следующего прохода, и он уйдёт штатной границей.
+   */
+  private async _releaseSilentClaims(nowMs: number): Promise<void> {
+    for (const subscription of this._subscriptions.listSubscriptions()) {
+      if (subscription.state !== 'ACTIVE' || !subscription.ownerKeys.includes(this._ownerKey)) continue;
+      const key = String(subscription.marketId);
+      if (this._sessions.has(key) || this._settlementCaptures.has(key) || this._silentReleaseAttempted.has(key)) continue;
+      const held = this._subscriptions.getHeldMarket(this._ownerKey, subscription.marketId);
+      if (held === undefined) continue;
+      const expiresAtMs = held.entry.market.expiresAt.toNumber();
+      if (expiresAtMs + this._settlementGraceMs > nowMs) continue;
+      // Не по снимку `syncSessions()`: первая строка могла прийти, пока проход
+      // ждал границы другого рынка (см. remarks). Без `await` до `release()`.
+      if (this._hasRecordedRows(key)) continue;
+      this._silentReleaseAttempted.add(key);
+      this._logger.warn('Releasing collector claim of an expired market that never recorded', {
+        marketId: key,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+      });
+      try {
+        await this._subscriptions.release(this._ownerKey, subscription.marketId);
+        this._silentClaimsReleased++;
+      } catch (error) {
+        this._finalizationFailures++;
+        this._logger.error('Failed to release collector claim of a silent market; subscription may leak', {
+          marketId: key,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+
+  /**
+   * Есть ли у рынка записанные строки по ТЕКУЩЕМУ состоянию recorder-а.
+   *
+   * @param marketKey - Строковый `MarketId` рынка
+   * @returns `true`, если recorder держит по рынку сессию хотя бы с одной строкой
+   *
+   * @remarks
+   * Читает recorder заново, а не снимок прохода: используется там, где между
+   * снимком и решением были `await`.
+   *
+   * @example
+   * ```typescript
+   * if (this._hasRecordedRows(String(marketId))) return; // рынок не молчит
+   * ```
+   */
+  private _hasRecordedRows(marketKey: string): boolean {
+    return this._recorder
+      .listMarketSessions()
+      .some((snapshot) => String(snapshot.marketId) === marketKey && snapshot.firstObservedAtMs !== undefined);
   }
 
   /**
@@ -787,6 +910,7 @@ export class PolymarketCollectionLifecycle<
       finalizationFailures: this._finalizationFailures,
       sessionsWithoutClaim: this._sessionsWithoutClaim,
       orphanSessionsDiscarded: this._orphanSessionsDiscarded,
+      silentClaimsReleased: this._silentClaimsReleased,
     });
   }
 
@@ -875,14 +999,27 @@ export class PolymarketCollectionLifecycle<
    * Уже истёкший рынок получает нулевую задержку, а не пропуск: переход
    * обязан состояться, даже если сессия принята с опозданием. Таймер
    * `unref`-ится — он не удерживает процесс живым.
+   *
+   * Ожидание длиннее {@link MAX_TIMER_DELAY_MS} ставится частями: таймер
+   * Node превратил бы его в 1 мс. По срабатыванию срок перечитывается по
+   * часам контура, и если он ещё не наступил, таймер ставится заново.
    */
   private _armExpiryTimer(session: LifecycleSession<TPrepared>): void {
     if (session.state !== 'ACTIVE') {
       return;
     }
-    const delayMs = Math.max(0, session.expiresAt.toNumber() - this._clock.now().getTime());
+    const remainingMs = Math.max(0, session.expiresAt.toNumber() - this._clock.now().getTime());
+    // Таймер Node исполняет не больше 2^31−1 мс (~24,8 суток): больше он ставит
+    // 1 мс (с `TimeoutOverflowWarning`, без ошибки), и далёкий рынок ушёл бы в
+    // FINALIZING сразу. Поэтому
+    // длинное ожидание ставится частями: по срабатывании срок перечитывается.
+    const delayMs = Math.min(remainingMs, MAX_TIMER_DELAY_MS);
     const timer = setTimeout(() => {
       session.expiryTimer = null;
+      if (session.expiresAt.toNumber() > this._clock.now().getTime()) {
+        this._armExpiryTimer(session);
+        return;
+      }
       void this.beginFinalization(session.marketId).catch((error: unknown) => {
         this._finalizationFailures++;
         this._logger.error('Scheduled expiry transition failed', {

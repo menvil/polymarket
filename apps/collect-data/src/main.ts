@@ -141,6 +141,8 @@ const statusInterval = setInterval(() => {
     pmFeedBroken: status.polymarketSource.feeds.filter((f) => f.broken).length,
     pmConnResets: status.polymarketSource.connectionResets,
     admitted: status.gate.admitted,
+    // Допуски по записи claim-а: рынка не было в universe (неполный обход каталога).
+    admittedFromClaim: status.gate.admittedFromClaim,
     ignoredUnknown: status.gate.ignoredUnknownMarket,
     ignoredByPolicy: status.gate.ignoredByPolicy,
     ignoredNotHeld: status.gate.ignoredNotHeldByCollector,
@@ -149,6 +151,8 @@ const statusInterval = setInterval(() => {
     finalizingSessions: status.collection.finalizingSessions,
     sealed: status.collection.sealedTotal,
     claimsReleased: status.collection.claimsReleased,
+    // Claim-ы истёкших рынков без единой записи: иначе держали бы подписки до рестарта.
+    silentClaimsReleased: status.collection.silentClaimsReleased,
     orphansDiscarded: status.collection.orphanSessionsDiscarded,
     lifecycleFailures: status.collection.finalizationFailures,
     // Резолюция: чем закончились истёкшие рынки.

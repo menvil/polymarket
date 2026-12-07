@@ -309,6 +309,7 @@ export function createDataCollector(options: CreateDataCollectorOptions): Create
     universe,
     policy: config.polymarketPolicy,
     subscriptions: polymarketController,
+    clock,
     logger,
   });
   const recorder = new ExternalMessageRecorder({

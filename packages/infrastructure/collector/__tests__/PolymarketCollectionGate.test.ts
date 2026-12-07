@@ -40,6 +40,7 @@ function gateFor(
     universe,
     policy,
     subscriptions: harness.controller,
+    clock: harness.clock,
     logger: new CapturingLogger(),
   });
   return { gate, harness };

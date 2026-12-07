@@ -529,13 +529,40 @@ export class FakeCollectionSubscriptions {
   public readonly getHeldMarket = (
     ownerKey: string,
     marketId: MarketId,
-  ): { readonly selected: SelectedPolymarketMarket } | undefined => {
+  ): { readonly selected: SelectedPolymarketMarket; readonly entry: { readonly market: { readonly expiresAt: Timestamp } } } | undefined => {
     if (ownerKey !== COLLECTOR_RAW_OWNER_KEY) {
       return undefined;
     }
     const selected = this.held.get(String(marketId));
-    return selected === undefined ? undefined : { selected };
+    return selected === undefined ? undefined : { selected, entry: { market: { expiresAt: selected.expiresAt } } };
   };
+
+  /**
+   * Все удерживаемые рынки — как у контроллера: ACTIVE, владелец коллектор,
+   * порядок по `marketId` (контроллер сортирует так же).
+   *
+   * @remarks
+   * Состояние `OPENING` фейк не моделирует: тесты финализатора не проверяют
+   * сверку claim-ов. Поведение lifecycle при `OPENING` проверяется в
+   * `collector` на настоящем контроллере (`collection-claims.integration.test.ts`).
+   */
+  public readonly listSubscriptions = (): readonly {
+    readonly marketId: MarketId;
+    readonly state: 'ACTIVE';
+    readonly ownerKeys: readonly string[];
+  }[] =>
+    [...this.held.values()]
+      .sort((left, right) => {
+        const leftId = String(left.marketId);
+        const rightId = String(right.marketId);
+        if (leftId < rightId) return -1;
+        return leftId > rightId ? 1 : 0;
+      })
+      .map((selected) => ({
+        marketId: selected.marketId,
+        state: 'ACTIVE' as const,
+        ownerKeys: [COLLECTOR_RAW_OWNER_KEY],
+      }));
 
   public readonly release = async (_ownerKey: string, marketId: MarketId): Promise<string> => {
     this.released.push(String(marketId));
