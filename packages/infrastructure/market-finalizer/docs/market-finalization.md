@@ -147,7 +147,13 @@ Backtest получает ответ о результате рынка из О�
 
 - `Event.metadata.priceToBeat/finalPrice` — JSON **numbers** →
   `extractCryptoFinalization` сохраняет точное десятичное представление
-  строкой (`String(n)`, без `Number()`/`parseFloat`); строки — as-is;
+  строкой (`String(n)`, без `Number()`/`parseFloat`); строки — as-is, но
+  только в строгом конечном десятичном формате (`-?\d+(\.\d+)?([eE][+-]?\d+)?`).
+  Раньше любая непустая строка считалась ценой: `'NaN'` уходил в архив как
+  official `priceToBeat`, а мусор вытеснял полученное ранее корректное
+  значение (merge best-known перезаписывает поле, как только оно определено)
+  и не давал сработать TWAP-fallback. `Decimal` сам принимает и `0x10`, и
+  `Infinity`, поэтому формат сверяется явно;
 - `Market.outcomes.*.price` — **DecimalString** (`"1"`/`"0"` у resolved,
   `"0.995"` до резолюции); vendor `yes`/`no` не покидают маппинг —
   `mapFinalOutcomes` отдаёт нейтральные `{label, instrumentId, price}`;
@@ -206,15 +212,42 @@ PART 46 сохранён по сути: официальный `priceToBeat` Н�
 записанных данных — деривация помечена приблизительной и включается
 только когда официальных данных нет вообще.
 
+## Исходы и индекс победителя — по заголовку датасета
+
+`finalization.outcomes[]` и `winning.outcomeIndex` строятся в порядке
+canonical `outcomes[]` ЗАГОЛОВКА датасета (header допуска), а свежий ответ
+Gamma даёт только цены, сопоставленные по `instrumentId`
+(`canonicalFinalOutcomes`). Инвариант архива:
+
+```text
+header.outcomes[winning.outcomeIndex].instrumentId === winning.instrumentId
+```
+
+Раньше список строился из свежего ответа, а `mapFinalOutcomes` опускает
+исход без CLOB-токена. При заголовке `[Up@111, Down@222]` и ответе без tokenId
+у Up победитель Down получал индекс 0 — то есть Up в заголовке того же файла;
+на пути TWAP-fallback отфильтрованный Up не находился по метке, и корректный
+датасет удалялся. Теперь исход без пары в ответе остаётся без цены, и правило
+«все цены 1/0» честно не даёт победителя (рынок ждёт, формула серии по
+официальным ценам и TWAP-fallback работают по заголовку). Исход ответа,
+которого нет в заголовке, не используется; неоднозначная identity победителя —
+отсутствие результата.
+
 ## Отказы
 
 | Сбой | Поведение |
 | --- | --- |
 | Gamma fetch (crypto, до таймаута) | FINALIZING/best-known/файл сохранены; retry следующим runOnce |
 | Gamma fetch (non-crypto) | немедленный архив с initial-данными (без crypto-ожидания enrichment-а — 60 мин по умолчанию) |
-| header `false` при complete | архив отложен, error-лог, retry по cadence; success не объявляется |
-| header `false` при timeout/shutdown | архив best-known ПРЕДЫДУЩЕГО header-а, error-лог (явная policy) |
+| header `false`/throw при complete ДО дедлайна | архив отложен, error-лог, retry по cadence; success не объявляется |
+| header `false`/throw после дедлайна или на shutdown (любой путь, включая готовый официальный итог) | терминально: `archive-failed`, архив не создаётся, Gamma больше не опрашивается, `drain()` завершается |
 | `finalizeMarket(EXPIRED)` throw | терминально: без success-лога, без повторного gzip; сессия остаётся FINALIZING |
+
+Дедлайн терминален и для официального пути. Раньше готовый официальный итог
+архивировался без триггера, и постоянный отказ записи header-а откладывал
+архив бесконечно: рынок навсегда оставался pending, Gamma опрашивалась на
+каждом control-тике (5 с), а `drain()` не завершался. Официальный итог от
+триггера не зависит — он выбирается раньше fallback-ступеней.
 
 ## Shutdown (PART 40/41/60 + drain 2026-08-25)
 

@@ -738,12 +738,14 @@ describe('identity победителя (PART 36/37/38/39/69/70)', () => {
     await finalizer.runOnce();
 
     const finalization = lastFinalization(recorder);
-    expect(finalization.outcomes?.map((outcome) => outcome.label)).toEqual(['Down', 'Up']);
-    // Up лежит ВТОРЫМ — индекс и инструмент обязаны это отражать
+    // `outcomes[]` и индекс — в порядке ЗАГОЛОВКА датасета ([Up, Down]), а
+    // не свежего ответа Gamma ([Down, Up]): индекс указывает в заголовок того
+    // же файла, и перевёрнутый ответ Gamma не должен его сдвигать.
+    expect(finalization.outcomes?.map((outcome) => outcome.label)).toEqual(['Up', 'Down']);
     expect(finalization.winning).toMatchObject({
       label: 'Up',
       instrumentId: TOKEN_UP,
-      outcomeIndex: 1,
+      outcomeIndex: 0,
     });
   });
 

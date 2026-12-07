@@ -66,10 +66,34 @@ export interface PolymarketFinalOutcome {
 }
 
 /**
+ * Строгая конечная десятичная запись: знак, цифры, дробь, экспонента.
+ *
+ * @remarks
+ * `Decimal` сам по себе принимает и `0x10`, и `Infinity`, поэтому проверки
+ * «парсится» мало: формат сверяется явно.
+ */
+const EXACT_DECIMAL = /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/;
+
+/**
  * Приводит vendor-значение metadata к точной десятичной строке.
  *
  * @param value - Значение `Event.metadata[key]` (характеризовано: number)
  * @returns Точная строка либо `undefined`, если значение отсутствует/непригодно
+ * @throws Не бросает
+ *
+ * @remarks
+ * Строка принимается только в строгом конечном десятичном формате и
+ * сохраняется как есть, без перевода во float. Раньше любая непустая строка
+ * считалась ценой: `'NaN'` попадал в архив как official `priceToBeat`, а
+ * мусор вытеснял ранее полученное корректное значение (merge best-known
+ * перезаписывает поле, как только оно определено) и не давал сработать
+ * TWAP-fallback.
+ *
+ * @example
+ * ```typescript
+ * toExactDecimalString('78449.05813530706'); // '78449.05813530706'
+ * toExactDecimalString('NaN');               // undefined
+ * ```
  */
 function toExactDecimalString(value: unknown): string | undefined {
   if (typeof value === 'number') {
@@ -77,7 +101,7 @@ function toExactDecimalString(value: unknown): string | undefined {
   }
   if (typeof value === 'string') {
     const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
+    return EXACT_DECIMAL.test(trimmed) ? trimmed : undefined;
   }
   return undefined;
 }

@@ -88,6 +88,7 @@
  * продолжает. Бесконечных ретраев нет — таймаут ограничивает ожидание.
  */
 import type { ILogger } from '@polymarket/logger';
+import { asInstrumentId } from '@polymarket/ids';
 import type { IClock } from '@polymarket/time';
 import type { createPublicClient } from '@polymarket/client';
 import type {
@@ -365,6 +366,57 @@ function describeSettlement(
     windowSeconds: settlement.windowSeconds,
     resolutionSource: settlement.resolutionSource,
   };
+}
+
+/**
+ * Исходы рынка в canonical порядке заголовка датасета с ценами свежего Gamma.
+ *
+ * @param baseHeader - Canonical header допуска (`marketMeta.rawMarket`)
+ * @param fresh - Исходы best-known Gamma Market ({@link mapFinalOutcomes})
+ * @returns Исходы header-а (метка и `instrumentId` — из header-а), каждому
+ *   подставлена цена исхода Gamma с тем же `instrumentId`; без header-а —
+ *   `fresh` как есть
+ * @throws Не бросает
+ *
+ * @remarks
+ * `outcomeIndex` победителя — позиция в `outcomes[]` ЗАГОЛОВКА датасета.
+ * Раньше список строился из свежего ответа Gamma, а тот опускает исход без
+ * CLOB-токена: при `[Up@111, Down@222]` в заголовке и ответе, где у Up нет
+ * tokenId, победитель Down получал индекс 0 — то есть Up в собственном
+ * заголовке файла. Тот же отфильтрованный исход не находился по метке и на
+ * пути TWAP-fallback, и корректный датасет удалялся.
+ *
+ * Поэтому список и порядок берутся из заголовка, а Gamma даёт только цены,
+ * сопоставленные по `instrumentId`. Исход без пары в ответе остаётся без
+ * цены — и тогда правило «все цены 1/0» честно не даёт победителя. Исход
+ * ответа, которого нет в заголовке, не используется.
+ *
+ * @example
+ * ```typescript
+ * canonicalFinalOutcomes(header, [{ label: 'Down', instrumentId: '222', price: '1' }]);
+ * // [{ label: 'Up', instrumentId: '111' }, { label: 'Down', instrumentId: '222', price: '1' }]
+ * ```
+ */
+function canonicalFinalOutcomes(
+  baseHeader: Record<string, unknown> | undefined,
+  fresh: readonly PolymarketFinalOutcome[],
+): readonly PolymarketFinalOutcome[] {
+  const declared = baseHeader?.['outcomes'];
+  if (!Array.isArray(declared) || declared.length === 0) {
+    return fresh;
+  }
+  const outcomes: PolymarketFinalOutcome[] = [];
+  for (const candidate of declared as readonly unknown[]) {
+    if (typeof candidate !== 'object' || candidate === null) return fresh;
+    const label = (candidate as Record<string, unknown>)['label'];
+    const id = (candidate as Record<string, unknown>)['instrumentId'];
+    const instrumentId = typeof id === 'string' ? asInstrumentId(id) : undefined;
+    if (typeof label !== 'string' || instrumentId === undefined) return fresh;
+    const priced = fresh.filter((outcome) => outcome.instrumentId === instrumentId);
+    const price = priced.length === 1 ? priced[0]?.price : undefined;
+    outcomes.push({ label, instrumentId, ...(price !== undefined ? { price } : {}) });
+  }
+  return outcomes;
 }
 
 /**
@@ -807,7 +859,13 @@ export class MarketFinalizer {
     }
 
     if (this._isReadyToArchive(entry)) {
-      await this._archiveEntry(entry, nowMs); // OFFICIAL COMPLETE — немедленно
+      // OFFICIAL COMPLETE — немедленно. После исчерпания бюджета путь
+      // терминальный и здесь: без триггера отказ записи header-а откладывал
+      // архив до следующего прохода БЕСКОНЕЧНО — рынок навсегда оставался
+      // pending, Gamma опрашивалась на каждом тике, а `drain()` не
+      // завершался. Официальный итог от триггера не зависит: он выбирается
+      // раньше fallback-ступеней.
+      await this._archiveEntry(entry, nowMs, timedOut ? 'official-timeout' : undefined);
       return;
     }
     if (!timedOut && isCrypto) {
@@ -1057,7 +1115,7 @@ export class MarketFinalizer {
   } {
     const gammaMarket = entry.freshMarket ?? entry.session.selected.gammaMarket;
     return {
-      outcomes: mapFinalOutcomes(gammaMarket),
+      outcomes: canonicalFinalOutcomes(entry.session.marketMeta.rawMarket, mapFinalOutcomes(gammaMarket)),
       umaResolutionStatus: gammaMarket.resolution.umaResolutionStatus ?? undefined,
     };
   }
@@ -1121,6 +1179,9 @@ export class MarketFinalizer {
     );
     if (outcomeIndex < 0) {
       return undefined;
+    }
+    if (outcomes.some((candidate, index) => index !== outcomeIndex && candidate.instrumentId === winner.instrumentId)) {
+      return undefined; // identity неоднозначна — индекс указал бы наугад
     }
     return {
       label: winner.label,
