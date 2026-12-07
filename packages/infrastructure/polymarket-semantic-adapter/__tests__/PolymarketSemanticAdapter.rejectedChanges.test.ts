@@ -101,3 +101,70 @@ describe('отвергнутое изменение → DESYNC до следую
     expect(h.adapter.getStats().desyncedBookStates).toBe(1);
   });
 });
+
+describe('счётчик desyncs считает паузы, а не отказы', () => {
+  it('отвергнутый снапшот синхронной книги — одна пауза: desyncs и resyncs парные', async () => {
+    await seed();
+    const invalidBook = {
+      tokenId: TOKEN_A,
+      bids: [{ price: '0.50', size: 'garbage' }],
+      asks: [{ price: '0.52', size: '7' }],
+    };
+    await publishBook(h, invalidBook);
+    expect(h.adapter.getStats().desyncs).toBe(1);
+    // Повторный отказ уже рассинхронизированной книги — та же пауза.
+    await publishBook(h, invalidBook);
+    expect(h.adapter.getStats().desyncs).toBe(1);
+
+    await publishBook(h, { tokenId: TOKEN_A, bids: [{ price: '0.50', size: '10' }], asks: [{ price: '0.52', size: '7' }] });
+    expect(h.adapter.getStats().resyncs).toBe(1);
+    expect(h.adapter.getStats().desyncs).toBe(1);
+  });
+
+  it('невалидный первый снапшот паузой не считается: книги ещё не было', async () => {
+    await publishBook(h, { tokenId: TOKEN_A, bids: [{ price: '0.50', size: 'garbage' }], asks: [] });
+    expect(h.adapter.getStats().desyncs).toBe(0);
+    expect(h.adapter.getStats().invalidPayloads).toBe(1);
+  });
+
+  it('два изменения с неизвестной стороной до восстановления — одна пауза, но два отказа', async () => {
+    await seed();
+    const unknownSide = {
+      changes: [{ tokenId: TOKEN_A, side: 'BOTH' as unknown as 'BUY', price: '0.48', size: '0', bestBid: '0.50', bestAsk: '0.52' }],
+    };
+    await publishPriceChange(h, unknownSide);
+    await publishPriceChange(h, unknownSide);
+    expect(h.adapter.getStats().desyncs).toBe(1);
+    expect(h.adapter.getStats().invalidPayloads).toBe(2);
+  });
+
+  it('повторные изменения с невалидным token id не пересчитывают уже приостановленные книги', async () => {
+    await seed(TOKEN_A);
+    await seed(TOKEN_B);
+    const invalidToken = {
+      changes: [{ tokenId: '', side: 'BUY' as const, price: '0.48', size: '0', bestBid: '0.50', bestAsk: '0.52' }],
+    };
+    await publishPriceChange(h, invalidToken);
+    await publishPriceChange(h, invalidToken);
+    expect(h.adapter.getStats().desyncs).toBe(2);
+    expect(h.adapter.getStats().desyncedBookStates).toBe(2);
+  });
+});
+
+describe('book с невалидным token id', () => {
+  it('приостанавливает книги рынка: следующая дельта не публикует возможно устаревшую глубину', async () => {
+    await seed(TOKEN_A);
+    await seed(TOKEN_B);
+    await publishBook(h, { tokenId: '', bids: [{ price: '0.40', size: '1' }], asks: [{ price: '0.60', size: '1' }] });
+    expect(h.adapter.getStats().desyncedBookStates).toBe(2);
+    expect(h.adapter.getStats().desyncs).toBe(2);
+
+    const depthBefore = h.eventsOfType('BOOK_DEPTH').length;
+    await validAskDelta(TOKEN_A);
+    expect(h.eventsOfType('BOOK_DEPTH')).toHaveLength(depthBefore);
+
+    // Каждая книга возвращается своим следующим валидным снапшотом.
+    await publishBook(h, { tokenId: TOKEN_A, bids: [{ price: '0.50', size: '10' }], asks: [{ price: '0.52', size: '7' }] });
+    expect(h.adapter.getStats().desyncedBookStates).toBe(1);
+  });
+});

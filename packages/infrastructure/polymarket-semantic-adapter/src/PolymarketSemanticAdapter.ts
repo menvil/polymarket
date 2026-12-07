@@ -516,6 +516,13 @@ export class PolymarketSemanticAdapter {
    * Снапшот ПОЛНОСТЬЮ замещает состояние инструмента и снимает DESYNC.
    * Публикуется `BOOK_DEPTH` (всегда) и `BOOK_UPDATED` (если верхушка
    * изменилась) — оба как children одного raw-наблюдения.
+   *
+   * Отвергнутый снапшот (невалидный уровень) площадка применила, мы — нет:
+   * книга уходит в DESYNC, и переход синхронной книги считается в `desyncs`
+   * (иначе пауза завершалась бы `resyncs` без парного `desyncs`). Снапшот с
+   * валидным рынком, но невалидным token id заменил какую-то книгу рынка —
+   * какую, неизвестно, поэтому приостанавливаются все книги рынка, как для
+   * такого же `price_change`.
    */
   private async _onBook(
     payload: PolymarketBookPayload,
@@ -525,6 +532,15 @@ export class PolymarketSemanticAdapter {
 
     const identity = this._resolveIdentity(payload.market, payload.tokenId);
     if (identity === undefined) {
+      const marketId = asMarketId(payload.market);
+      if (marketId !== undefined) {
+        const marked = this._state.markMarketDesynced(marketId);
+        this._desyncs += marked.length;
+        this._logger.warn('Rejected Polymarket book with invalid token id; market books paused until next book', {
+          marketId: String(marketId),
+          desynced: marked.length,
+        });
+      }
       return;
     }
     const wasDesynced = this._state.isDesynced(identity.instrumentId);
@@ -542,7 +558,10 @@ export class PolymarketSemanticAdapter {
 
     if (!outcome.ok) {
       this._invalidPayloads++;
-      this._logger.warn('Rejected Polymarket book snapshot, previous state kept', {
+      // Синхронная книга перешла в DESYNC этим отказом — это пауза. Повторный
+      // отказ уже рассинхронизированной и отказ первого снапшота — нет.
+      if (!wasDesynced && this._state.isDesynced(identity.instrumentId)) this._desyncs++;
+      this._logger.warn('Rejected Polymarket book snapshot, book paused until next book', {
         instrumentId: String(identity.instrumentId),
         reason: outcome.reason,
         detail: outcome.detail ?? '',

@@ -466,7 +466,9 @@ export class OrderbookReconstructionState {
    * Помечает инициализированную книгу инструмента рассинхронизированной.
    *
    * @param instrumentId - Токен/инструмент
-   * @returns `true`, если книга была и теперь помечена
+   * @returns `true`, только если книга ПЕРЕШЛА в DESYNC этим вызовом
+   *   (была инициализирована и синхронна); для уже рассинхронизированной и
+   *   неинициализированной — `false`
    * @throws Не бросает
    *
    * @remarks
@@ -475,6 +477,9 @@ export class OrderbookReconstructionState {
    * следующего полного `book`. Неинициализированную книгу помечать нечем —
    * её и так не публикуют до снапшота.
    *
+   * Возврат — признак ПЕРЕХОДА, а не состояния: счётчик `desyncs` считает
+   * паузы. Два отвергнутых изменения до восстановления — одна пауза.
+   *
    * @example
    * ```typescript
    * state.markDesynced(instrumentId); // до следующего applySnapshot
@@ -482,7 +487,7 @@ export class OrderbookReconstructionState {
    */
   public markDesynced(instrumentId: InstrumentId): boolean {
     const book = this._books.get(instrumentId);
-    if (book === undefined || !book.initialized) {
+    if (book === undefined || !book.initialized || book.desynced) {
       return false;
     }
     book.desynced = true;
@@ -493,7 +498,8 @@ export class OrderbookReconstructionState {
    * Помечает рассинхронизированными все книги рынка.
    *
    * @param marketId - Рынок
-   * @returns Инструменты, которые были помечены
+   * @returns Инструменты, которые ПЕРЕШЛИ в DESYNC этим вызовом (уже
+   *   рассинхронизированные не входят)
    * @throws Не бросает
    *
    * @remarks
