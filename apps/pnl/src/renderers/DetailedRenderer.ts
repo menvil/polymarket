@@ -186,7 +186,7 @@ export class DetailedRenderer {
       const side     = fill.side.padEnd(6);
       const size     = fmtNum(fill.size.toNumber(), 1).padEnd(7);
       const price    = fmtNum(fill.price.toNumber(), 3).padEnd(7);
-      const notional = fmtMoney(fill.notional).padEnd(9);
+      const notional = fmtOptional(fill.notional, fmtMoney).padEnd(9);
       const fee      = fmtOptional(fill.fee, fmtMoney).padEnd(6);
       const earlyTag = fill.side === 'SELL' ? ' [!]' : '    ';
 
@@ -218,12 +218,13 @@ export class DetailedRenderer {
       `   cost ${fmtCost(market.entryCost)}`
     );
 
-    if (market.sellProceeds.isPositive()) {
-      const sellFills = market.fills.filter(f => f.side === 'SELL');
-      // Выручка НЕ равна shares × avg: она уже за вычетом комиссии.
+    const sellFills = market.fills.filter(f => f.side === 'SELL');
+    if (sellFills.length > 0 && (market.sellProceeds === null || market.sellProceeds.isPositive())) {
+      // Выручка НЕ равна shares × avg: она уже за вычетом комиссии. Неизвестна
+      // сумма хотя бы одной продажи — «—», а не номинал.
       lines.push(
         `  Sold:    ${fmtNum(sumShares(sellFills), 1)} shares @ avg ${fmtNum(avgPrice(sellFills), 3)}` +
-        `   proceeds ${fmtPnl(market.sellProceeds)}  (early exit)`
+        `   proceeds ${fmtOptional(market.sellProceeds, fmtPnl)}  (early exit)`
       );
     }
 

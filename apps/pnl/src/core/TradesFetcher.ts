@@ -43,14 +43,17 @@
  * Комиссия кладётся в `feeUsdc`. Раньше здесь был номинал до комиссии, и
  * выручка и денежный поток расходились с публичным путём на величину комиссии.
  *
+ * Сторона исполнения — ровно `BUY` или `SELL`; любое другое значение
+ * отбрасывает исполнение (`Skipped N fills with a side other than BUY/SELL`).
+ *
  * ### Ставка — своего рынка, неизвестная — не подменяется
  *
  * Ставку taker-комиссии даёт порт `PolymarketTakerFeeRateResolver` по рынку
  * КАЖДОЙ сделки. Раньше ко всем сделкам применялась крипто-ставка: у рынка без
  * комиссии (или с другой ставкой) `usdcSize` и `feeUsdc` были неверны. Ставка
- * `0` даёт нулевую комиссию. Неизвестная ставка — `feeUsdc` не заполняется
- * (комиссия в отчёте — «—»), а `usdcSize` остаётся номиналом: сколько
- * перемещено на самом деле, на этом пути не узнать.
+ * `0` даёт нулевую комиссию. Неизвестная ставка — ни `feeUsdc`, ни
+ * `usdcSize` не известны (`usdcSize: null`): номинал за сумму после комиссии
+ * не выдаётся, а отчёт печатает «—» в сумме, денежном потоке и выручке.
  *
  * @example
  * ```typescript
@@ -86,6 +89,26 @@ export interface FetchTradesParams {
   toTs: number;
 }
 
+/**
+ * Сторона сделки — ровно `BUY` или `SELL`.
+ *
+ * @param raw - Сторона из ответа площадки
+ * @returns Сторона либо `undefined` для любого другого значения
+ *
+ * @remarks
+ * «Всё, что не BUY, — SELL» превращало бы испорченное или изменившееся поле
+ * в исполнение с неверным знаком денежного потока.
+ *
+ * @example
+ * ```typescript
+ * toSide('SELL'); // 'SELL'
+ * toSide('sell'); // undefined
+ * ```
+ */
+function toSide(raw: unknown): NormalizedFill['side'] | undefined {
+  return raw === 'BUY' || raw === 'SELL' ? raw : undefined;
+}
+
 /** Статусы, которые считаем реально исполненными. */
 const EXECUTED_STATUSES = new Set(['CONFIRMED', 'MINED', 'MATCHED']);
 
@@ -106,6 +129,14 @@ export class TradesFetcher {
 
   /** TAKER-сделки последней загрузки с неизвестной ставкой рынка. */
   private _takerFillsWithUnknownFee = 0;
+
+  /** Исполнения последней загрузки, отброшенные из-за неизвестной стороны. */
+  private _skippedInvalidSide = 0;
+
+  /** Сколько исполнений последней загрузки отброшено: сторона не `BUY`/`SELL`. */
+  get skippedInvalidSide(): number {
+    return this._skippedInvalidSide;
+  }
 
   /** Сколько TAKER-сделок последней загрузки получили неизвестную комиссию. */
   get takerFillsWithUnknownFee(): number {
@@ -162,6 +193,7 @@ export class TradesFetcher {
 
     this._skippedWithoutOwnership = 0;
     this._takerFillsWithUnknownFee = 0;
+    this._skippedInvalidSide = 0;
     const fills: NormalizedFill[] = [];
     for (const trade of confirmed) {
       fills.push(...this._normalizeTrade(trade, params.makerAddress));
@@ -173,6 +205,9 @@ export class TradesFetcher {
     );
     if (this._skippedWithoutOwnership > 0) {
       this._logger.warn(`Skipped ${this._skippedWithoutOwnership} trades without ownership proof`);
+    }
+    if (this._skippedInvalidSide > 0) {
+      this._logger.warn(`Skipped ${this._skippedInvalidSide} fills with a side other than BUY/SELL`);
     }
     if (this._takerFillsWithUnknownFee > 0) {
       this._logger.warn(
@@ -198,7 +233,8 @@ export class TradesFetcher {
         this._logger.debug(`Trade ${trade.id}: TAKER side belongs to another wallet, skipped`);
         return [];
       }
-      return [this._topLevelTakerFill(trade)];
+      const fill = this._topLevelTakerFill(trade);
+      return fill === undefined ? [] : [fill];
     }
 
     const fromMakerOrders: NormalizedFill[] = [];
@@ -206,13 +242,18 @@ export class TradesFetcher {
       if (mo.makerAddress.toLowerCase() !== ours) continue;
       const matched = Number(mo.matchedAmount);
       if (!(matched > 0)) continue;
+      const makerSide = toSide(mo.side);
+      if (makerSide === undefined) {
+        this._skippedInvalidSide += 1;
+        continue;
+      }
       const executionPrice = Number(mo.price);
 
       fromMakerOrders.push({
         transactionHash: trade.transactionHash,
         market: trade.conditionId,
         asset_id: mo.tokenId,
-        side: mo.side as NormalizedFill['side'],
+        side: makerSide,
         size: quantity(matched),
         price: price(executionPrice),
         // Мейкер комиссии не платит: перемещён ровно номинал.
@@ -243,14 +284,20 @@ export class TradesFetcher {
    * Комиссия — по ставке РЫНКА сделки из `PolymarketTakerFeeRateResolver`
    * (поле `feeRateBps` эндпоинт не заполняет). `usdcSize` — фактически
    * перемещённый USDC: BUY платит номинал плюс комиссию, SELL получает номинал
-   * минус комиссию. Ставка рынка неизвестна — комиссия не заполняется, а
-   * `usdcSize` остаётся номиналом.
+   * минус комиссию. Ставка рынка неизвестна — ни комиссия, ни перемещённая
+   * сумма не известны: `feeUsdc` не заполняется, `usdcSize` — `null` (номинал
+   * за сумму после комиссии не выдаётся). Сторона не `BUY`/`SELL` — исполнение
+   * отбрасывается (`undefined`).
    */
-  private _topLevelTakerFill(trade: ClobTrade): NormalizedFill {
+  private _topLevelTakerFill(trade: ClobTrade): NormalizedFill | undefined {
+    const side = toSide(trade.side);
+    if (side === undefined) {
+      this._skippedInvalidSide += 1;
+      return undefined;
+    }
     const size = Number(trade.size);
     const executionPrice = Number(trade.price);
     const gross = size * executionPrice;
-    const side = trade.side as NormalizedFill['side'];
     const base = {
       transactionHash: trade.transactionHash,
       market: trade.conditionId,
@@ -261,12 +308,12 @@ export class TradesFetcher {
       matchedAt: timestamp(Date.parse(trade.matchedAt)),
       outcome: trade.outcome,
       liquidityRole: 'TAKER' as const,
-    };
+    } satisfies Omit<NormalizedFill, 'usdcSize' | 'feeUsdc'>;
     const marketId = asMarketId(String(trade.conditionId));
     const rate = marketId === undefined ? undefined : this._takerFeeRates.getTakerFeeRate(marketId);
     if (rate === undefined || !rate.ok) {
       this._takerFillsWithUnknownFee += 1;
-      return { ...base, usdcSize: money(gross) };
+      return { ...base, usdcSize: null };
     }
     const fee = calculatePolymarketTakerFeeNumber(size, executionPrice, rate.value);
     return {

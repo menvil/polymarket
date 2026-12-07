@@ -154,9 +154,13 @@ export class PnlCalculator {
     const shares = (side: FillRecord['side']) =>
       sumQuantities(records.filter((r) => r.side === side).map((r) => r.size));
 
-    const sellProceeds = sumMoney(
-      records.filter((r) => r.side === 'SELL').map((r) => r.notional)
-    );
+    // Строго, как и комиссия: выручка известна, только если известна сумма
+    // КАЖДОЙ продажи. Номинал вместо неизвестной суммы после комиссии выдал
+    // бы модель за измерение.
+    const sellNotionals = records.filter((r) => r.side === 'SELL').map((r) => r.notional);
+    const sellProceeds = sellNotionals.every((n): n is Money => n !== null)
+      ? sumMoney(sellNotionals)
+      : null;
     const entryCost = money(position.avgPrice.toNumber() * position.totalBought.toNumber());
     // Остаток к выплате считается по сделкам окна, поэтому он осмыслен,
     // только если ВСЕ покупки позиции внутри окна. Лот, купленный до окна,
@@ -225,7 +229,9 @@ export class PnlCalculator {
       notional: fill.usdcSize,
       fee,
       cashFlow:
-        fill.side === 'BUY' ? subMoney(money(0), fill.usdcSize) : fill.usdcSize,
+        fill.usdcSize === null
+          ? null
+          : fill.side === 'BUY' ? subMoney(money(0), fill.usdcSize) : fill.usdcSize,
       matchedAt: fill.matchedAt,
       matchDate: this._isoDate(matchedAtMs),
       matchTime: new Date(matchedAtMs).toISOString().slice(11, 19),

@@ -110,6 +110,9 @@ describe('семейство рынка по slug площадки', () => {
     ['will-trump-win-2028', 'presidential-election-2028'],
     ['btc-updown', undefined],
     [undefined, undefined],
+    // Префикс обязан быть крипто-активом: сами `-updown-`/`-up-or-down-` не доказывают семейство.
+    ['spx-updown-1d-1774231200', undefined],
+    [undefined, 'politics-up-or-down-2026'],
   ])('не крипто Up/Down: slug %s, event %s', (slug, eventSlug) => {
     expect(isCryptoUpDownSlug(slug, eventSlug)).toBe(false);
   });
@@ -268,7 +271,7 @@ describe('PNL-03: суммы аутентифицированного пути �
   // Документированная ставка: 20 × 0.07 × 0.5 × 0.5 = 0.35.
   it('TAKER SELL 20 по 0.50: перемещено 9.65, а не 10; комиссия 0.35', async () => {
     const { fills } = await fetchTrades([trade({ side: 'SELL' })]);
-    expect(fills[0]!.usdcSize.toNumber()).toBeCloseTo(9.65, 9);
+    expect(fills[0]!.usdcSize?.toNumber()).toBeCloseTo(9.65, 9);
     expect(fills[0]!.feeUsdc?.toNumber()).toBeCloseTo(0.35, 9);
   });
 
@@ -280,7 +283,7 @@ describe('PNL-03: суммы аутентифицированного пути �
       fromDate: '2026-06-01',
       toDate: '2026-06-01',
     });
-    expect(report.markets[0]!.fills[0]!.cashFlow.toNumber()).toBeCloseTo(-10.35, 9);
+    expect(report.markets[0]!.fills[0]!.cashFlow?.toNumber()).toBeCloseTo(-10.35, 9);
     expect(report.markets[0]!.fills[0]!.fee?.toNumber()).toBeCloseTo(0.35, 9);
   });
 
@@ -292,7 +295,8 @@ describe('PNL-03: суммы аутентифицированного пути �
     ]);
     const { fills, unknownFees } = await fetchTrades([trade({ side: 'SELL' })], geopolitics);
     expect(fills[0]!.feeUsdc).toBeUndefined();
-    expect(fills[0]!.usdcSize.toNumber()).toBe(10);
+    // Номинал (10) за сумму после неизвестной комиссии не выдаётся.
+    expect(fills[0]!.usdcSize).toBeNull();
     expect(unknownFees).toBe(1);
     const report = new PnlCalculator(logger).compute({
       positions: [position('Up', 'tok-up', true, 20, 10)],
@@ -300,14 +304,18 @@ describe('PNL-03: суммы аутентифицированного пути �
       fromDate: '2026-06-01',
       toDate: '2026-06-01',
     });
-    expect(report.markets[0]!.fills[0]!.fee).toBeNull();
+    const record = report.markets[0]!.fills[0]!;
+    expect(record.fee).toBeNull();
+    expect(record.notional).toBeNull();
+    expect(record.cashFlow).toBeNull();
+    expect(report.markets[0]!.sellProceeds).toBeNull();
   });
 
   it('ставка рынка 0 — нулевая комиссия, перемещён ровно номинал', async () => {
     const feeFree: PolymarketTakerFeeRateResolver = { getTakerFeeRate: () => Ok(0) };
     const { fills } = await fetchTrades([trade({ side: 'SELL' })], feeFree);
     expect(fills[0]!.feeUsdc?.toNumber()).toBe(0);
-    expect(fills[0]!.usdcSize.toNumber()).toBe(10);
+    expect(fills[0]!.usdcSize?.toNumber()).toBe(10);
   });
 
   it('ставка берётся у рынка КАЖДОЙ сделки', async () => {
@@ -318,11 +326,22 @@ describe('PNL-03: суммы аутентифицированного пути �
     expect(rates.mock.calls.map(([marketId]) => String(marketId))).toEqual(['0xaaa', '0xbbb']);
   });
 
+  it.each([
+    ['TAKER со стороной в нижнем регистре', trade({ side: 'sell' })],
+    ['TAKER с незнакомой стороной', trade({ side: 'BOTH' })],
+    ['наша MAKER-заявка с незнакомой стороной', trade({ traderSide: 'MAKER', makerAddress: OTHER, makerOrders: [makerOrder(OURS, 'BOTH', '8')] })],
+  ])('%s → исполнение отброшено, а не продажа с неверным знаком', async (_label, malformed) => {
+    const fetcher = new TradesFetcher(tradesClient([malformed]), logger as never, CRYPTO_RATES);
+    const fills = await fetcher.fetchAll({ makerAddress: OURS, fromTs: 0, toTs: 2_000_000_000 });
+    expect(fills).toEqual([]);
+    expect(fetcher.skippedInvalidSide).toBe(1);
+  });
+
   it('MAKER: ровно номинал, комиссии нет', async () => {
     const { fills } = await fetchTrades([
       trade({ traderSide: 'MAKER', makerAddress: OTHER, makerOrders: [makerOrder(OURS, 'SELL', '8')] }),
     ]);
-    expect(fills[0]!.usdcSize.toNumber()).toBe(4);
+    expect(fills[0]!.usdcSize?.toNumber()).toBe(4);
     expect(fills[0]!.feeUsdc?.toNumber()).toBe(0);
   });
 });
@@ -440,16 +459,49 @@ describe('пустой отчёт со всеми отброшенными по�
     expect(output).toContain('3 positions skipped: missing data');
   });
 
-  it('по-настоящему пустой отчёт предупреждения не показывает', () => {
+  /** Печать рендерера, перехваченная из console.log. */
+  function captured(render: () => void): string {
     const printed: string[] = [];
     const spy = jest.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
       printed.push(args.map(String).join(' '));
     });
     try {
-      new DailyRenderer().render({ ...emptyReport(), skippedPositions: 0 });
+      render();
     } finally {
       spy.mockRestore();
     }
-    expect(printed.join('\n')).not.toContain('positions skipped');
+    return printed.join('\n');
+  }
+
+  const RENDERERS = [
+    ['DailyRenderer', (report: PnlReport) => new DailyRenderer().render(report)],
+    ['DetailedRenderer', (report: PnlReport) => new DetailedRenderer().render(report)],
+  ] as Array<[string, (report: PnlReport) => void]>;
+
+  it.each(RENDERERS)('%s: по-настоящему пустой отчёт предупреждения не показывает', (_name, render) => {
+    expect(captured(() => render({ ...emptyReport(), skippedPositions: 0 }))).not.toContain('positions skipped');
+  });
+
+  it.each(RENDERERS)('%s: непустой отчёт с отброшенными позициями тоже показывает их число', (_name, render) => {
+    const report = new PnlCalculator(logger).compute({
+      positions: [position('Up', 'tok-up', true, 10, 5)],
+      fills: [buy('tok-up', 'Up', 10, 0, 60_000)],
+      fromDate: '2026-06-01',
+      toDate: '2026-06-01',
+      skippedPositions: 2,
+    });
+    expect(captured(() => render(report))).toContain('2 positions skipped: missing data');
+  });
+
+  it('DetailedRenderer: неизвестная выручка печатается как «—», а не номиналом', () => {
+    const sell: NormalizedFill = { ...buy('tok-up', 'Up', 4, 0, 120_000), side: 'SELL', usdcSize: null, feeUsdc: undefined, liquidityRole: 'TAKER' };
+    const report = new PnlCalculator(logger).compute({
+      positions: [position('Up', 'tok-up', true, 10, 5)],
+      fills: [buy('tok-up', 'Up', 10, 0, 60_000), sell],
+      fromDate: '2026-06-01',
+      toDate: '2026-06-01',
+    });
+    expect(report.markets[0]!.sellProceeds).toBeNull();
+    expect(captured(() => new DetailedRenderer().render(report))).toContain('proceeds —');
   });
 });

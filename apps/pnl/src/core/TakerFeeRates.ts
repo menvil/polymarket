@@ -20,7 +20,8 @@
  * рынка ставка НЕИЗВЕСТНА: резолвер отвечает отказом, и комиссия сделки в
  * отчёте — `null` («—»), а не подставленная крипто-ставка и не ноль.
  *
- * Семейство определяется по slug, который отдаёт площадка, а не по заголовку:
+ * Семейство определяется по slug, который отдаёт площадка, а не по заголовку,
+ * и только для известного крипто-актива ({@link CRYPTO_ASSET_PREFIX}):
  *
  * ```text
  * рынок    {asset}-updown-{окно}-{epoch}   btc-updown-15m-1774231200
@@ -42,11 +43,23 @@ import { Err, Ok } from '@polymarket/result';
 import type { Result } from '@polymarket/result';
 import type { PositionPnl } from '../types.js';
 
+/**
+ * Префиксы крипто-активов в slug-ах Up/Down площадки.
+ *
+ * @remarks
+ * Префикс обязателен: `-up-or-down-` и `-updown-` сами по себе не доказывают
+ * крипто-семейство (`politics-up-or-down-2026` получил бы крипто-ставку).
+ * Список — активы серий Up/Down площадки в коротком и полном написании.
+ * Незнакомый актив даёт «ставка неизвестна» (комиссия «—»), а не ошибку суммы,
+ * поэтому новый актив достаточно дописать сюда вместе с тестом.
+ */
+const CRYPTO_ASSET_PREFIX = '(?:btc|bitcoin|eth|ethereum|sol|solana|xrp|ripple|doge|dogecoin|bnb|hype|hyperliquid)';
+
 /** Slug рынка крипто Up/Down: `btc-updown-15m-1774231200`, `eth-updown-hourly-1774231200`. */
-const CRYPTO_UP_DOWN_MARKET_SLUG = /^[a-z0-9]+-updown-[a-z0-9]+-\d+$/;
+const CRYPTO_UP_DOWN_MARKET_SLUG = new RegExp(`^${CRYPTO_ASSET_PREFIX}-updown-[a-z0-9]+-\\d+$`);
 
 /** Slug события крипто Up/Down: `bitcoin-up-or-down-august-19-8am-et`, `btc-up-or-down-5m`. */
-const CRYPTO_UP_DOWN_EVENT_SLUG = /^[a-z0-9]+-up-or-down-[a-z0-9-]+$/;
+const CRYPTO_UP_DOWN_EVENT_SLUG = new RegExp(`^${CRYPTO_ASSET_PREFIX}-up-or-down-[a-z0-9-]+$`);
 
 /**
  * Относится ли рынок к семейству крипто Up/Down по slug-ам площадки.

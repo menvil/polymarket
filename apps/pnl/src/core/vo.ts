@@ -234,7 +234,9 @@ export function sumQuantities(values: readonly Quantity[]): Quantity {
  * ```
  */
 export function quantityDifference(a: Quantity, b: Quantity): SignedQuantity {
-  return expect(SignedQuantityService.create(a.value().minus(b.value())), 'quantity difference');
+  const minuend = expect(SignedQuantityService.create(a.value()), 'signed quantity minuend');
+  const subtrahend = expect(SignedQuantityService.create(b.value()), 'signed quantity subtrahend');
+  return expect(SignedQuantityService.subtract(minuend, subtrahend), 'quantity difference');
 }
 
 /**

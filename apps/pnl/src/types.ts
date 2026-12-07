@@ -68,8 +68,11 @@ export interface NormalizedFill {
   size: Quantity;
   /** Цена исполнения */
   price: OutcomePrice;
-  /** Фактически перемещённый USDC */
-  usdcSize: Money;
+  /**
+   * Фактически перемещённый USDC; `null` — сумма неизвестна (аутентифицированный
+   * путь при неизвестной ставке комиссии рынка: номинал за неё выдавать нельзя)
+   */
+  usdcSize: Money | null;
   /** Момент сделки */
   matchedAt: Timestamp;
   /** Название нашего outcome (UP/DOWN/YES/NO) */
@@ -246,12 +249,12 @@ export interface FillRecord {
   size: Quantity;
   /** Цена исполнения */
   price: OutcomePrice;
-  /** Оборот в USDC */
-  notional: Money;
+  /** Оборот в USDC (фактически перемещённый); `null` — неизвестен */
+  notional: Money | null;
   /** Комиссия; `null` — величина недоступна (не путать с нулём) */
   fee: Money | null;
-  /** Движение денег: отрицательное на покупке, положительное на продаже */
-  cashFlow: Money;
+  /** Движение денег: отрицательное на покупке, положительное на продаже; `null` — неизвестно */
+  cashFlow: Money | null;
   /** Момент сделки */
   matchedAt: Timestamp;
   /** Дата сделки `YYYY-MM-DD` */
@@ -276,8 +279,11 @@ export interface MarketPnl {
   fills: FillRecord[];
   /** Стоимость входа */
   entryCost: Money;
-  /** Выручка от досрочного выхода */
-  sellProceeds: Money;
+  /**
+   * Выручка от досрочного выхода; `null` — сумма хотя бы одной продажи
+   * неизвестна (частичная сумма за полную не выдаётся)
+   */
+  sellProceeds: Money | null;
   /**
    * Остаток токенов на резолюции; `null` — история позиции не целиком внутри
    * окна отчёта, и остаток по сделкам окна не определить.

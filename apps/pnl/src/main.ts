@@ -83,6 +83,14 @@ async function main(): Promise<void> {
 
   const period = { fromTs: config.fromTs, toTs: config.toTs };
 
+  // Публичный --raw выводит сделки ленты как есть: позиции ему не нужны, и
+  // сбой их загрузки не должен лишать вывода сделок.
+  if (config.rawOutput && config.credentials === undefined) {
+    const publicFills = await activity.fetchAll({ wallet: config.wallet, ...period });
+    console.log(JSON.stringify(publicFills, null, 2));
+    return;
+  }
+
   // ── Шаг 1: Позиции с реализованным PnL ──────────────────────────────────────
   // Позиции — первыми: их slug-и рынков определяют ставку taker-комиссии
   // сделок аутентифицированного пути (поле ставки в сделках приходит "0").
@@ -115,15 +123,18 @@ async function main(): Promise<void> {
         });
       })();
 
-  // Режим --raw: вывод приведённых сделок и выход
+  // Режим --raw аутентифицированного пути: позиции загружены ради ставок
+  // комиссии приведённых сделок
   if (config.rawOutput) {
     console.log(JSON.stringify(fills, null, 2));
     return;
   }
 
   // В машинном режиме пустой период — тоже результат: отдаём отчёт
-  // установленной формы с нулями, а не прозу, которую нечем разобрать.
-  if (closedPositions.length === 0 && !config.jsonOutput) {
+  // установленной формы с нулями, а не прозу, которую нечем разобрать. Период,
+  // где все позиции отброшены из-за неполных данных, пустым не считается:
+  // отчёт должен сказать, сколько отброшено, а не «позиций нет».
+  if (closedPositions.length === 0 && skippedPositions === 0 && !config.jsonOutput) {
     console.log('\nNo positions found for the given period.\n');
     return;
   }
