@@ -293,9 +293,13 @@ VWAP = (currentSize × currentAvg + newSize × newPrice) / (currentSize + newSiz
 6. **Terminal lock** — команды над терминальными статусами → ошибка
 7. **Rehydrate consistency** — filledSize > size, PENDING+fills, FILLED без
    завершения, PARTIALLY_FILLED с завершением → ошибка
-8. **Одна завершённость** — `applyFill()` и `rehydrate()` решают «завершена ли
+8. **Одна завершённость** — `applyFill()` и `rehydrate()` решают «FILLED ли
    заявка» одним `isFull()`, поэтому любое состояние, созданное командами,
-   переживает round-trip `toSnapshot()` → `OrderDeserializer.fromSnapshot()`
+   переживает round-trip `toSnapshot()` → `OrderDeserializer.fromSnapshot()`.
+   `PARTIALLY_FILLED` `rehydrate()` проверяет мягче: положительный fill и
+   положительный остаток, в том числе меньше порога пыли. Такую заявку площадка
+   держит `LIVE`, и импорт должен её принять, хотя `applyFill()` сам бы её не
+   создал (на нём она стала бы `FILLED`)
 
 ## Завершённость (FILLED) и порог пыли
 

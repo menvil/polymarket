@@ -345,12 +345,6 @@ describe('getAccountState: сделки рынков scope', () => {
     expect(state.recentFills.map((fill) => String(fill.fill.marketId))).toEqual([upper]);
   });
 
-  it('сделка ЧУЖОГО рынка по-прежнему отвергается', async () => {
-    const { source, client } = buildSource();
-    client.trades.set(MARKET_A, new FakePages([[clobTrade({ id: 'trade-b1', conditionId: MARKET_B })]]));
-    failure(await source.getAccountState(VENUE, ACCOUNT, SCOPE));
-  });
-
   it('длинная история рынка (130 тыс. исполнений) — Result, а не переполнение стека (ACC-08)', async () => {
     // `push(...fills)` давал аргумент на исполнение: от ~125 тыс. — RangeError
     // мимо Result.

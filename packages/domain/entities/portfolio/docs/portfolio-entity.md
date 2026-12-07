@@ -273,15 +273,20 @@ portfolio.reserveForOrder(Money.of(new Decimal(20), 'USDC')); // Err(CURRENCY_MI
 ```
 reserveForOrder(amount)    →  available -= amount, reserved += amount
 releaseReservation(amount) →  available += amount, reserved -= amount
-applyDebit(amount)         →  reserved -= amount  (исполнение BUY fill)
+applyDebit(amount)         →  reserved -= amount  (низкоуровневое списание резерва)
 applyCredit(amount)        →  available += amount (зачисление при SELL fill)
 ```
+
+`applyDebit` — низкоуровневая операция `Balance`. `Portfolio.applyFill` для BUY
+её не использует: он освобождает резервацию заявки (`reservedNotional`) и
+списывает из available собственный нетто-поток `Fill` — номинал по цене сделки
+плюс комиссия (см. ниже).
 
 | Метод | Сценарий использования |
 |-------|----------------------|
 | `reserveForOrder(amount)` | Размещение BUY ордера — заморозить деньги |
 | `releaseReservation(amount)` | Отмена BUY ордера — вернуть деньги |
-| `applyDebit(amount)` | BUY fill — списать из reserved |
+| `applyDebit(amount)` | Низкоуровневое списание из reserved (BUY fill идёт через `Portfolio.applyFill`) |
 | `applyCredit(amount)` | SELL fill — зачислить выручку |
 
 ### Outcome-токены (SELL ордера)
@@ -304,9 +309,7 @@ reservedTokens(id)      →  хранимая часть
 **Жизненный цикл SELL ордера (симметрия с BUY):**
 
 ```
-BUY order placed:    reserveForOrder(USDC)             → balance.reserved += notional
-BUY fill received:   applyDebit(USDC)                  → balance.reserved -= notional
-BUY order cancelled: releaseReservation(USDC)          → balance.reserved -= notional
+BUY  order cancelled: releaseReservation(USDC)   → balance.reserved -= notional
 
 BUY  order placed:    reserveForOrder(notional)  → деньги available → reserved
 BUY  fill received:   applyFill(fill, { positionId, reservedNotional })

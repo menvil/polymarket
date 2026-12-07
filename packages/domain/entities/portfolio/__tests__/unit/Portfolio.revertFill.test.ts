@@ -314,7 +314,11 @@ describe('Portfolio.applyFill BUY: резервация снимается, оп
   it('недостаточно резерва — отказ без изменения состояния', () => {
     const start = must(cash('100').reserveForOrder(pusd('1')));
     const buy = fill({ id: 'over', side: 'BUY', size: '10', price: '0.5', at: 3_000 });
+    const before = summary(start);
     const applied = start.applyFill(buy, { positionId: POSITION_ID, reservedNotional: pusd('8') });
     expect(applied.ok).toBe(false);
+    // Экземпляр неизменяем: отказ не мутировал ни деньги, ни позицию.
+    expect(summary(start)).toEqual(before);
+    expect(before).toMatchObject({ available: '99', reserved: '1', tokens: '0' });
   });
 });
