@@ -238,15 +238,25 @@ export class OrderbookReconstructionState {
   ): ApplyOutcome {
     const parsedBids = this._parseLevels(bids);
     if (parsedBids === undefined) {
+      // Площадка заменила книгу целиком, мы — нет: прежнее состояние больше
+      // не описывает venue, и дельты к нему применять нельзя.
+      this.markDesynced(instrumentId);
       return { ok: false, reason: 'INVALID_LEVEL', detail: 'bids' };
     }
     const parsedAsks = this._parseLevels(asks);
     if (parsedAsks === undefined) {
+      this.markDesynced(instrumentId);
       return { ok: false, reason: 'INVALID_LEVEL', detail: 'asks' };
     }
 
     // Коммит: полное замещение состояния, DESYNC снимается
     const existing = this._books.get(instrumentId);
+    if (existing !== undefined && existing.marketId !== marketId) {
+      // Снапшот перенёс инструмент в другой рынок: старая запись обратного
+      // индекса иначе осталась бы, и операции по прежнему рынку
+      // (`markMarketDesynced`, `forgetMarket`) задевали бы чужую книгу.
+      this._unindexMarket(existing.marketId, instrumentId);
+    }
     const version = (existing?.version ?? 0) + 1;
     const book: InstrumentBook = {
       marketId,
@@ -314,12 +324,18 @@ export class OrderbookReconstructionState {
     const asks = new Map(current.asks);
 
     for (const delta of deltas) {
+      // Батч не применяется частично, но площадка его применила: состояние
+      // разошлось с venue (например, удаление уровня соседним изменением
+      // потеряно), и следующая корректная дельта опубликовала бы книгу со
+      // старым уровнем. Поэтому отказ батча — DESYNC до следующего `book`.
       const price = this._parsePrice(delta.price);
       if (price === undefined) {
+        current.desynced = true;
         return { ok: false, reason: 'INVALID_LEVEL', detail: 'price' };
       }
       const quantity = this._parseQuantity(delta.size);
       if (quantity === undefined) {
+        current.desynced = true;
         return { ok: false, reason: 'INVALID_LEVEL', detail: 'size' };
       }
 
@@ -450,6 +466,65 @@ export class OrderbookReconstructionState {
     }
     this._marketIndex.delete(marketId);
     return forgotten;
+  }
+
+  /**
+   * Помечает инициализированную книгу инструмента рассинхронизированной.
+   *
+   * @param instrumentId - Токен/инструмент
+   * @returns `true`, только если книга ПЕРЕШЛА в DESYNC этим вызовом
+   *   (была инициализирована и синхронна); для уже рассинхронизированной и
+   *   неинициализированной — `false`
+   * @throws Не бросает
+   *
+   * @remarks
+   * Для изменений, которые площадка применила, а мы — нет (невалидный
+   * уровень, неизвестная сторона): публикация книги приостанавливается до
+   * следующего полного `book`. Неинициализированную книгу помечать нечем —
+   * её и так не публикуют до снапшота.
+   *
+   * Возврат — признак ПЕРЕХОДА, а не состояния: счётчик `desyncs` считает
+   * паузы. Два отвергнутых изменения до восстановления — одна пауза.
+   *
+   * @example
+   * ```typescript
+   * state.markDesynced(instrumentId); // до следующего applySnapshot
+   * ```
+   */
+  public markDesynced(instrumentId: InstrumentId): boolean {
+    const book = this._books.get(instrumentId);
+    if (book === undefined || !book.initialized || book.desynced) {
+      return false;
+    }
+    book.desynced = true;
+    return true;
+  }
+
+  /**
+   * Помечает рассинхронизированными все книги рынка.
+   *
+   * @param marketId - Рынок
+   * @returns Инструменты, которые ПЕРЕШЛИ в DESYNC этим вызовом (уже
+   *   рассинхронизированные не входят)
+   * @throws Не бросает
+   *
+   * @remarks
+   * Для изменения, инструмент которого не определить (невалидный token id):
+   * затронута может быть любая книга рынка.
+   *
+   * @example
+   * ```typescript
+   * state.markMarketDesynced(marketId);
+   * ```
+   */
+  public markMarketDesynced(marketId: MarketId): readonly InstrumentId[] {
+    const marked: InstrumentId[] = [];
+    for (const instrumentId of this._marketIndex.get(marketId) ?? []) {
+      // Индекс поддерживается при смене рынка, но решает текущая книга.
+      if (this._books.get(instrumentId)?.marketId !== marketId) continue;
+      if (this.markDesynced(instrumentId)) marked.push(instrumentId);
+    }
+    return marked;
   }
 
   /** Полностью очищает состояние (вызывается при `close()` адаптера). */
@@ -697,5 +772,18 @@ export class OrderbookReconstructionState {
       this._marketIndex.set(marketId, siblings);
     }
     siblings.add(instrumentId);
+  }
+
+  /**
+   * Убирает инструмент из обратного индекса рынка.
+   *
+   * @param marketId - Рынок, под которым инструмент числился
+   * @param instrumentId - Токен/инструмент
+   */
+  private _unindexMarket(marketId: MarketId, instrumentId: InstrumentId): void {
+    const siblings = this._marketIndex.get(marketId);
+    if (siblings === undefined) return;
+    siblings.delete(instrumentId);
+    if (siblings.size === 0) this._marketIndex.delete(marketId);
   }
 }

@@ -334,16 +334,22 @@ describe('невалидные данные', () => {
     snapshot([{ price: '0.50', size: '10' }], [{ price: '0.52', size: '7' }]);
   });
 
-  it('отрицательный размер отвергается, состояние не мутируется', () => {
+  it('отрицательный размер отвергается: книга не мутируется и ждёт следующий book', () => {
     const outcome = deltas([{ side: 'BID', price: '0.50', size: '-5' }]);
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.reason).toBe('INVALID_LEVEL');
 
+    // Площадка батч применила, мы — нет: публиковать книгу дальше нельзя.
+    expect(state.isDesynced(TOKEN)).toBe(true);
     const after = deltas([]);
-    expect(after.ok).toBe(true);
-    if (!after.ok) return;
-    expect(after.book.bids[0]!.quantity.value().toString()).toBe('10');
+    expect(after.ok).toBe(false);
+    if (after.ok) return;
+    expect(after.reason).toBe('DESYNCED');
+
+    const restored = snapshot([{ price: '0.50', size: '10' }], [{ price: '0.52', size: '7' }]);
+    expect(restored.ok).toBe(true);
+    expect(deltas([]).ok).toBe(true);
   });
 
   it('цена вне домена рынка предсказаний отвергается', () => {
@@ -361,21 +367,26 @@ describe('невалидные данные', () => {
     ]);
     expect(outcome.ok).toBe(false);
 
-    const after = deltas([]);
-    expect(after.ok).toBe(true);
-    if (!after.ok) return;
-    // Ни 0.49, ни 0.47 не должны были попасть в книгу
-    expect(after.book.bids.map((level) => level.price.value().toString())).toEqual(['0.5']);
+    // Книга не полуприменена — она приостановлена целиком до следующего book.
+    expect(state.isDesynced(TOKEN)).toBe(true);
+    const restored = snapshot([{ price: '0.5', size: '10' }], []);
+    expect(restored.ok).toBe(true);
+    if (!restored.ok) return;
+    // Ни 0.49, ни 0.47 не попали в книгу
+    expect(restored.book.bids.map((level) => level.price.value().toString())).toEqual(['0.5']);
   });
 
-  it('невалидный снапшот СОХРАНЯЕТ прежнее состояние', () => {
+  it('невалидный снапшот не применяется, а прежняя книга уходит в DESYNC', () => {
+    // Площадка заменила книгу целиком; применять дельты к прежнему состоянию
+    // значило бы публиковать книгу, которой у площадки больше нет.
     const outcome = snapshot([{ price: '0.49', size: 'oops' }], []);
     expect(outcome.ok).toBe(false);
 
     const after = deltas([]);
-    expect(after.ok).toBe(true);
-    if (!after.ok) return;
-    expect(after.book.bids[0]!.price.value().toString()).toBe('0.5');
+    expect(after.ok).toBe(false);
+    if (after.ok) return;
+    expect(after.reason).toBe('DESYNCED');
+    expect(snapshot([{ price: '0.49', size: '1' }], []).ok).toBe(true);
   });
 });
 
@@ -452,3 +463,23 @@ describe('границы памяти', () => {
     expect(state.getStats()).toEqual({ activeInstruments: 1, desyncedInstruments: 1 });
   });
 });
+
+describe('обратный индекс рынка при смене рынка инструмента', () => {
+  const OTHER_MARKET: MarketId = asMarketId('0x' + 'a'.repeat(64))!;
+
+  it('операции по прежнему рынку не задевают книгу, перешедшую в другой рынок', () => {
+    snapshot([{ price: '0.50', size: '10' }], [{ price: '0.52', size: '7' }]);
+    expect(
+      state.applySnapshot(TOKEN, OTHER_MARKET, [{ price: '0.40', size: '1' }], [{ price: '0.60', size: '1' }], RECEIVED_AT, VENUE_TS).ok,
+    ).toBe(true);
+
+    // Прежний рынок больше не владеет книгой: ни пауза, ни забывание её не трогают.
+    expect(state.markMarketDesynced(MARKET)).toEqual([]);
+    expect(state.isDesynced(TOKEN)).toBe(false);
+    expect(state.forgetMarket(MARKET)).toEqual([]);
+    // Новый рынок — владеет.
+    expect(state.markMarketDesynced(OTHER_MARKET)).toEqual([TOKEN]);
+    expect(state.forgetMarket(OTHER_MARKET)).toEqual([TOKEN]);
+  });
+});
+

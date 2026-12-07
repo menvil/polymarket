@@ -69,8 +69,10 @@ export class RawArchiveObservationReader {
   private readonly _source: ISnapshotReader;
   /** Итератор строк файла: открывается один раз и потребляется один раз. */
   private _lines: AsyncGenerator<string, void, undefined> | undefined;
-  /** Формат, определённый по первой непустой строке. */
-  private _format: RawArchiveFormat | undefined;
+  /** Определение формата по первой непустой строке — один промис на reader. */
+  private _formatDetection: Promise<RawArchiveFormat> | undefined;
+  /** `readObservations()` уже вызывался: потребитель строк файла один. */
+  private _observationsStarted = false;
   /**
    * Первая строка, если она оказалась DATA (legacy-партиция без header-а):
    * её обязан вернуть первый же `readObservations()`, а не пропустить.
@@ -106,9 +108,22 @@ export class RawArchiveObservationReader {
    * `binance/swap/orderbook`?») принимается ДО чтения наблюдений.
    */
   public async readFormat(): Promise<RawArchiveFormat> {
-    if (this._format !== undefined) {
-      return this._format;
-    }
+    // Один промис определения формата на reader: параллельные вызовы
+    // (`readFormat()` рядом с `readHeader()`/`readObservations()`) раньше
+    // каждый вычитывали СВОЮ «первую» строку общего итератора. Второй вызов
+    // принимал за заголовок уже первое наблюдение, файл V2 определялся как
+    // LEGACY, и наблюдения молча декодировались как `LEGACY_APPROXIMATE`.
+    this._formatDetection ??= this._detectFormat();
+    return this._formatDetection;
+  }
+
+  /**
+   * Определяет формат по первой непустой строке (ровно один раз на reader).
+   *
+   * @returns Формат архива
+   * @throws Ошибку чтения источника
+   */
+  private async _detectFormat(): Promise<RawArchiveFormat> {
     const lines = this._openLines();
     let firstLine: string | undefined;
     for (;;) {
@@ -122,7 +137,6 @@ export class RawArchiveObservationReader {
       }
     }
     const format = detectRawArchiveFormat(firstLine);
-    this._format = format;
     if (firstLine !== undefined && !format.headerConsumedFirstLine) {
       // Header-а нет: первая строка — уже наблюдение, отдадим её читателю
       this._pendingFirstLine = firstLine;
@@ -144,6 +158,8 @@ export class RawArchiveObservationReader {
    * Итерирует наблюдения архива В ФАЙЛОВОМ ПОРЯДКЕ строк.
    *
    * @returns Async-генератор прочитанных наблюдений
+   * @throws {Error} Если вызван повторно на том же reader-е (строки файла
+   *   читает один потребитель)
    * @throws {Error} Если архив объявил неподдерживаемый `formatVersion`:
    *   его строки имеют неизвестную структуру, и отдать их (как legacy либо
    *   как пустую выборку) значило бы подменить данные
@@ -154,6 +170,12 @@ export class RawArchiveObservationReader {
    * за наблюдение. Порядок строк НЕ меняется.
    */
   public async *readObservations(): AsyncGenerator<DecodedObservation, void, undefined> {
+    // Строки файла читает один итератор: второй потребитель молча получил бы
+    // остаток чужого чтения (или ничего) вместо файла целиком.
+    if (this._observationsStarted) {
+      throw new Error(`readObservations() can be called only once per reader: ${this.filePath}`);
+    }
+    this._observationsStarted = true;
     const format = await this.readFormat();
     if (format.kind === 'UNSUPPORTED') {
       throw new Error(

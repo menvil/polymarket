@@ -835,3 +835,35 @@ describe('устойчивость к недоверенному входу (с�
     expect(fromString.minSpread?.toDecimal().toNumber()).toBe(0.02);
   });
 });
+
+describe('parsePolicyConfig: граница окна — строгий момент (CTRL-04)', () => {
+  /** Отказ разбора `effectiveFrom`. */
+  function rejectionOf(effectiveFrom: string): PolicyValidationError {
+    return captureError(() => parsePolicyConfig({ kind: 'POLYMARKET', family: 'CRYPTO_UP_DOWN', effectiveFrom }));
+  }
+
+  it.each([
+    ['2026-12-04T12:00:00', 'без зоны — разбиралась бы в зоне хоста'],
+    ['2026-02-31T12:00:00Z', 'несуществующий день — Date.parse превращал в 3 марта'],
+    ['12/04/2026', 'локальный формат — разбирался в локальную полночь'],
+    ['2026-12-04', 'только дата — без времени и зоны'],
+    ['Dec 4 2026 12:00 GMT', 'не ISO-8601'],
+    ['2026-12-04T25:00:00Z', 'несуществующий час'],
+    ['2026-12-04T12:00:00+24:00', 'смещение вне диапазона'],
+  ])('%j отвергается: %s', (value) => {
+    const error = rejectionOf(value);
+    expect(error).toBeInstanceOf(PolicyValidationError);
+    expect(error.context?.field).toBe('effectiveFrom');
+  });
+
+  it('Z и эквивалентное смещение дают один и тот же момент', () => {
+    const utc = parsePolicyConfig({ kind: 'POLYMARKET', family: 'CRYPTO_UP_DOWN', effectiveFrom: '2026-12-04T10:00:00Z' });
+    const sofia = parsePolicyConfig({ kind: 'POLYMARKET', family: 'CRYPTO_UP_DOWN', effectiveFrom: '2026-12-04T12:00:00+02:00' });
+    expect(utc.effectiveFrom?.toNumber()).toBe(sofia.effectiveFrom?.toNumber());
+  });
+
+  it('доли секунды принимаются', () => {
+    const policy = parsePolicyConfig({ kind: 'POLYMARKET', family: 'CRYPTO_UP_DOWN', effectiveFrom: '2026-12-04T10:00:00.123Z' });
+    expect(policy.effectiveFrom?.toNumber()).toBe(Date.parse('2026-12-04T10:00:00.123Z'));
+  });
+});

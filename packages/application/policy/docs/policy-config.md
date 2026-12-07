@@ -92,7 +92,7 @@ interface PolymarketPolicyConfig {
 | `durations[i]` | `<число><m\|h>`: `5m`, `15m`, `30m`, `1h`, `4h` | regex → мс → `asMarketDuration` |
 | `minLiquidity` | `{ amount, currency }`, валюта = `MARKET_LIQUIDITY_CURRENCY` (`USDC`) | `isSupportedCurrency` → `MoneyService.create` → `createPolymarketPolicy` (сопоставимость валюты) |
 | `minSpread` | десятичная **дробь**: `"0.02"` = 2 % | `RatioService.fromDecimal` |
-| `effectiveFrom/Until` | ISO-8601 | `TimestampService.fromISO` |
+| `effectiveFrom/Until` | ISO-8601 момент с зоной: `YYYY-MM-DDTHH:mm:ss[.SSS](Z\|±HH:mm)`, существующая календарная дата | строгий формат + календарная проверка → `TimestampService.fromISO` |
 
 Везде используются существующие safe-конструкторы, возвращающие `Result`.
 `unsafe*`-варианты на недоверенной границе не применяются — они и созданы
@@ -106,6 +106,15 @@ interface PolymarketPolicyConfig {
 
 Формат намеренно один и документированный. `five-minutes`, `5`, `300000` не
 принимаются: «угадать, что имелось в виду» — это решение за автора конфига.
+
+Граница окна — только МОМЕНТ. `TimestampService.fromISO` опирается на
+`Date.parse`, а тот принимает и не-моменты: `2026-12-04T12:00:00` без зоны
+разбирается в зоне хоста (UTC → 12:00Z, Europe/Sofia → 10:00Z: граница policy
+сдвигалась бы от машины к машине), `2026-02-31T12:00:00Z` молча становится
+3 марта, `12/04/2026` — локальной полночью. Поэтому до `fromISO` строка
+сверяется со строгим форматом с обязательной зоной и проверяется календарно
+(обратным сравнением компонентов через `Date.UTC`). Сам `fromISO` не меняется —
+у него есть другие потребители.
 
 ## Ошибки: fail-fast с указанием поля
 
@@ -121,6 +130,8 @@ family = "CRYPTO"              → field: 'family', allowed: MARKET_FAMILY_VALUE
 minLiquidity.currency = "EUR"  → field: 'minLiquidity.currency', allowed: SUPPORTED_CURRENCIES
 minLiquidity.currency = "pUSD" → field: 'minLiquidity.currency', allowed: [MARKET_LIQUIDITY_CURRENCY]
 effectiveFrom = "tomorrow"     → field: 'effectiveFrom', expected: ISO-8601
+effectiveFrom = "2026-12-04T12:00:00" → field: 'effectiveFrom' (нет зоны)
+effectiveFrom = "2026-02-31T12:00:00Z" → field: 'effectiveFrom' (нет такой даты)
 marketTypes[0] = "futures"     → поле + список допустимых
 ```
 

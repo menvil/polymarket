@@ -232,6 +232,18 @@ control flow и Result; его собственное исключение пе�
 каноническую critical (`primaryCritical: true`) и дополнительные critical-ошибки
 (`primaryCritical: false`).
 
+Async-observer изолирован так же, как синхронный: возвращённый thenable
+ассимилируется через `Promise.resolve`, и его rejection глушится. Проверка
+`instanceof Promise` здесь не годится — Promise из другого JS realm (`node:vm`)
+её не проходит, и его rejection уходил бы на уровень процесса.
+
+`onDrainLimitExceeded` вызывается ПОСЛЕ того, как drain снял владение очередью.
+Принятая публикация из этого callback на ОТКРЫТОМ bus (например, ALERT о петле
+публикаций) запускает новый drain и доставляется сразу; раньше она получала Ok за
+enqueue и зависала в очереди до постороннего publish. Во время `close()` bus уже
+помечен закрытым до финального drain, поэтому публикация из callback такого drain
+отвергается и нового drain не запускает.
+
 ## Result / error model
 
 Ожидаемые runtime-исходы — всегда `Result` (никогда throw):

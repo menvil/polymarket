@@ -349,11 +349,16 @@ export class MessageBus<TMessage extends TypedMessage> implements IMessageBus<TM
             maxMessagesPerDrain: this._policy.queuePolicy.maxMessagesPerDrain,
             clearedCount,
           };
-          this._notifyObserver(() => this._observer?.onDrainLimitExceeded?.(context));
+          // Владение drain снимается ДО уведомления observer'а: публикация
+          // из callback (например, ALERT о петле) иначе видела бы ещё
+          // записанный `_activeDrain`, получала Ok за enqueue — и зависала в
+          // очереди до постороннего publish, потому что этот drain очередь
+          // больше не читает.
           this._activeDrain = undefined;
           settle(Err(new MessageBusDrainLimitError({
             maxMessagesPerDrain: this._policy.queuePolicy.maxMessagesPerDrain,
           })));
+          this._notifyObserver(() => this._observer?.onDrainLimitExceeded?.(context));
           return;
         }
         const message = this._queue.dequeue() as TMessage;
@@ -433,23 +438,39 @@ export class MessageBus<TMessage extends TypedMessage> implements IMessageBus<TM
   /**
    * Best-effort уведомление observer'а.
    *
-   * @param notify - Замыкание вызова конкретного callback
-   *
    * @remarks
    * Исключение observer'а перехватывается и игнорируется: telemetry-hook не имеет
    * права влиять на доставку, Result операций или состояние очереди. Контракт
    * callback'ов — `void`, но async-функция assignable к нему — поэтому если
    * observer вернул Promise, его rejection тоже проглатывается (иначе получился
    * бы process-level unhandled rejection из недр движка).
+   *
+   * Promise распознаётся как thenable, а не через `instanceof Promise`: Promise
+   * из другого JS realm (`node:vm`, worker-обёртки) не проходит `instanceof`, и
+   * его rejection уходил на уровень процесса. Результат observer'а
+   * ассимилируется через `Promise.resolve` без предварительной проверки:
+   * `then` читается ровно ОДИН раз (у thenable с геттером повторное чтение
+   * могло бы вернуть другое) и вызывается с настоящими функциями разрешения и
+   * отказа. Свой `then` с `undefined` вместо функции разрешения ломал бы
+   * thenable, который асинхронно вызывает `resolve(value)`: `TypeError` вне
+   * нашего `try/catch`. Бросающий геттер или `then` становится rejection и
+   * глушится `.catch`. Вызовы observer'а редки (ошибка обработчика,
+   * переполнение, лимит drain), поэтому лишний промис на вызов ничего не стоит.
+   *
+   * @param notify - Замыкание вызова конкретного callback
+   * @returns Ничего
+   * @throws Не бросает
+   *
+   * @example
+   * ```typescript
+   * this._notifyObserver(() => this._observer?.onDrainLimitExceeded?.(context));
+   * ```
    */
   private _notifyObserver(notify: () => void): void {
     try {
-      const result = notify() as unknown;
-      if (result instanceof Promise) {
-        void result.catch(() => {
-          // Async-observer изолирован так же, как sync: rejection не покидает движок
-        });
-      }
+      void Promise.resolve(notify() as unknown).catch(() => {
+        // Async-observer изолирован так же, как sync: rejection не покидает движок
+      });
     } catch {
       // Observer изолирован: его падение не должно ломать движок доставки
     }

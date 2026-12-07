@@ -559,16 +559,31 @@ function parseRatio(raw: unknown, field: string): Ratio {
  * @param raw - Значение поля, например `'2026-09-01T18:00:00Z'`
  * @param field - Имя поля, `effectiveFrom` либо `effectiveUntil`
  * @returns Canonical {@link Timestamp}
- * @throws {PolicyValidationError} Если строка не разбирается как ISO-8601
+ * @throws {PolicyValidationError} Если строка не календарно корректный
+ *   ISO-8601 момент с `Z` либо смещением
  *
  * @internal
  * @remarks
  * Только ISO-8601: эпоха в миллисекундах и эпоха в секундах в поле
  * конфигурации выглядят одинаково (`1767290400` против `1767290400000`
  * различает лишь длина), и принимать их означало бы угадывать единицу.
+ *
+ * И только МОМЕНТ — с зоной (`Z` либо `±HH:mm`) и существующей календарной
+ * датой. `TimestampService.fromISO` опирается на `Date.parse`, а тот
+ * принимает и то, что моментом не является: `'2026-12-04T12:00:00'` без зоны
+ * разбирается в зоне ХОСТА (UTC 12:00Z, Europe/Sofia 10:00Z — граница policy
+ * сдвигалась бы от машины к машине), `'2026-02-31T12:00:00Z'` молча
+ * превращается в 3 марта, `'12/04/2026'` — в локальную полночь. Сам
+ * `fromISO` не меняется: у него есть другие потребители.
  */
 function parseTimestamp(raw: unknown, field: string): Timestamp {
   const value = requireString(raw, field).trim();
+  const calendarError = strictInstantError(value);
+  if (calendarError !== undefined) {
+    throw new PolicyValidationError('Policy config timestamp is not a valid ISO-8601 instant', {
+      context: { field, value: raw, expected: 'ISO-8601', cause: calendarError },
+    });
+  }
   const parsed = TimestampService.fromISO(value);
   if (!parsed.ok) {
     throw new PolicyValidationError('Policy config timestamp is not a valid ISO-8601 instant', {
@@ -576,6 +591,53 @@ function parseTimestamp(raw: unknown, field: string): Timestamp {
     });
   }
   return parsed.value;
+}
+
+/** Строгий ISO-8601 момент: дата, время, необязательные доли, зона `Z` либо `±HH:mm`. */
+const STRICT_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,3})?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * Почему строка не строгий календарно корректный момент.
+ *
+ * @param value - Строка из конфигурации
+ * @returns Причина отказа либо `undefined`, если строка корректна
+ * @throws Не бросает
+ *
+ * @internal
+ * @remarks
+ * Календарная проверка — обратным сравнением компонентов через `Date.UTC`:
+ * несуществующий день (`02-31`) нормализуется в другой месяц и не совпадёт.
+ *
+ * @example
+ * ```typescript
+ * strictInstantError('2026-12-04T12:00:00Z');  // undefined
+ * strictInstantError('2026-12-04T12:00:00');   // 'missing time zone ...'
+ * strictInstantError('2026-02-31T12:00:00Z');  // 'no such calendar date ...'
+ * ```
+ */
+function strictInstantError(value: string): string | undefined {
+  const match = STRICT_INSTANT.exec(value);
+  if (match === null) {
+    return 'expected an ISO-8601 instant with a time zone (Z or ±HH:mm); missing time zone or unsupported format';
+  }
+  const [, year, month, day, hour, minute, second, , , , offsetHours, offsetMinutes] = match;
+  const parts = [year, month, day, hour, minute, second].map(Number) as [number, number, number, number, number, number];
+  const [y, mo, d, h, mi, se] = parts;
+  const normalized = new Date(Date.UTC(y, mo - 1, d, h, mi, se));
+  if (
+    normalized.getUTCFullYear() !== y ||
+    normalized.getUTCMonth() !== mo - 1 ||
+    normalized.getUTCDate() !== d ||
+    normalized.getUTCHours() !== h ||
+    normalized.getUTCMinutes() !== mi ||
+    normalized.getUTCSeconds() !== se
+  ) {
+    return `no such calendar date or time: ${value}`;
+  }
+  if (offsetHours !== undefined && (Number(offsetHours) > 23 || Number(offsetMinutes) > 59)) {
+    return `time zone offset out of range: ${value}`;
+  }
+  return undefined;
 }
 
 /**
