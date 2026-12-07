@@ -1,0 +1,11 @@
+packages/domain/entities/order/docs/order.md
+  ai_agent 295-296,301-304,351-353
+packages/domain/entities/portfolio/docs/portfolio-entity.md
+  ai_agent 316
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "84c2e590d1e6b1774532d8009bc95bbbfa5e588b",
+  "prompts": {}
+}
