@@ -1,0 +1,35 @@
+apps/pnl/src/core/PnlCalculator.ts
+  s_229ddb4e5aa529::t_ea4cd2ba5eaf5c 157-163,232-234
+apps/pnl/src/main.ts
+  s_229ddb4e5aa529::t_e254ce29012fdd 86-93,126-127,134-137
+apps/pnl/src/core/TakerFeeRates.ts
+  s_229ddb4e5aa529::t_e254ce29012fdd 23-24,46-57,59,62
+apps/pnl/src/renderers/DetailedRenderer.ts
+  s_229ddb4e5aa529::t_ea4cd2ba5eaf5c 189,221-224,227
+apps/pnl/src/core/vo.ts
+  s_229ddb4e5aa529::t_ea4cd2ba5eaf5c 237-239
+apps/pnl/__tests__/PnlReportBreakdown.test.ts
+  s_229ddb4e5aa529::t_dccb226cb22d5e 113-115,274,286,298-299,307-311,318,329-339,344,462-463,469,473-505
+docs/guides/pnl-analytics.md
+  s_229ddb4e5aa529::t_0176b30fbf4bea 83,103-109,172-174,183-197
+apps/pnl/src/types.ts
+  s_229ddb4e5aa529::t_ea4cd2ba5eaf5c 71-75,252-253,256-257,282-286
+apps/pnl/src/core/TradesFetcher.ts
+  s_229ddb4e5aa529::t_ea4cd2ba5eaf5c 46-48,54-56,92-111,133-140,196,209-211,236-237,245-249,256,287-290,292-297,311,316
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "329b34a0353e932631c4fa774b3c997a35ecdbe8",
+  "prompts": {},
+  "sessions": {
+    "s_229ddb4e5aa529": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "953c2e10-8b5e-4c82-8e53-5ebbf8caad72",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
