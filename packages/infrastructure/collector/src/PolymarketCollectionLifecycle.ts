@@ -79,7 +79,8 @@ import { COLLECTOR_RAW_OWNER_KEY } from './collectorOwner.js';
  * Наибольшая задержка, которую исполняет таймер Node (мс).
  *
  * @remarks
- * Больше Node молча превращает в 1 мс (`TimeoutOverflowWarning`).
+ * Больше Node ставит 1 мс — лишь с предупреждением `TimeoutOverflowWarning`
+ * в stderr, без ошибки.
  */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 import type {
@@ -1008,8 +1009,9 @@ export class PolymarketCollectionLifecycle<
       return;
     }
     const remainingMs = Math.max(0, session.expiresAt.toNumber() - this._clock.now().getTime());
-    // Таймер Node исполняет не больше 2^31−1 мс (~24,8 суток): больше он молча
-    // превращает в 1 мс, и далёкий рынок ушёл бы в FINALIZING сразу. Поэтому
+    // Таймер Node исполняет не больше 2^31−1 мс (~24,8 суток): больше он ставит
+    // 1 мс (с `TimeoutOverflowWarning`, без ошибки), и далёкий рынок ушёл бы в
+    // FINALIZING сразу. Поэтому
     // длинное ожидание ставится частями: по срабатывании срок перечитывается.
     const delayMs = Math.min(remainingMs, MAX_TIMER_DELAY_MS);
     const timer = setTimeout(() => {

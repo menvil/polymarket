@@ -27,9 +27,11 @@ import { CapturingLogger } from './helpers/CapturingLogger.js';
 import type { ContourMessage, SubscriptionHarness } from './helpers/fixtures.js';
 import {
   BASE_START_MS,
+  BTC_FULL_FEEDS,
   FakePolymarketStorage,
   acquireFor,
   bookEvent,
+  deferred,
   makeEntry,
   makePolicy,
   makeSubscriptionHarness,
@@ -172,13 +174,45 @@ describe('CTRL-01: claim рынка без единой записи снима�
     expect(lifecycle.getStats().silentClaimsReleased).toBe(0);
     expect(subscriptions.getStats().claims).toBe(1);
 
-    // Следующий проход видит строку: сессия принимается, а не сносится.
-    snapshotsBlind = true; // снова «начало прохода»
+    // Следующий проход видит строку уже в начале: сессия принимается
+    // (claim на месте), а не сносится как сирота.
     await lifecycle.runOnce();
     expect(lifecycle.getStats().orphanSessionsDiscarded).toBe(0);
     expect(contour.pmStorage.finalized.filter((call) => call.reason === 'SHUTDOWN')).toHaveLength(0);
+    expect(lifecycle.listSessions().map((session) => String(session.marketId))).toEqual(['btc-5m-1']);
+    expect(lifecycle.getStats().attachedTotal).toBe(1);
 
     await lifecycle.close();
+    await dispose(contour);
+  });
+
+  it('claim в OPENING не снимается и после истечения; когда приобретение завершилось — снимает следующий проход', async () => {
+    // Сверка трогает только ACTIVE: снять claim идущей транзакции значило бы
+    // вмешаться в её откат. Завершившись, приобретение либо откатывается само
+    // (claim-а нет), либо даёт ACTIVE — и тогда рынок подхватывает сверка.
+    const entry = makeEntry({ id: 'btc-5m-1' });
+    const contour = makeContour([entry]);
+    contour.recorder.start();
+    const controller = contour.subscriptions.controller;
+    contour.subscriptions.discovery.register(entry, { rtdsFeeds: BTC_FULL_FEEDS });
+    const gate = deferred();
+    contour.subscriptions.source.rtdsHold = gate.promise;
+    const acquiring = controller.acquire(COLLECTOR_RAW_OWNER_KEY, entry);
+    while (contour.subscriptions.source.rtdsCallCount === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
+    contour.subscriptions.clock.set(EXPIRES_AT_MS + 60_000);
+    await contour.lifecycle.runOnce();
+    expect(controller.listSubscriptions().map((subscription) => subscription.state)).toEqual(['OPENING']);
+    expect(contour.lifecycle.getStats().silentClaimsReleased).toBe(0);
+
+    contour.subscriptions.source.rtdsHold = undefined;
+    gate.resolve();
+    await acquiring;
+    await contour.lifecycle.runOnce();
+    expect(controller.getStats().claims).toBe(0);
+    expect(controller.getStats().activeMarkets).toBe(0);
     await dispose(contour);
   });
 

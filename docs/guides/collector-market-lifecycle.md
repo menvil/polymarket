@@ -318,7 +318,7 @@ collection:    activeSessions, finalizingSessions, attachedTotal, sealedTotal,
                claimsReleased, completedTotal, shutdownSessions,
                finalizationFailures, sessionsWithoutClaim,
                orphanSessionsDiscarded, silentClaimsReleased
-gate:          admitted, admittedFromClaim, ignoredUnknownMarket,
+gate:          admitted (включает admittedFromClaim), ignoredUnknownMarket,
                ignoredByPolicy, ignoredNotHeldByCollector, invalidMarketId
 finalization:  pendingFinalizations, archivedTotal, archiveFailures,
                officialFinalizations, fallbackFinalizations,
