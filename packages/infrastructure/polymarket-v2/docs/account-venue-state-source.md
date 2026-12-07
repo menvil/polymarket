@@ -521,6 +521,7 @@ const state = await source.value.getAccountState(KnownVenues.POLYMARKET, account
 | --- | --- | --- |
 | live-проверка статусов и API площадки | см. [Проверить live](#проверить-live) | matcher / runtime wiring |
 | окно сделок в полёте (MATCHED → MINED) | сумма исполненной, но не замайненной сделки не видна ни в балансе, ни в резервации | правило matcher-а |
+| написание `MarketId` у REST и WS | REST-исполнение несёт написание рынка из scope (ACC-07), а приватный WS (`FillEventHandler` → `FillMapper`) — написание площадки. Если scope пишет condition id в другом регистре, `findFillFactDifference` увидит один факт по-разному. В живых данных оба пишут hex в нижнем регистре | подключение приватного контура: канонизировать `MarketId` на границе (или та же подстановка написания scope в WS-пути) |
 
 Решение по pUSD/USDC (закрыто):
 

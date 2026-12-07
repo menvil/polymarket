@@ -380,6 +380,20 @@ describe('заявки и резервы', () => {
     expect(result.deferred).toEqual([]);
   });
 
+  it('13. внешняя LIVE-заявка с остатком меньше порога пыли импортируется, а не откладывается (ACC-03)', () => {
+    // 10 из 10.005: площадка держит заявку живой, остаток 0.005 < 0.01.
+    // Раньше Order.rehydrate отвергал такой PARTIALLY_FILLED, и импорт
+    // откладывался как DOMAIN_REJECTED на каждом проходе при тех же фактах.
+    const external = { id: 'ext-dust', price: '0.4', size: '10.005', filled: '10' };
+    const result = plan(input(snapshot({ portfolio: cash('100') }), venue({ collateral: '100', openOrders: [venueOpenOrder(external)] })));
+
+    const correction = correctionOf(result);
+    expect(correction.orders[0]?.status).toBe('PARTIALLY_FILLED');
+    expect(correction.orders[0]?.filledSize.value().toString()).toBe('10');
+    expect(money(correction.portfolio)).toMatchObject({ available: '99.998', reserved: '0.002' });
+    expect(result.deferred).toEqual([]);
+  });
+
   it('13. внешняя SELL на активе scope резервирует его токены', () => {
     const b0 = fill({ id: 'b0', size: '20', at: T0 });
     const base = history(cash('100'), [{ fill: b0, status: 'CONFIRMED' }]);

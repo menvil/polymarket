@@ -233,7 +233,7 @@ Portfolio
    что и баланс. Иначе отказ — ДО любой арифметики.
 3. Только после этого суммы `Fill` (комиссия, нетто-поток) переводятся в
    `Money` валюты портфеля. Ненулевая комиссия уже в валюте расчёта
-   (инвариант `Fill`), `reservedNotional` проверяет `consumeReserved`.
+   (инвариант `Fill`), `reservedNotional` проверяет `unfreezeReserved`.
 
 ```mermaid
 flowchart TD
@@ -273,15 +273,20 @@ portfolio.reserveForOrder(Money.of(new Decimal(20), 'USDC')); // Err(CURRENCY_MI
 ```
 reserveForOrder(amount)    →  available -= amount, reserved += amount
 releaseReservation(amount) →  available += amount, reserved -= amount
-applyDebit(amount)         →  reserved -= amount  (исполнение BUY fill)
+applyDebit(amount)         →  reserved -= amount  (низкоуровневое списание резерва)
 applyCredit(amount)        →  available += amount (зачисление при SELL fill)
 ```
+
+`applyDebit` — низкоуровневая операция `Balance`. `Portfolio.applyFill` для BUY
+её не использует: он освобождает резервацию заявки (`reservedNotional`) и
+списывает из available собственный нетто-поток `Fill` — номинал по цене сделки
+плюс комиссия (см. ниже).
 
 | Метод | Сценарий использования |
 |-------|----------------------|
 | `reserveForOrder(amount)` | Размещение BUY ордера — заморозить деньги |
 | `releaseReservation(amount)` | Отмена BUY ордера — вернуть деньги |
-| `applyDebit(amount)` | BUY fill — списать из reserved |
+| `applyDebit(amount)` | Низкоуровневое списание из reserved (BUY fill идёт через `Portfolio.applyFill`) |
 | `applyCredit(amount)` | SELL fill — зачислить выручку |
 
 ### Outcome-токены (SELL ордера)
@@ -304,18 +309,29 @@ reservedTokens(id)      →  хранимая часть
 **Жизненный цикл SELL ордера (симметрия с BUY):**
 
 ```
-BUY order placed:    reserveForOrder(USDC)             → balance.reserved += notional
-BUY fill received:   applyDebit(USDC)                  → balance.reserved -= notional
-BUY order cancelled: releaseReservation(USDC)          → balance.reserved -= notional
-
 BUY  order placed:    reserveForOrder(notional)  → деньги available → reserved
 BUY  fill received:   applyFill(fill, { positionId, reservedNotional })
-                                                 → reserved −номинал, available −комиссия
+                                                 → reserved −reservedNotional → available,
+                                                   available −(номинал по цене сделки + комиссия)
+BUY  order cancelled: releaseReservation(remainingReservation) → остаток резерва → available
 SELL order placed:    reserveTokens(id, qty)     → токены available → reserved
 SELL fill received:   applyFill(fill, { positionId })
                                                  → reserved −size, available +(номинал−комиссия)
 SELL order cancelled: releaseTokens(id, qty)     → reserved → available
 ```
+
+При отмене BUY освобождается только **остаток** резервации заявки: часть уже
+снята исполнениями (`reservedNotional` каждого `applyFill`). Освобождение полного
+номинала после частичного исполнения превысило бы резерв
+(`INSUFFICIENT_RESERVED`).
+
+**BUY: снятие резервации и оплата — разные суммы.** Резервация держалась по
+цене ЗАЯВКИ, а оплачивается поток самой сделки (`fill.getNetCashFlow()`):
+тейкер с улучшением цены платит меньше, и разница остаётся в available.
+Раньше списывалась сама резервация: BUY 10 по 0.50 из лимита 0.80 давал total
+92 вместо 95, а откат по потоку сделки — 97 вместо 100. Теперь `applyFill` и
+`revertFill` обратны по total; резервацию заявки откат не восстанавливает — ею
+владеет вызывающий (сверка восстанавливает резерв по прогрессу заявки).
 
 ---
 

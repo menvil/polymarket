@@ -183,15 +183,20 @@ export interface ApplyFillParams {
   /** Идентификатор позиции — используется, если позиция открывается впервые */
   readonly positionId: PositionId;
   /**
-   * BUY: сколько денежной резервации потребляет ЭТО исполнение.
+   * BUY: какую часть денежной резервации заявки освобождает ЭТО исполнение.
    *
    * @remarks
    * Передаётся вызывающим, а не выводится из `fill.price × fill.size`:
-   * площадка округляет цену в fill-событии, и резервация создавалась по цене
-   * ЗАЯВКИ. Вычислять сумму по округлённой цене значило бы оставлять на
-   * резервации копеечные хвосты, которые никто потом не снимет.
+   * резервация создавалась по цене ЗАЯВКИ, а сделка может пройти по лучшей
+   * цене. Вычислять снимаемую сумму по цене сделки значило бы оставлять на
+   * резервации хвосты, которые никто потом не снимет.
    *
-   * Частичное исполнение потребляет часть резервации; остаток остаётся под
+   * Эта сумма только СНИМАЕТСЯ с резервации (возвращается в available);
+   * оплачивается фактический поток сделки — `fill.getNetCashFlow()`
+   * (номинал по цене сделки + комиссия). Разница при улучшении цены остаётся
+   * в available.
+   *
+   * Частичное исполнение снимает часть резервации; остаток остаётся под
    * неисполненным объёмом заявки.
    */
   readonly reservedNotional?: Money;
@@ -753,12 +758,19 @@ export class Portfolio {
    * ### Это normal/local-order path
    *
    * Метод описывает исполнение заявки, ресурс под которую УЖЕ зарезервирован.
-   * Обе стороны потребляют свою резервацию, и в этом они симметричны:
+   * Обе стороны снимают свою резервацию, и в этом они симметричны:
    *
    * ```text
-   * BUY   деньги  reserved −номинал, available −комиссия   позиция +лот   токены available +size
+   * BUY   деньги  reserved −reservedNotional → available,   позиция +лот   токены available +size
+   *               available −(номинал по цене сделки + комиссия)
    * SELL  деньги  available +(номинал − комиссия)          позиция −FIFO  токены reserved  −size
    * ```
+   *
+   * У BUY снятие резервации и оплата — разные суммы: резервация держалась по
+   * цене ЗАЯВКИ, а оплачивается поток сделки (тейкер с улучшением цены платит
+   * меньше). Разница остаётся в available. Так `applyFill` и `revertFill`
+   * обратны по total: оба считают деньги по `fill.getNetCashFlow()`;
+   * резервацию заявки откат не восстанавливает — ей владеет вызывающий.
    *
    * Резервируются РАЗНЫЕ вещи: под покупку — деньги ({@link reserveForOrder}),
    * под продажу — токены ({@link reserveTokens}). Отсюда и разные источники
@@ -794,7 +806,7 @@ export class Portfolio {
    * портфеля только ПОСЛЕ этой проверки: без неё перевод молча выдал бы
    * USDC-исполнение за pUSD (или наоборот). Ненулевая комиссия уже в валюте
    * расчёта — это инвариант `Fill`. `reservedNotional` проверяет
-   * `BalanceService.consumeReserved`.
+   * `BalanceService.unfreezeReserved`.
    *
    * ### Комиссия
    *
@@ -824,39 +836,44 @@ export class Portfolio {
     const existing = this.positions.get(instrumentId);
 
     if (fill.side === 'BUY') {
-      // Номинал ПОТРЕБЛЯЕТСЯ из reserved — той самой резервации, что создал
-      // `reserveForOrder()` при размещении заявки. Сколько именно потребить,
-      // говорит вызывающий: `fill.price` округлена площадкой, и восстановить
-      // по ней исходную сумму нельзя. Частичное исполнение потребляет часть.
+      // Снимается та самая резервация, что создал `reserveForOrder()` при
+      // размещении заявки. Сколько именно снять, говорит вызывающий:
+      // резервация создавалась по цене заявки, и по цене сделки её не
+      // восстановить. Частичное исполнение снимает часть.
       if (params.reservedNotional === undefined) {
         return Err(new PortfolioOperationError(
-          'applyFill: reservedNotional is required for BUY — notional is consumed from reserved, ' +
-            'and the reserved amount cannot be recovered from the venue-rounded fill price',
+          'applyFill: reservedNotional is required for BUY — the order reservation is released by it, ' +
+            'and the reserved amount cannot be recovered from the fill price',
           { context: { fillId: String(fill.id), instrumentId: String(instrumentId) } },
         ));
       }
 
-      const consumed = BalanceService.consumeReserved(this.balance, params.reservedNotional);
-      if (!consumed.ok) {
+      // Резервация — это СКОЛЬКО ДЕНЕГ ДЕРЖАЛОСЬ под исполненный объём по
+      // цене заявки, а не сколько заплачено. Тейкер с улучшением цены (лимит
+      // 0.80, сделка по 0.50) платит меньше зарезервированного. Поэтому
+      // снятие резервации и оплата — две операции: резервация этого объёма
+      // целиком возвращается в available, а списывается фактический поток
+      // самого `Fill` (номинал по цене сделки + комиссия) — тот же, что
+      // вернёт `revertFill`. Раньше списывалась сама резервация: BUY 10 по
+      // 0.50 из лимита 0.80 давал total 92 вместо 95, а откат — 97 вместо 100.
+      const released = BalanceService.unfreezeReserved(this.balance, params.reservedNotional);
+      if (!released.ok) {
         return Err(new PortfolioOperationError(
-          `applyFill: cannot consume reserved ${params.reservedNotional.value().toString()} ` +
-            `for BUY: ${consumed.error.message}`,
+          `applyFill: cannot release reserved ${params.reservedNotional.value().toString()} ` +
+            `for BUY: ${released.error.message}`,
           { context: { fillId: String(fill.id), instrumentId: String(instrumentId) } },
         ));
       }
 
       // Комиссию никто не резервировал: при размещении заявки ещё неизвестно,
-      // окажемся мы тейкером или мейкером. Поэтому она снимается отдельно и
-      // из available — fail-closed, без зажима в ноль.
-      const money = fill.fee.isZero()
-        ? consumed
-        : Portfolio._debitAvailable(
-            consumed.value,
-            Money.of(fill.fee.quantity.amount().value(), this.balance.currency()),
-          );
+      // окажемся мы тейкером или мейкером. Она входит в нетто-поток `Fill` и
+      // списывается вместе с номиналом из available — fail-closed, без зажима
+      // в ноль.
+      const outflow = Money.of(fill.getNetCashFlow().amount.value().negated(), this.balance.currency());
+      const money = Portfolio._debitAvailable(released.value, outflow);
       if (!money.ok) {
         return Err(new PortfolioOperationError(
-          `applyFill: cannot debit taker fee for BUY: ${money.error.message}`,
+          `applyFill: cannot pay ${outflow.value().toString()} for BUY: ${money.error.message}`,
           { context: { fillId: String(fill.id), instrumentId: String(instrumentId) } },
         ));
       }

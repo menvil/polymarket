@@ -332,6 +332,33 @@ describe('getAccountState: сделки рынков scope', () => {
     ]);
   });
 
+  it('рынок scope в другом регистре: исполнения несут написание из scope (ACC-07)', async () => {
+    // Condition id — bytes32 hex, регистр не значим. Источник принимал
+    // сделку без учёта регистра, а matcher сравнивает строкой и давал
+    // FILL_OUTSIDE_SCOPE на тот же рынок.
+    const upper = `0x${MARKET_A.slice(2).toUpperCase()}` as typeof MARKET_A;
+    const { source, client } = buildSource();
+    client.trades.set(upper, new FakePages([[clobTrade({ id: 'trade-a1', conditionId: MARKET_A })]]));
+
+    const state = unwrap(await source.getAccountState(VENUE, ACCOUNT, { marketIds: [upper], assets: [YES] }));
+
+    expect(state.recentFills.map((fill) => String(fill.fill.marketId))).toEqual([upper]);
+  });
+
+  it('длинная история рынка (130 тыс. исполнений) — Result, а не переполнение стека (ACC-08)', async () => {
+    // `push(...fills)` давал аргумент на исполнение: от ~125 тыс. — RangeError
+    // мимо Result.
+    const { source, client } = buildSource();
+    const pages = Array.from({ length: 1_300 }, (_, page) =>
+      Array.from({ length: 100 }, (_, index) => clobTrade({ id: `trade-${page}-${index}` })),
+    );
+    client.trades.set(MARKET_A, new FakePages(pages));
+
+    const state = unwrap(await source.getAccountState(VENUE, ACCOUNT, SCOPE));
+
+    expect(state.recentFills).toHaveLength(130_000);
+  }, 60_000);
+
   it('сбой страницы N одного рынка → Err всего прохода, без частичного состояния', async () => {
     const { source, client } = buildSource();
     client.trades.set(MARKET_A, new FakePages([[clobTrade({ id: 'trade-a1' })]]));

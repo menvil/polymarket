@@ -4,7 +4,7 @@
 
 import { OutcomePrice, Quantity } from '@polymarket/value-objects';
 import { Timestamp } from '@polymarket/timestamp';
-import type { AssetId, OrderId } from '@polymarket/ids';
+import type { AssetId, FillId, OrderId } from '@polymarket/ids';
 import { unsafeStrategyId } from '@polymarket/ids';
 import {
   accountIdFromWallet,
@@ -379,10 +379,35 @@ describe('Order', () => {
         expect(order.remainingSize.value().toString()).toBe('0.01');
       });
 
-      it('PARTIALLY_FILLED с остатком пыли < 0.01 → Err (live applyFill дал бы FILLED)', () => {
+      it('PARTIALLY_FILLED с остатком пыли < 0.01 восстанавливается — так площадка сообщает живую заявку', () => {
+        // ACC-03: LIVE-заявка 10.005 с исполненными 10 — валидное состояние
+        // площадки. Отказ делал её импорт сверкой невозможным.
         const result = Order.rehydrate(stateWith('PARTIALLY_FILLED', DUST_SIZE, '5.07'));
+        expect(result.ok).toBe(true);
+        if (result.ok) expect(result.value.status).toBe('PARTIALLY_FILLED');
+        const live = Order.rehydrate(stateWith('PARTIALLY_FILLED', '10.005', '10'));
+        expect(live.ok).toBe(true);
+      });
+
+      it('PARTIALLY_FILLED без остатка → Err', () => {
+        const result = Order.rehydrate(stateWith('PARTIALLY_FILLED', '10', '10'));
         expect(result.ok).toBe(false);
-        if (!result.ok) expect(result.error.message).toContain('PARTIALLY_FILLED order must have fills and remaining of at least 0.01');
+        if (!result.ok) expect(result.error.message).toContain('PARTIALLY_FILLED order must have fills and a positive remaining size');
+      });
+
+      it('изменение переданного массива fillIds после rehydrate не меняет заявку (ACC-06)', () => {
+        const state = stateWith('PARTIALLY_FILLED', '10', '5');
+        const ids = state.fill.fillIds as FillId[];
+        const order = unwrap(Order.rehydrate(state));
+        ids.push(FILL_ID_2);
+
+        expect(order.tradeCount).toBe(1);
+        expect(order.fillIds).toEqual([FILL_ID_1]);
+        // Настоящее исполнение с этим id не отвергается как повтор.
+        const filled = order.applyFill(createFill({ id: FILL_ID_2, size: Quantity.of(new Decimal('1')) }));
+        expect(filled.ok).toBe(true);
+        // И возвращаемая ссылка не даёт изменить заявку изнутри.
+        expect(Object.isFrozen(order.fillIds)).toBe(true);
       });
 
       it('граница совпадает с applyFill(): остаток 0.01 → PARTIALLY_FILLED, 0.009 → FILLED', () => {

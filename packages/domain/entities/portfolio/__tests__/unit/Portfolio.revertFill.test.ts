@@ -278,3 +278,47 @@ describe('Portfolio.revertFill: недоказуемый откат — отка
     if (!reverted.ok) expect(reverted.error.message).toContain('revertFill: fill belongs to a different account');
   });
 });
+
+describe('Portfolio.applyFill BUY: резервация снимается, оплачивается поток сделки (ACC-04)', () => {
+  /** Резерв по цене ЗАЯВКИ (лимит 0.80 × 10 = 8), исполнение по лучшей цене. */
+  function reservedAtLimit(): Portfolio {
+    return must(cash('100').reserveForOrder(pusd('8')));
+  }
+
+  it('BUY 10 по 0.50 из лимита 0.80: total 95, а не 92; available 95, reserved 0', () => {
+    const buy = fill({ id: 'improved', side: 'BUY', size: '10', price: '0.5', at: 3_000 });
+    const after = must(reservedAtLimit().applyFill(buy, { positionId: POSITION_ID, reservedNotional: pusd('8') }));
+
+    expect(summary(after)).toMatchObject({ available: '95', reserved: '0', tokens: '10' });
+  });
+
+  it('apply → revert возвращает total к исходному: 100, а не 97', () => {
+    const start = reservedAtLimit();
+    const buy = fill({ id: 'improved', side: 'BUY', size: '10', price: '0.5', fee: '0.1', at: 3_000 });
+    const after = must(start.applyFill(buy, { positionId: POSITION_ID, reservedNotional: pusd('8') }));
+    expect(summary(after)).toMatchObject({ available: '94.9', reserved: '0' });
+
+    const reverted = must(after.revertFill(buy, undefined));
+    // Резервацию заявки откат не восстанавливает — ей владеет вызывающий.
+    expect(summary(reverted)).toMatchObject({ available: '100', reserved: '0', tokens: '0' });
+  });
+
+  it('частичное исполнение с улучшением: снимается доля резерва, остаток ждёт неисполненный объём', () => {
+    // Лимит 0.80 × 10 = 8 зарезервировано; исполнено 4 по 0.50 → снимается 3.2.
+    const buy = fill({ id: 'partial', side: 'BUY', size: '4', price: '0.5', at: 3_000 });
+    const after = must(reservedAtLimit().applyFill(buy, { positionId: POSITION_ID, reservedNotional: pusd('3.2') }));
+
+    expect(summary(after)).toMatchObject({ available: '93.2', reserved: '4.8', tokens: '4' });
+  });
+
+  it('недостаточно резерва — отказ без изменения состояния', () => {
+    const start = must(cash('100').reserveForOrder(pusd('1')));
+    const buy = fill({ id: 'over', side: 'BUY', size: '10', price: '0.5', at: 3_000 });
+    const before = summary(start);
+    const applied = start.applyFill(buy, { positionId: POSITION_ID, reservedNotional: pusd('8') });
+    expect(applied.ok).toBe(false);
+    // Экземпляр неизменяем: отказ не мутировал ни деньги, ни позицию.
+    expect(summary(start)).toEqual(before);
+    expect(before).toMatchObject({ available: '99', reserved: '1', tokens: '0' });
+  });
+});

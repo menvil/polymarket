@@ -148,8 +148,27 @@ const result = OrderDeserializer.fromSnapshot({
 //   - filledSize не превышает size
 //   - PENDING не может иметь fills
 //   - FILLED должна иметь fills и быть завершена по isFull()
-//   - PARTIALLY_FILLED должна иметь fills и НЕ быть завершена по isFull()
+//   - PARTIALLY_FILLED должна иметь fills и положительный остаток
+//     (в том числе меньше порога пыли 0.01)
 ```
+
+**PARTIALLY_FILLED с остатком меньше порога пыли.** `applyFill()` такую заявку
+объявляет FILLED (локальное решение о завершении), но площадка может сообщать
+живую заявку с остатком 0.005 из 10.005 (`LIVE`) — так описывает внешнее ревью
+(ACC-03); на живых данных это не проверено. Раньше `rehydrate()` отвергал это
+состояние, и сверка не смогла бы импортировать такую заявку вовсе
+(`DOMAIN_REJECTED` на каждом проходе). Теперь оно восстанавливается.
+
+Остаётся расхождение моделей: если пылевой остаток создало локальное
+исполнение, заявка будет FILLED, а у площадки — ещё LIVE (или CANCELED). Как
+площадка закрывает такие остатки, на живых данных не проверено; решать это
+нужно вместе с подключением приватного контура.
+
+**Состояние копируется.** Конструктор заявки (единая граница `create`,
+`rehydrate` и переходов) копирует и замораживает состояние, fill-состояние и
+список `fillIds`. TypeScript-`readonly` не копирует внешний массив: раньше
+изменение массива, переданного в `rehydrate()`, меняло заявку — `tradeCount`
+рос, `filledSize` нет, а настоящее исполнение с этим id отвергалось как повтор.
 
 ## Публичный API
 
@@ -274,10 +293,16 @@ VWAP = (currentSize × currentAvg + newSize × newPrice) / (currentSize + newSiz
 5. **Fill overflow** — fillSize > remainingSize → ошибка
 6. **Terminal lock** — команды над терминальными статусами → ошибка
 7. **Rehydrate consistency** — filledSize > size, PENDING+fills, FILLED без
-   завершения, PARTIALLY_FILLED с завершением → ошибка
-8. **Одна завершённость** — `applyFill()` и `rehydrate()` решают «завершена ли
+   завершения, PARTIALLY_FILLED без fills или с `filledSize = size` → ошибка
+   (пылевой остаток у `PARTIALLY_FILLED` допустим, даже когда `isFull()` истинен)
+8. **Одна завершённость** — `applyFill()` и `rehydrate()` решают «FILLED ли
    заявка» одним `isFull()`, поэтому любое состояние, созданное командами,
-   переживает round-trip `toSnapshot()` → `OrderDeserializer.fromSnapshot()`
+   переживает round-trip `toSnapshot()` → `OrderDeserializer.fromSnapshot()`.
+   `PARTIALLY_FILLED` `rehydrate()` проверяет мягче: положительный fill и
+   положительный остаток, в том числе меньше порога пыли. Площадка может
+   сообщать такую заявку как `LIVE` (на живых данных не проверено), и импорт
+   должен её принять, хотя `applyFill()` сам бы её не создал (на нём она стала
+   бы `FILLED`)
 
 ## Завершённость (FILLED) и порог пыли
 
@@ -316,11 +341,17 @@ OrderDeserializer.fromSnapshot(filled.value.toSnapshot()); // Ok, status 'FILLED
 | `filledSize > size`            | `filledSize (X) exceeds size (Y)`           |
 | `status=PENDING, filledSize>0` | `PENDING order cannot have fills`           |
 | `status=FILLED`, `filledSize = 0` или `!isFull(fill, size)` | `FILLED order must have fills and be complete: ...` |
-| `status=PARTIALLY_FILLED`, `filledSize = 0` или `isFull(fill, size)` | `PARTIALLY_FILLED order must have fills and remaining of at least 0.01 ...` |
+| `status=PARTIALLY_FILLED`, `filledSize = 0` или `filledSize >= size` | `PARTIALLY_FILLED order must have fills and a positive remaining size (filledSize: X, size: Y)` |
 
 `FILLED` без исполнений отвергается отдельно: на заявке меньше порога пыли
 `isFull()` истинен уже при нулевом `filledSize`, но `applyFill()` ставит
 `FILLED` только после положительного fill.
+
+`PARTIALLY_FILLED` проверяется не через `isFull()`, а по положительному fill и
+положительному остатку: остаток меньше порога пыли допустим. Заявка размером
+10.005 с `filledSize` 10 восстанавливается как `PARTIALLY_FILLED`: площадка может
+сообщать такую заявку как `LIVE` (на живых данных не проверено), и импорт не
+должен откладываться на каждом проходе.
 
 ## Тестовое покрытие
 
