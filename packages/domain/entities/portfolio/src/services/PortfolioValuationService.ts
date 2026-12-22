@@ -89,19 +89,59 @@ export function getTotalValue(
  *
  * @param positions - Итерируемые позиции (из portfolio.getPositions())
  * @param getPrice - Провайдер текущих цен
- * @returns Суммарный unrealized P&L как SignedQuantity
+ * @returns Суммарный unrealized P&L; `undefined`, если у какой-то позиции с
+ *   ценой неизвестна себестоимость
  *
  * @remarks
  * Делегирует расчёт каждой позиции через `position.getUnrealizedPnL(price)`.
  * Позиции без цены пропускаются (PnL не считается).
  *
+ * Позиция с неизвестной себестоимостью НЕ пропускается: сумма без неё
+ * выглядела бы полным PnL портфеля. Известную часть отдаёт
+ * {@link getTotalAttributedUnrealizedPnL}. Рыночная стоимость
+ * ({@link getTotalValue}) от себестоимости не зависит и известна всегда.
+ *
  * @example
  * ```typescript
  * const pnl = getTotalUnrealizedPnL(portfolio.getPositions(), getPrice);
- * console.log(pnl.value().toNumber()); // -150.5
+ * console.log(pnl?.value().toNumber()); // -150.5; undefined — себестоимость неполна
  * ```
  */
 export function getTotalUnrealizedPnL(
+  positions: Iterable<Position>,
+  getPrice: PriceProvider
+): SignedQuantity | undefined {
+  let total = new Decimal(0);
+
+  for (const position of positions) {
+    const price = getPrice(position.instrumentId);
+    if (!price) continue;
+
+    const unrealized = position.getUnrealizedPnL(price);
+    if (unrealized === undefined) return undefined;
+    total = total.plus(unrealized.value());
+  }
+
+  return SignedQuantity.of(total);
+}
+
+/**
+ * Считает unrealized P&L только известной части позиций — по их лотам.
+ *
+ * @param positions - Итерируемые позиции (из portfolio.getPositions())
+ * @param getPrice - Провайдер текущих цен
+ * @returns P&L лотов всех позиций с ценой
+ *
+ * @remarks
+ * Это НЕ PnL портфеля, если хотя бы у одной позиции есть инвентарь
+ * неизвестного происхождения: он сюда не входит.
+ *
+ * @example
+ * ```typescript
+ * const known = getTotalAttributedUnrealizedPnL(portfolio.getPositions(), getPrice);
+ * ```
+ */
+export function getTotalAttributedUnrealizedPnL(
   positions: Iterable<Position>,
   getPrice: PriceProvider
 ): SignedQuantity {
@@ -111,7 +151,7 @@ export function getTotalUnrealizedPnL(
     const price = getPrice(position.instrumentId);
     if (!price) continue;
 
-    total = total.plus(position.getUnrealizedPnL(price).value());
+    total = total.plus(position.getAttributedUnrealizedPnL(price).value());
   }
 
   return SignedQuantity.of(total);

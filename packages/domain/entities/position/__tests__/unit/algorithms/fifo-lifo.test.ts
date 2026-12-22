@@ -92,7 +92,7 @@ describe('FIFO/LIFO Algorithms', () => {
         // Lot 1: (0.75 - 0.60) * 50 = 7.5
         // Lot 2 (partial): (0.75 - 0.65) * 10 = 1.0
         // Total: 8.5
-        expect(realizedPnL.value().toNumber()).toBe(8.5);
+        expect(realizedPnL?.value().toNumber()).toBe(8.5);
 
         // Проверяем закрытые лоты
         expect(closedLots.length).toBe(2);
@@ -123,7 +123,7 @@ describe('FIFO/LIFO Algorithms', () => {
         expect(newPosition.isClosed()).toBe(true);
 
         // P&L: (0.75 - 0.60) * 50 + (0.75 - 0.70) * 50 = 10
-        expect(realizedPnL.value().toNumber()).toBe(10);
+        expect(realizedPnL?.value().toNumber()).toBe(10);
       }
     });
 
@@ -147,7 +147,7 @@ describe('FIFO/LIFO Algorithms', () => {
         // Lot 1: -(0.60 - 0.70) * 50 = 5.0
         // Lot 2: -(0.60 - 0.65) * 10 = 0.5
         // Total: 5.5
-        expect(realizedPnL.value().toNumber()).toBe(5.5);
+        expect(realizedPnL?.value().toNumber()).toBe(5.5);
       }
     });
 
@@ -304,7 +304,7 @@ describe('FIFO/LIFO Algorithms', () => {
         // Lot 2: (0.75 - 0.65) * 30 = 3.0
         // Lot 1 (partial): (0.75 - 0.60) * 10 = 1.5
         // Total: 5.5
-        expect(realizedPnL.value().toNumber()).toBe(5.5);
+        expect(realizedPnL?.value().toNumber()).toBe(5.5);
 
         // Проверяем закрытые лоты (в порядке закрытия)
         expect(closedLots.length).toBe(3);
@@ -360,7 +360,7 @@ describe('FIFO/LIFO Algorithms', () => {
         expect(newPosition.lots.length).toBe(0);
 
         // P&L: (0.75 - 0.70) * 50 + (0.75 - 0.60) * 50 = 10
-        expect(realizedPnL.value().toNumber()).toBe(10);
+        expect(realizedPnL?.value().toNumber()).toBe(10);
       }
     });
 
@@ -384,7 +384,7 @@ describe('FIFO/LIFO Algorithms', () => {
         // Lot 2: -(0.60 - 0.70) * 50 = 5.0
         // Lot 1: -(0.60 - 0.65) * 10 = 0.5
         // Total: 5.5
-        expect(realizedPnL.value().toNumber()).toBe(5.5);
+        expect(realizedPnL?.value().toNumber()).toBe(5.5);
       }
     });
 
@@ -405,8 +405,8 @@ describe('FIFO/LIFO Algorithms', () => {
 
       expect(fifoResult.ok && lifoResult.ok).toBe(true);
       if (fifoResult.ok && lifoResult.ok) {
-        const fifoPnL = fifoResult.value.realizedPnL.value().toNumber();
-        const lifoPnL = lifoResult.value.realizedPnL.value().toNumber();
+        const fifoPnL = fifoResult.value.realizedPnL!.value().toNumber();
+        const lifoPnL = lifoResult.value.realizedPnL!.value().toNumber();
 
         // FIFO: (0.75 - 0.60) * 50 = 7.5
         expect(fifoPnL).toBe(7.5);
@@ -508,7 +508,7 @@ describe('FIFO/LIFO Algorithms', () => {
       if (result.ok) {
         const { realizedPnL } = result.value;
         // (0.65 - 0.75) * 50 = -5
-        expect(realizedPnL.value().toNumber()).toBe(-5);
+        expect(realizedPnL?.value().toNumber()).toBe(-5);
       }
     });
 

@@ -30,6 +30,7 @@ import { SignedQuantity } from '@polymarket/value-objects/signed-quantity';
 // eslint-disable-next-line @typescript-eslint/no-restricted-imports -- внутренняя Decimal-арифметика/парсинг границы после VO-типизированного публичного API, см. docs/architecture/boundary-contract.md, Решение 1
 import Decimal from 'decimal.js';
 import { PositionLot } from '../core/PositionLot.js';
+import type { UnattributedInventory } from '../core/UnattributedInventory.js';
 
 /**
  * Информация о закрытом лоте
@@ -250,4 +251,163 @@ function calculateLotPnL(
   const priceDiff = closePrice.value().minus(lot.entryPrice.value());
   const pnl = priceDiff.times(closedQuantity.value());
   return side === 'LONG' ? pnl : pnl.negated();
+}
+
+/**
+ * Результат закрытия позиции с инвентарём неизвестного происхождения.
+ */
+export interface MixedCloseComputation {
+  /** Лоты, сохранность которых после закрытия доказуема */
+  readonly remainingLots: readonly PositionLot[];
+  /** Остаток неизвестного происхождения (может быть нулевым) */
+  readonly remainingUnattributed: Quantity;
+  /** PnL только тех лотов, чьё закрытие этой операцией доказуемо */
+  readonly provenRealizedPnL: Decimal;
+  /**
+   * Закрытие задело инвентарь, порядок или стоимость которого неизвестны, —
+   * полный PnL операции не известен.
+   */
+  readonly pnlUnknown: boolean;
+  /** Доказуемо закрытые лоты (для аудита) */
+  readonly closedLots: readonly ClosedLotInfo[];
+}
+
+/** Вход {@link computeMixedClose}. */
+export interface MixedCloseParams {
+  /** Лоты позиции в порядке времени (ASC) */
+  readonly lots: readonly PositionLot[];
+  /** Инвентарь неизвестного происхождения; больше нуля */
+  readonly unattributed: UnattributedInventory;
+  /** Сторона позиции */
+  readonly side: 'LONG' | 'SHORT';
+  /** Сколько закрывается */
+  readonly closeQuantity: Quantity;
+  /** Цена закрытия */
+  readonly closePrice: OutcomePrice;
+  /** Стратегия закрытия */
+  readonly strategy: 'FIFO' | 'LIFO';
+}
+
+/**
+ * Закрывает часть позиции, в которой есть инвентарь неизвестного происхождения.
+ *
+ * @param params - Лоты, неизвестный инвентарь и параметры закрытия
+ * @returns Доказуемый остаток и доказуемая часть PnL либо отказ
+ * @throws Не бросает — ожидаемые отказы в `Err`
+ *
+ * @remarks
+ * ### Две группы, а не одна очередь
+ *
+ * FIFO упорядочивает по времени приобретения, а у неизвестного инвентаря есть
+ * только верхняя граница этого времени — `observedAt`:
+ *
+ * ```text
+ * пул    лоты не позже observedAt + неизвестное количество   порядок ВНУТРИ неизвестен
+ * новые  лоты позже observedAt                               заведомо новее пула
+ * ```
+ *
+ * Порядок между группами доказуем, внутри пула — нет. Отсюда правила:
+ *
+ * ```text
+ * FIFO   сначала пул, затем новые лоты;  LIFO — наоборот
+ *
+ * пул задет частично    какие токены ушли, неизвестно: лоты пула больше не
+ *                       описывают остаток, весь остаток пула — неизвестного
+ *                       происхождения; PnL операции неизвестен
+ * пул закрыт целиком    все его лоты проданы — их PnL доказуем; PnL
+ *                       неизвестной части нет, поэтому PnL операции неизвестен
+ * пул не задет          обычное закрытие новых лотов, PnL точен
+ * ```
+ *
+ * Поэтому настоящая покупка после коррекции не «заражается» неизвестностью:
+ * когда старый пул распродан, у остатка снова известная себестоимость.
+ *
+ * Лот с временем РОВНО `observedAt` остаётся в пуле: раньше или позже
+ * наблюдения он куплен, по одному моменту не сказать.
+ *
+ * @example
+ * ```typescript
+ * // лоты: 8 @ 0.50, неизвестно: 2; продаётся 3 @ 0.60 по FIFO
+ * const closed = computeMixedClose({ lots, unattributed, side: 'LONG', closeQuantity: three, closePrice, strategy: 'FIFO' });
+ * // remainingLots: [], remainingUnattributed: 7, pnlUnknown: true
+ * ```
+ */
+export function computeMixedClose(params: MixedCloseParams): Result<MixedCloseComputation, ValidationError> {
+  const { lots, unattributed, side, closeQuantity, closePrice, strategy } = params;
+  const quantity = closeQuantity.value();
+
+  if (quantity.lte(0)) {
+    return Err(
+      new ValidationError('Close quantity must be positive', {
+        context: { closeQuantity: quantity.toString() },
+      })
+    );
+  }
+
+  const pool = lots.filter((lot) => !lot.timestamp.isAfter(unattributed.observedAt));
+  const later = lots.filter((lot) => lot.timestamp.isAfter(unattributed.observedAt));
+  const poolTotal = sumLots(pool).plus(unattributed.quantity.value());
+  const laterTotal = sumLots(later);
+  const total = poolTotal.plus(laterTotal);
+
+  if (quantity.gt(total)) {
+    return Err(
+      new ValidationError('Close quantity exceeds position quantity', {
+        context: { closeQuantity: quantity.toString(), positionQuantity: total.toString() },
+      })
+    );
+  }
+
+  const fromPool = strategy === 'FIFO' ? Decimal.min(quantity, poolTotal) : Decimal.max(quantity.minus(laterTotal), 0);
+  const fromLater = quantity.minus(fromPool);
+
+  let remainingLater: readonly PositionLot[] = later;
+  let provenRealizedPnL = new Decimal(0);
+  const closedLots: ClosedLotInfo[] = [];
+
+  if (fromLater.gt(0)) {
+    const ordered = strategy === 'FIFO' ? later : [...later].reverse();
+    const closed = computeClose(ordered, side, Quantity.of(fromLater), closePrice);
+    if (!closed.ok) return closed;
+    remainingLater = closed.value.remainingLots;
+    provenRealizedPnL = provenRealizedPnL.plus(closed.value.totalRealizedPnL);
+    closedLots.push(...closed.value.closedLots);
+  }
+
+  if (fromPool.isZero()) {
+    return Ok({
+      remainingLots: [...pool, ...remainingLater],
+      remainingUnattributed: unattributed.quantity,
+      provenRealizedPnL,
+      pnlUnknown: false,
+      closedLots,
+    });
+  }
+
+  if (fromPool.equals(poolTotal) && pool.length > 0) {
+    // Пул распродан целиком: все его лоты закрыты этой операцией, и это
+    // единственный случай, когда их PnL доказуем.
+    const closed = computeClose(pool, side, Quantity.of(sumLots(pool)), closePrice);
+    if (!closed.ok) return closed;
+    provenRealizedPnL = provenRealizedPnL.plus(closed.value.totalRealizedPnL);
+    closedLots.push(...closed.value.closedLots);
+  }
+
+  return Ok({
+    remainingLots: remainingLater,
+    remainingUnattributed: Quantity.of(poolTotal.minus(fromPool)),
+    provenRealizedPnL,
+    pnlUnknown: true,
+    closedLots,
+  });
+}
+
+/**
+ * Суммарное количество лотов.
+ *
+ * @param lots - Лоты
+ * @returns Сумма количеств; ноль для пустого списка
+ */
+function sumLots(lots: readonly PositionLot[]): Decimal {
+  return lots.reduce((sum, lot) => sum.plus(lot.quantity.value()), new Decimal(0));
 }

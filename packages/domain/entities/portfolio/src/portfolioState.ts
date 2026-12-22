@@ -24,6 +24,7 @@
  *                venueId
  * positions      по InstrumentId       samePositionState — лоты, история, PnL
  * tokenBalances  по InstrumentId       TokenBalance.equals — available + reserved
+ * baseline       моменты и полнота     samePortfolioBaseline — что принято у площадки
  * ```
  *
  * Карты сравниваются как отображения, а не как последовательности: порядок
@@ -42,6 +43,7 @@ import { samePositionState, type Position } from '@polymarket/position';
 import type { Balance } from '@polymarket/value-objects/balance';
 import type { TokenBalance } from '@polymarket/value-objects/token-balance';
 import type { Portfolio } from './Portfolio.js';
+import { samePortfolioBaseline } from './portfolioBaseline.js';
 
 /**
  * Два портфеля описывают одно и то же состояние аккаунта.
@@ -66,7 +68,8 @@ export function samePortfolioState(a: Portfolio, b: Portfolio): boolean {
   if (!accountIdEquals(a.accountId, b.accountId)) return false;
   if (!sameBalanceState(a.balance, b.balance)) return false;
   if (!sameKeyedState(a.positions, b.positions, samePositionState)) return false;
-  return sameKeyedState(a.tokenBalances, b.tokenBalances, sameTokenBalanceState);
+  if (!sameKeyedState(a.tokenBalances, b.tokenBalances, sameTokenBalanceState)) return false;
+  return samePortfolioBaseline(a.baseline, b.baseline);
 }
 
 /**

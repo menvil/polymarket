@@ -19,6 +19,17 @@ applyDebit(amount)         →  reserved -= amount  (order executed)
 applyCredit(amount)        →  available += amount (profit / deposit)
 ```
 
+## Adopting venue totals
+
+```
+adoptCollateralTotal(total, observedAt)  →  total holding, reserved untouched
+adoptInstrumentQuantity({ ... })         →  position + token balance, no lot, no PnL
+```
+
+Both record `observedAt` in `portfolio.baseline`. `applyFill` / `revertFill`
+reject fills that are not later than it (`FILL_PRECEDES_BASELINE`), because
+their effect may already be counted.
+
 ## Valuation
 
 `getTotalValue` and `getTotalUnrealizedPnL` are standalone functions that require
@@ -29,4 +40,5 @@ import { getTotalValue, getTotalUnrealizedPnL } from '@polymarket/portfolio';
 
 const totalValue = getTotalValue(portfolio.getPositions(), getPrice, 'USDC');
 const totalPnL   = getTotalUnrealizedPnL(portfolio.getPositions(), getPrice);
+// undefined when the cost basis of any quoted position is unknown
 ```

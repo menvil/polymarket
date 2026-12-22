@@ -37,7 +37,24 @@
 
 // Aggregate
 export { Portfolio } from './Portfolio.js';
-export type { PortfolioParams, ApplyFillParams } from './Portfolio.js';
+export type {
+  AdoptInstrumentQuantityParams,
+  ApplyFillParams,
+  BeyondBaselineProof,
+  PortfolioParams,
+  RevertFillParams,
+} from './Portfolio.js';
+
+// Authoritative-граница
+export {
+  EMPTY_PORTFOLIO_BASELINE,
+  fillPrecedesBaseline,
+  findBaselineDifference,
+  samePortfolioBaseline,
+  type InstrumentBaseline,
+  type PortfolioBaseline,
+  type PortfolioBaselineDifference,
+} from './portfolioBaseline.js';
 
 // Сравнение состояния (для сверки и no-op детекции)
 export { samePortfolioState } from './portfolioState.js';
@@ -52,5 +69,6 @@ export { PortfolioValidationError, PortfolioOperationError } from '@polymarket/e
 export {
   getTotalValue,
   getTotalUnrealizedPnL,
+  getTotalAttributedUnrealizedPnL,
   type PriceProvider,
 } from './services/PortfolioValuationService.js';

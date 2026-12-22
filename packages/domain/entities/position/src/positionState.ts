@@ -22,11 +22,15 @@
  * id, accountId, instrumentId, asset, side     идентичность позиции
  * openedAt, updatedAt                          история операций
  * openedQuantity, realizedPnL                  накопленная экономика
- * lots (по порядку, включая комиссию лота)     единственный источник quantity
+ * realizedPnLComplete                          полнота накопленного PnL
+ * lots (по порядку, включая комиссию лота)     известная часть quantity
+ * unattributed (количество и момент)           неизвестная часть quantity
  * ```
  *
  * `quantity` и `averageEntryPrice` отдельно НЕ сравниваются: это производные
- * от лотов, и равенство лотов уже их покрывает.
+ * от лотов и неизвестного инвентаря, и их равенство уже их покрывает. Неизвестный
+ * инвентарь сравнивается явно: 10 токенов лотами и 10 токенов без происхождения —
+ * разные состояния, и на этом держится доказательство `Portfolio.revertFill`.
  *
  * ### Почему не `JSON.stringify` и не `PositionLot.equals`
  *
@@ -39,6 +43,7 @@
 import { AssetIdHelpers, accountIdEquals } from '@polymarket/ids';
 import type { Fee } from '@polymarket/value-objects';
 import type { PositionLot } from './core/PositionLot.js';
+import type { UnattributedInventory } from './core/UnattributedInventory.js';
 import type { Position } from './Position.js';
 
 /**
@@ -72,6 +77,8 @@ export function samePositionState(a: Position, b: Position): boolean {
   if (!a.updatedAt.equals(b.updatedAt)) return false;
   if (!a.openedQuantity.equals(b.openedQuantity)) return false;
   if (!a.realizedPnL.equals(b.realizedPnL)) return false;
+  if (a.realizedPnLComplete !== b.realizedPnLComplete) return false;
+  if (!sameUnattributed(a.unattributed, b.unattributed)) return false;
 
   if (a.lots.length !== b.lots.length) return false;
   return a.lots.every((lot, index) => sameLotState(lot, b.lots[index]));
@@ -107,4 +114,16 @@ function sameLotState(a: PositionLot, b: PositionLot | undefined): boolean {
 function sameOptionalFee(a: Fee | undefined, b: Fee | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
   return a.equals(b);
+}
+
+/**
+ * Неизвестный инвентарь двух позиций совпадает.
+ *
+ * @param a - Инвентарь первой позиции
+ * @param b - Инвентарь второй позиции
+ * @returns `true`, если оба отсутствуют либо равны количество и момент наблюдения
+ */
+function sameUnattributed(a: UnattributedInventory | undefined, b: UnattributedInventory | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.quantity.equals(b.quantity) && a.observedAt.equals(b.observedAt);
 }
