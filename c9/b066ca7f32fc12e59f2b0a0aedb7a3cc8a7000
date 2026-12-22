@@ -1,0 +1,56 @@
+packages/application/account-reconciliation/src/health.ts
+  s_d536f80e790aa1::t_5603292735854a 342
+packages/application/account-reconciliation/src/AccountReconciler.ts
+  s_d536f80e790aa1::t_15671b2c5bae9f 321-325
+packages/application/account-reconciliation/src/matchAccountState.ts
+  s_d536f80e790aa1::t_5603292735854a 901,903,919-920,922-923,928-929,933,936
+  s_d536f80e790aa1::t_af551a0ab1259a 753,793-799,818,885-886,893,902,904-918,921,924-927,930-932,934-935,937-974
+packages/application/account-reconciliation/__tests__/readiness.test.ts
+  s_d536f80e790aa1::t_af551a0ab1259a 31,41
+  s_d536f80e790aa1::t_15671b2c5bae9f 48
+  s_d536f80e790aa1::t_a9f58bb8a32b4a 352-361
+packages/application/account-reconciliation/__tests__/matchAccountState.test.ts
+  s_d536f80e790aa1::t_af551a0ab1259a 313,316
+packages/application/account-reconciliation/__tests__/adoptionPlan.test.ts
+  s_d536f80e790aa1::t_15671b2c5bae9f 353-361
+packages/application/account-reconciliation/src/persistentDiscrepancy.ts
+  s_d536f80e790aa1::t_5603292735854a 411,415-437
+docs/guides/account-persistent-discrepancies.md
+  s_d536f80e790aa1::t_2c080376d849b4 86,368,512
+  s_d536f80e790aa1::t_15671b2c5bae9f 355-367,510-511
+packages/domain/entities/portfolio/src/Portfolio.ts
+  s_d536f80e790aa1::t_ceb7016e9eba3b 350
+  s_d536f80e790aa1::t_15671b2c5bae9f 1232-1236
+  s_d536f80e790aa1::t_5603292735854a 330-335,1768-1775
+  s_d536f80e790aa1::t_6f2a387158bd47 1776-1777
+packages/domain/entities/portfolio/__tests__/unit/Portfolio.adoption.test.ts
+  s_d536f80e790aa1::t_325efc594bfb04 230-256,406-414
+packages/domain/entities/position/src/Position.ts
+  s_d536f80e790aa1::t_5603292735854a 814-826
+  s_d536f80e790aa1::t_ceb7016e9eba3b 772-774
+packages/domain/entities/position/__tests__/unit/unattributedInventory.test.ts
+  s_d536f80e790aa1::t_2c080376d849b4 162-165
+packages/application/account-reconciliation/__tests__/matchBaseline.test.ts
+  s_d536f80e790aa1::t_325efc594bfb04 265-272,298-302,304,306-308
+  s_d536f80e790aa1::t_2944a32a60a908 285-289
+  s_d536f80e790aa1::t_c5550c5daeb3a7 303,305
+  s_d536f80e790aa1::t_af551a0ab1259a 273-284,290-297
+packages/application/account-reconciliation/__tests__/persistentDiscrepancy.test.ts
+  s_d536f80e790aa1::t_325efc594bfb04 187-200
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "c9b066ca7f32fc12e59f2b0a0aedb7a3cc8a7000",
+  "prompts": {},
+  "sessions": {
+    "s_d536f80e790aa1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "464e83cb-3163-4f6c-80e2-ecc688b86432",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
