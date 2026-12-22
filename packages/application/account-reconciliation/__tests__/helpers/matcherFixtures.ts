@@ -27,6 +27,7 @@ import {
   asPolymarketCtfToken,
   asPositionId,
   assetIdToInstrumentId,
+  type AccountId,
   type AssetId,
   type InstrumentId,
   type MarketId,
@@ -106,16 +107,19 @@ export interface PositionFixture {
 /**
  * Портфель с балансом и позициями.
  *
- * @param params - Свободные и зарезервированные деньги, валюта, позиции
+ * @param params - Владелец, свободные и зарезервированные деньги, валюта, позиции
  * @returns `Portfolio` с согласованными позициями и токенными балансами
  */
 export function portfolio(params: {
+  /** Владелец (по умолчанию {@link ACCOUNT}) */
+  readonly accountId?: AccountId;
   readonly available: string;
   readonly reserved?: string;
   readonly currency?: SupportedCurrency;
   readonly positions?: readonly PositionFixture[];
 }): Portfolio {
   const currency = params.currency ?? 'pUSD';
+  const owner = params.accountId ?? ACCOUNT;
   const positions = new Map<InstrumentId, Position>();
   const tokenBalances = new Map<InstrumentId, TokenBalance>();
   for (const [index, position] of (params.positions ?? []).entries()) {
@@ -128,7 +132,7 @@ export function portfolio(params: {
       must(
         Position.create({
           id: asPositionId(`position-${index}`) as never,
-          accountId: ACCOUNT,
+          accountId: owner,
           instrumentId,
           asset: position.asset,
           side: 'LONG',
@@ -139,14 +143,14 @@ export function portfolio(params: {
     );
     tokenBalances.set(
       instrumentId,
-      TokenBalance.of(instrumentId, must(QuantityService.subtract(quantity, reserved)), reserved, ACCOUNT, VENUE),
+      TokenBalance.of(instrumentId, must(QuantityService.subtract(quantity, reserved)), reserved, owner, VENUE),
     );
   }
   return must(
     Portfolio.create({
       id: asPortfolioId('portfolio-matcher'),
-      accountId: ACCOUNT,
-      balance: Balance.of(money(params.available, currency), money(params.reserved ?? '0', currency), ACCOUNT, VENUE),
+      accountId: owner,
+      balance: Balance.of(money(params.available, currency), money(params.reserved ?? '0', currency), owner, VENUE),
       positions,
       tokenBalances,
     }),

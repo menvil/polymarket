@@ -607,7 +607,7 @@ switch (plan.value.kind) {
   переигрывает их. Изменение позиции без записи, после которого позиции
   нет, откат не видит: ни записей, ни позиции для повтора. Без записи
   позицию сейчас меняет только портфель инициализации (до всех исполнений)
-  и старый `AccountReconciler`, у которого нет рабочего источника.
+  и `TransitionalAccountReconciler`, у которого нет рабочего источника.
 - **Исторический импорт не применяется.** Пропущенное исполнение раньше уже
   применённой истории инструмента откладывается `FIFO_NOT_PROVABLE` и само
   не разрешится: факты от прохода к проходу не меняются. Нужен повтор
@@ -664,13 +664,14 @@ switch (plan.value.kind) {
 | --- | --- | --- |
 | `AccountHotState.reconcileAccount`, `AccountStateProjector`, `TRADING_ACCOUNT_RECONCILED` | KEEP / изменён | тот же CAS и один commit; добавлены откаты |
 | `matchAccountState`, `IAccountVenueStateSource`, `Authoritative*State` | KEEP / изменён | вход planner-а; добавлен `createdAt` |
-| `AccountReconciliationCoordinator`, health, trigger | KEEP | single-flight, coalescing и конфликты версий переиспользуются следующей миграцией |
-| `AccountReconciler`, `IAccountReconciliationSource`, `AccountReconciliationUnresolvedOrderError`, `FakeAccountReconciliationSource` | DELETE AFTER MIGRATION | единственный потребитель — координатор; удаляются, когда он переедет на `IAccountVenueStateSource` + matcher + planner |
-| замена портфеля целиком снимком источника | DELETE AFTER MIGRATION | живёт только в `AccountReconciler`; planner строит портфель доменными операциями |
+| `AccountReconciliationCoordinator`, health, trigger | KEEP / изменён | single-flight, coalescing и конфликты версий переиспользованы; добавлены scope, проверочные проходы, `DEGRADED` |
+| `AccountReconciler` (целевой проход) | NEW | `IAccountVenueStateSource` + matcher + planner; см. `docs/guides/account-reconciliation-integration.md` |
+| `TransitionalAccountReconciler` (бывший `AccountReconciler`), `IAccountReconciliationSource`, `AccountReconciliationUnresolvedOrderError`, `FakeAccountReconciliationSource` | DELETE AFTER MIGRATION | старый путь сохранён с тестами; удаляется, когда runtime переключится на целевой проход |
+| замена портфеля целиком снимком источника | DELETE AFTER MIGRATION | живёт только в `TransitionalAccountReconciler`; planner строит портфель доменными операциями |
 
-DELETE NOW: потребителей без замены не нашлось. Старый путь — единственный
-потребитель старого источника, а сам он нужен координатору, пока тот не
-переехал.
+DELETE NOW: потребителей без замены не нашлось. Координатор работает с
+любым из двух reconciler-ов (один на координатор), runtime ни один из них
+ещё не подключает.
 
 ## Тесты
 

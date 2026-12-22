@@ -107,6 +107,11 @@
  */
 export { AccountStateProjector } from './AccountStateProjector.js';
 export {
+  MAX_REMEMBERED_CORRECTION_RESULTS,
+  type AccountCorrectionApplication,
+  type AccountCorrectionResultView,
+} from './correctionResults.js';
+export {
   AccountAlreadyInitializedError,
   AccountFillIdentityConflictError,
   AccountFillNotFoundError,

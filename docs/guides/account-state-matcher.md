@@ -355,9 +355,11 @@ const actionable = comparison.value.mismatches.filter((m) => m.classification ==
 `createdAt` у заявки площадки. Открыто:
 
 - модель неатрибутированного инвентаря;
-- политика свежего прохода (сколько проходов подтверждают
-  `NEEDS_FRESH_PASS`), вызов `getOrderState` координатором;
-- замена transitional `AccountReconciler`, runtime wiring
+- multi-pass confirmation: когда устойчивое неподтверждённое расхождение
+  можно считать authoritative (свежий проверочный проход после коррекции и
+  `getOrderState` по `ordersToLookUp` уже делает `AccountReconciler` —
+  `docs/guides/account-reconciliation-integration.md`);
+- удаление `TransitionalAccountReconciler`, runtime wiring
   (startup/periodic/reconnect);
 - правило округления резерва BUY площадкой — пока `UNDETERMINED`.
 

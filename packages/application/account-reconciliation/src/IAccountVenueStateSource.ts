@@ -6,11 +6,12 @@
  * ### Transitional и target
  *
  * ```text
- * IAccountReconciliationSource   transitional-контракт текущей сверки:
+ * IAccountReconciliationSource   transitional-контракт старой сверки
+ *                                (TransitionalAccountReconciler):
  *                                готовый ЛОКАЛЬНЫЙ Portfolio + Order + Fill
- * IAccountVenueStateSource       target production-граница площадки:
- *                                ФАКТЫ площадки в пределах текущего
- *                                торгового контура
+ * IAccountVenueStateSource       target production-граница площадки
+ *                                (AccountReconciler): ФАКТЫ площадки в
+ *                                пределах текущего торгового контура
  * ```
  *
  * Настоящая площадка не может вернуть наш `Portfolio`: резервации, FIFO-лоты
@@ -19,9 +20,11 @@
  * (см. `AuthoritativeAccountState.ts`).
  *
  * Production-реализация — `PolymarketAccountVenueStateSource` в
- * `@polymarket/polymarket-v2/account`. Сверка порт пока НЕ вызывает: ни
- * `AccountReconciler`, ни runtime. Существующая сверка работает через
- * `IAccountReconciliationSource` без изменений до миграционного шага.
+ * `@polymarket/polymarket-v2/account`. Этот порт вызывает
+ * `AccountReconciler` (целевой проход сверки); сам `AccountReconciler`
+ * runtime ещё не подключает. Старая сверка
+ * (`TransitionalAccountReconciler`) работает через
+ * `IAccountReconciliationSource` без изменений до удаления.
  *
  * ### Состояние текущего торгового контура, а не история аккаунта
  *

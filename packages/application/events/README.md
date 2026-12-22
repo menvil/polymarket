@@ -240,9 +240,10 @@ MR. Единственный подписчик — `AccountStateProjector` из
 
 Не live-событие и не замена живого контура, а batch-коррекция от сверки
 аккаунта с authoritative-источником. Payload строит `planAccountCorrection`
-из [`@polymarket/account-reconciliation`](../account-reconciliation/README.md);
-переходный `AccountReconciler` того же пакета пока публикует снимок старого
-источника.
+из [`@polymarket/account-reconciliation`](../account-reconciliation/README.md),
+публикует целевой `AccountReconciler` того же пакета. Runtime его пока не
+вызывает: до runtime wiring работает переходный
+`TransitionalAccountReconciler`, который публикует снимок старого источника.
 
 ```text
 снимок + состояние площадки → matchAccountState → planAccountCorrection
