@@ -46,6 +46,8 @@ import { walletAccount } from './helpers/fixtures.js';
 import { buildVenueRuntime, type VenueReconciliationRuntime } from './helpers/venueRuntime.js';
 
 const MINUTE = 60_000;
+/** Допуск часов в политике по умолчанию: граница стоит на столько позже чтения. */
+const SKEW = 5_000;
 const UP_ID = instrumentOf(UP);
 
 let runtime: VenueReconciliationRuntime;
@@ -72,6 +74,10 @@ const reconcile = (scope: AccountVenueStateScope = SCOPE, owner: AccountId = ACC
 
 /** Причины отложенного последнего прохода. */
 const deferral = (): readonly string[] => health().deferralReasons ?? [];
+
+/** Неразобранные исполнения: «сделка» либо «сделка (молчит)», если последний ответ её не содержал. */
+const unresolved = (): readonly string[] =>
+  (health().unresolvedFills ?? []).map(({ fill: { id }, reportedByLastPass }) => `${id}${reportedByLastPass ? '' : ' (молчит)'}`);
 
 /** Живая сделка на `ms` после начала наблюдений. */
 const trade = (id: string, side: 'BUY' | 'SELL', size: string, price: string, ms: number): Fill =>
@@ -256,7 +262,7 @@ describe('границы подтверждения', () => {
   });
 
   it('политика — параметр: три наблюдения', async () => {
-    runtime = buildVenueRuntime({ persistence: { minObservations: 3, minIntervalMs: 1_000 } });
+    runtime = buildVenueRuntime({ persistence: { minObservations: 3, minIntervalMs: 1_000, maxClockSkewMs: 0 } });
     runtime.clock.setTime(new Date(OBSERVED_FROM));
     await runtime.initializeAccount(ACCOUNT, eight());
     world(ups('10'));
@@ -368,6 +374,22 @@ describe('гонки и доставка', () => {
   });
 });
 
+describe('граница — конец чтения, а не его начало', () => {
+  it('сделка, исполненная пока площадка отвечала, могла войти в ответ: живой она не прибавляется', async () => {
+    world(ups('10'));
+    await reconcile();
+    wait(2 * MINUTE);
+    const hold = runtime.source.holdNext('getAccountState');
+    const passing = reconcile();
+    await hold.entered;
+    wait(20_000);
+    hold.release();
+    await passing;
+    expect(account().portfolio.baseline.instruments.get(UP_ID)?.observedAt.equals(ts(OBSERVED_FROM + 2 * MINUTE + 20_000 + SKEW))).toBe(true);
+    expect(() => afterFill(account().portfolio, trade('during', 'BUY', '2', '0.5', 2 * MINUTE + 15_000))).toThrow('may already be counted');
+  });
+});
+
 describe('7. жизнь после коррекции', () => {
   beforeEach(async () => {
     world(ups('10'));
@@ -433,13 +455,82 @@ describe('7. жизнь после коррекции', () => {
     expect(account().getPosition(UP_ID)?.quantity.value().toString()).toBe('10');
     // Не применена и обработанной не помечена — но и READY не держит вечно.
     expect(account().getFill(late.id)).toBeUndefined();
-    expect(health()).toMatchObject({ status: 'READY', unresolvedFills: [late.id] });
+    expect(health().status).toBe('READY');
+    expect(unresolved()).toEqual(['late']);
+    expect(health().unresolvedFills?.[0]).toMatchObject({ fill: late, tradeStatus: 'CONFIRMED' });
+  });
 
-    // Подтверждение без неё список очищает: он про последнюю сверку.
+  it('площадка перестала показывать неразобранную сделку: это молчание, а не решение', async () => {
+    const late = trade('late', 'BUY', '2', '0.5', MINUTE / 2);
+    world(ups('10', '100', { fills: [venueFill(late, 'CONFIRMED')] }));
+    wait(MINUTE);
+    await reconcile();
+    expect(unresolved()).toEqual(['late']);
+
+    // Ушла из хвоста, затем отказ площадки, затем коррекция — список её помнит.
     world(ups('10'));
     await reconcile();
     expect(health().status).toBe('READY');
+    expect(unresolved()).toEqual(['late (молчит)']);
+
+    runtime.source.fail('getAccountState', 'ERR');
+    await reconcile();
+    expect(health().status).toBe('UNHEALTHY');
+    expect(unresolved()).toEqual(['late (молчит)']);
+    runtime.source.recover('getAccountState');
+
+    world(ups('7'));
+    await reconcile();
+    wait(2 * MINUTE);
+    await reconcile();
+    expect(account().getPosition(UP_ID)?.quantity.value().toString()).toBe('7');
+    expect(health().status).toBe('READY');
+    expect(unresolved()).toEqual(['late (молчит)']);
+
+    // Решает её факт: площадка назвала сделку несостоявшейся, учитывать нечего.
+    world(ups('7', '100', { fills: [venueFill(late, 'FAILED')] }));
+    await reconcile();
+    expect(health().status).toBe('READY');
     expect(health()).not.toHaveProperty('unresolvedFills');
+  });
+
+  it('сделка, которую применила сама коррекция, в исходе прохода неразобранной не числится', async () => {
+    const late = trade('late', 'BUY', '2', '0.5', MINUTE / 2);
+    const missed = trade('missed', 'BUY', '4', '0.5', 3 * MINUTE);
+    world(ups('14', '98', { fills: [venueFill(late, 'CONFIRMED'), venueFill(missed, 'CONFIRMED')] }));
+    wait(2 * MINUTE);
+    const pass = await runtime.reconciler.reconcile(VENUE, ACCOUNT, SCOPE);
+    if (!pass.ok) throw pass.error;
+    expect(pass.value.outcome).toBe('PARTIALLY_CORRECTED');
+    expect(account().getFill(missed.id)?.status).toBe('CONFIRMED');
+    expect(pass.value.unresolvedFills?.map(({ fill: { id } }) => String(id))).toEqual(['late']);
+  });
+
+  it('неразобранная сделка одного аккаунта другому не видна', async () => {
+    const other = walletAccount('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd');
+    await runtime.initializeAccount(other, portfolio({ accountId: other, available: '100' }));
+    world(ups('10', '100', { fills: [venueFill(trade('late', 'BUY', '2', '0.5', MINUTE / 2), 'CONFIRMED')] }));
+    world(venue({ collateral: '100' }), other);
+    await reconcile();
+    await reconcile(SCOPE, other);
+    expect(unresolved()).toEqual(['late']);
+    expect(health(other)).not.toHaveProperty('unresolvedFills');
+  });
+
+  it('покупка и вывод тех же токенов между наблюдениями: живая сделка второй раз не прибавляется', async () => {
+    // Первое наблюдение 10; на 90-й секунде куплено 2 и столько же выведено —
+    // второе наблюдение снова 10. Событие о покупке доходит только теперь.
+    const between = trade('between', 'BUY', '2', '0.5', 90_000);
+    expect(() => afterFill(account().portfolio, between)).toThrow('may already be counted');
+    expect((await applyLive(between, afterFill(eight(), between))).ok).toBe(false);
+
+    world(ups('10', '100', { fills: [venueFill(between, 'CONFIRMED')] }));
+    wait(MINUTE);
+    await reconcile();
+    expect(account().getPosition(UP_ID)?.quantity.value().toString()).toBe('10');
+    expect(account().portfolio.balance.total().value().toString()).toBe('100');
+    expect(health().status).toBe('READY');
+    expect(unresolved()).toEqual(['between']);
   });
 
   it('неразобранная сделка не прячет настоящего расхождения рядом', async () => {
@@ -451,34 +542,35 @@ describe('7. жизнь после коррекции', () => {
     expect([...deferral()].sort()).toEqual(['AWAITING_CONFIRMATION', 'FILL_PRECEDES_BASELINE']);
   });
 
-  it('сделка сразу после коррекции — обычная живая: ни округление времени до секунды, ни спешащие часы её не отвергают', async () => {
-    // Коррекция записана на 120-й секунде наших часов; площадка датирует
-    // сделку 100-й: её часы отстают на 20 секунд.
-    const next = trade('next', 'BUY', '2', '0.5', 100_000);
-    expect((await applyLive(next, afterFill(account().portfolio, next))).ok).toBe(true);
-    expect(account().getPosition(UP_ID)?.quantity.value().toString()).toBe('12');
-    expect(account().getPosition(UP_ID)?.attributedQuantity.value().toString()).toBe('10');
-
-    world(ups('12', '99', { fills: [venueFill(next, 'CONFIRMED')] }));
-    wait(MINUTE);
-    await reconcile();
-    expect(health().status).toBe('READY');
+  it.each([
+    ['в пределах допуска часов', 2 * MINUTE + SKEW, false],
+    ['после него', 2 * MINUTE + SKEW + 1, true],
+  ])('сделка сразу после коррекции, %s', async (_, ms, ordinary) => {
+    const next = trade('next', 'BUY', '2', '0.5', ms);
+    if (ordinary) {
+      expect((await applyLive(next, afterFill(account().portfolio, next))).ok).toBe(true);
+      expect(account().getPosition(UP_ID)?.attributedQuantity.value().toString()).toBe('10');
+    } else {
+      expect(() => afterFill(account().portfolio, next)).toThrow('may already be counted');
+    }
   });
 
-  it('отвергнутая живая сделка, которой в принятой величине НЕ было, доходит через сверку — с ценой и один раз', async () => {
-    // Исполнена до границы, а в баланс площадки попала уже после подтверждения.
-    const edge = trade('edge', 'BUY', '2', '0.5', MINUTE / 2);
-    // Producer не может даже посчитать портфель: домен отвергает раньше шины.
-    expect(() => afterFill(account().portfolio, edge)).toThrow('may already be counted');
-
+  it('отвергнутая живая сделка без независимого доказательства: количество площадки верное, цены нет', async () => {
+    // Её НЕ было в принятом, но от «была, а потом пришёл перевод» это не отличить.
+    const edge = trade('edge', 'BUY', '2', '0.5', 2 * MINUTE + 1_000);
     world(ups('12', '99', { fills: [venueFill(edge, 'CONFIRMED')] }));
     wait(MINUTE);
     await reconcile();
+    expect(health()).toMatchObject({ status: 'DEGRADED', incompleteReason: 'DEFERRED' });
+    wait(2 * MINUTE);
+    await reconcile();
     const position = account().getPosition(UP_ID);
     expect(position?.quantity.value().toString()).toBe('12');
-    expect(position?.attributedQuantity.value().toString()).toBe('10');
-    expect(account().getFill(edge.id)?.status).toBe('CONFIRMED');
+    expect(position?.attributedQuantity.value().toString()).toBe('8');
+    expect(account().portfolio.balance.total().value().toString()).toBe('99');
+    expect(account().getFill(edge.id)).toBeUndefined();
     expect(health().status).toBe('READY');
+    expect(unresolved()).toEqual(['edge']);
   });
 
   it('второе принятие сдвигает границу дальше', async () => {
@@ -488,7 +580,7 @@ describe('7. жизнь после коррекции', () => {
     wait(2 * MINUTE);
     await reconcile();
     expect(account().getPosition(UP_ID)?.unattributedQuantity.value().toString()).toBe('7');
-    expect(account().portfolio.baseline.instruments.get(UP_ID)?.observedAt.equals(ts(OBSERVED_FROM + 4 * MINUTE))).toBe(true);
+    expect(account().portfolio.baseline.instruments.get(UP_ID)?.observedAt.equals(ts(OBSERVED_FROM + 5 * MINUTE + SKEW))).toBe(true);
     expect(health().status).toBe('READY');
   });
 });
@@ -525,7 +617,8 @@ describe('рынки вне scope и сделки в пути', () => {
       venue({ collateral: '101', balances: [[UP, '0'], [DOWN, '0'], [OTHER, '0']], fills: fills.map((item) => venueFill(item, 'CONFIRMED')) });
     world(wide([bought, sold]));
     await reconcile(WIDE);
-    expect(health()).toMatchObject({ status: 'READY', unresolvedFills: [bought.id, sold.id] });
+    expect(health().status).toBe('READY');
+    expect(unresolved()).toEqual(['b', 's']);
     expect(account().portfolio.balance.total().value().toString()).toBe('101');
   });
 
@@ -542,13 +635,58 @@ describe('рынки вне scope и сделки в пути', () => {
     await start(portfolio({ available: '100' }));
     world(ups('10'));
     await twice();
-    const bought = trade('b', 'BUY', '2', '0.5', MINUTE / 2);
+    const bought = trade('b', 'BUY', '2', '0.5', 3 * MINUTE);
     world(ups('12', '99', { fills: [venueFill(bought, 'CONFIRMED')] }));
-    wait(MINUTE);
+    wait(2 * MINUTE);
     await reconcile();
     expect(account().getPosition(UP_ID)?.quantity.value().toString()).toBe('12');
     expect(account().getPosition(UP_ID)?.attributedQuantity.value().toString()).toBe('2');
     expect(health().status).toBe('READY');
+  });
+
+  it('две пропущенные сделки погасили друг друга в деньгах: опоздавшая из них сверенную сумму не сдвигает', async () => {
+    const start8 = portfolio({ available: '100', positions: [{ asset: UP, quantity: '8' }, { asset: OTHER, quantity: '10' }] });
+    await start(start8);
+    // Покупка 10 UP за 5 и продажа 10 OTHER за 5: у площадки изменились только токены.
+    world(ups('18'));
+    await twice();
+    expect(account().getPosition(UP_ID)?.quantity.value().toString()).toBe('18');
+
+    const sold = elsewhere('s', 'SELL', '0.5', MINUTE / 2);
+    expect((await applyLive(sold, afterFill(start8, sold))).ok).toBe(false);
+    expect(account().portfolio.balance.total().value().toString()).toBe('100');
+
+    // Рынок запрошен: токенов уже нет, а выручка внутри сверенной суммы.
+    world(venue({ collateral: '100', balances: [[UP, '18'], [DOWN, '0'], [OTHER, '0']], fills: [venueFill(sold, 'CONFIRMED')] }));
+    wait(MINUTE);
+    await reconcile(WIDE);
+    expect(account().portfolio.balance.total().value().toString()).toBe('100');
+    expect(account().getPosition(instrumentOf(OTHER))).toBeUndefined();
+    expect(account().getFill(sold.id)?.status).toBe('CONFIRMED');
+    expect(health().status).toBe('READY');
+    expect(health()).not.toHaveProperty('unresolvedFills');
+  });
+
+  it('рынок неразобранной сделки вышел из scope: она видна, и по ней понятно, какой рынок запросить', async () => {
+    await start(portfolio({ available: '100' }));
+    world(ups('0', '95')); // куплено на рынке B, который не запрошен
+    await twice();
+    const bought = elsewhere('b', 'BUY', '0.5', -9 * MINUTE);
+    world(ups('0', '95', { fills: [venueFill(bought, 'CONFIRMED')] }));
+    await reconcile({ ...SCOPE, marketIds: [MARKET_A, MARKET_B] });
+    world(ups('0', '95'));
+    await reconcile();
+    expect(health().status).toBe('READY');
+    expect(unresolved()).toEqual(['b (молчит)']);
+    expect(health().unresolvedFills?.map((item) => item.fill.marketId)).toEqual([MARKET_B]);
+
+    // Запросили — сделка разобрана: лот с ценой, деньги второй раз не списаны.
+    world(venue({ collateral: '95', balances: [[UP, '0'], [DOWN, '0'], [OTHER, '10']], fills: [venueFill(bought, 'CONFIRMED')] }));
+    await reconcile(WIDE);
+    expect(account().getPosition(instrumentOf(OTHER))?.averageEntryPrice?.value().toString()).toBe('0.5');
+    expect(account().portfolio.balance.total().value().toString()).toBe('95');
+    expect(health().status).toBe('READY');
+    expect(health()).not.toHaveProperty('unresolvedFills');
   });
 
   it('выручка в пути с рынка вне scope: депозит рядом её не стирает', async () => {
@@ -598,7 +736,8 @@ describe('рынки вне scope и сделки в пути', () => {
     expect(account().getPosition(UP_ID)?.quantity.value().toString()).toBe('12');
     expect(account().getPosition(UP_ID)?.attributedQuantity.value().toString()).toBe('8');
     expect(account().getFill(late.id)).toBeUndefined();
-    expect(health()).toMatchObject({ status: 'READY', unresolvedFills: [late.id] });
+    expect(health().status).toBe('READY');
+    expect(unresolved()).toEqual(['late']);
   });
 });
 
@@ -617,7 +756,8 @@ describe('неразобранная старая сделка не портит
 
     world(ups('0', '101', { fills: old.map((item) => venueFill(item, 'CONFIRMED')) }));
     await reconcile();
-    expect(health()).toMatchObject({ status: 'READY', unresolvedFills: old.map(({ id }) => id) });
+    expect(health().status).toBe('READY');
+    expect(unresolved()).toEqual(['b', 's']);
 
     const live = trade('n', 'BUY', '3', '0.5', 3 * MINUTE);
     expect((await applyLive(live, afterFill(account().portfolio, live))).ok).toBe(true);
@@ -627,7 +767,31 @@ describe('неразобранная старая сделка не портит
     await reconcile();
     expect(account().getPosition(UP_ID)?.averageEntryPrice?.value().toString()).toBe('0.5');
     expect(account().getPosition(UP_ID)?.quantity.value().toString()).toBe('5');
-    expect(health()).toMatchObject({ status: 'READY', unresolvedFills: old.map(({ id }) => id) });
+    expect(health().status).toBe('READY');
+    expect(unresolved()).toEqual(['b', 's']);
+  });
+
+  it('исполнение своей заявки сразу после коррекции: живое отвергнуто, сверка возвращает ему цену за один проход', async () => {
+    runtime = buildVenueRuntime();
+    runtime.clock.setTime(new Date(OBSERVED_FROM));
+    const order = { id: 'o', price: '0.5', size: '10' };
+    await runtime.initializeAccount(ACCOUNT, eight());
+    await runtime.commitOrder(ACCOUNT, localOrder(order), reserved(eight(), '5'));
+    world(ups('10', '100', { openOrders: [venueOpenOrder(order)] }));
+    await reconcile();
+    wait(2 * MINUTE);
+    await reconcile();
+
+    const own = fill({ id: 'own', orderId: 'o', side: 'BUY', size: '2', price: '0.5', at: OBSERVED_FROM + 2 * MINUTE + 1_000 });
+    expect(() => afterFill(account().portfolio, own)).toThrow('may already be counted');
+    world(ups('12', '99', { openOrders: [venueOpenOrder({ ...order, filled: '2' })], fills: [venueFill(own, 'CONFIRMED')] }));
+    wait(2_000);
+    await reconcile();
+    expect(account().getPosition(UP_ID)?.quantity.value().toString()).toBe('12');
+    expect(account().getPosition(UP_ID)?.attributedQuantity.value().toString()).toBe('10');
+    expect(account().getFill(own.id)?.status).toBe('CONFIRMED');
+    expect(health().status).toBe('READY');
+    expect(health()).not.toHaveProperty('unresolvedFills');
   });
 
   it('отвергнутая живая сделка своей заявки и депозит: прогресс заявки её доказывает, аккаунт сходится', async () => {

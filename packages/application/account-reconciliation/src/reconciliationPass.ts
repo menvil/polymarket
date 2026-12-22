@@ -10,8 +10,7 @@
  *                      актуальной версии; verified — если покрытие полное
  *                      (нет unverifiedAssets, позиций вне scope и
  *                      неразрешённых заявок). Прошлое при этом может быть
- *                      неполным: сделки, судьба которых неизвестна, — в
- *                      unresolvedFills
+ *                      неполным (unresolvedFills)
  * CORRECTION_APPLIED   проектор ЗАПИСАЛ коррекцию (его исход по messageId);
  *                      согласованность ещё НЕ подтверждена — нужен свежий проход
  * PARTIALLY_CORRECTED  коррекция записана, но часть расхождений отложена
@@ -31,11 +30,12 @@
  * ({@link AccountReconciliationError}).
  */
 import type { TradingAccountReconciledEvent } from '@polymarket/application-events';
-import type { FillId, InstrumentId, OrderId } from '@polymarket/ids';
+import type { InstrumentId, OrderId } from '@polymarket/ids';
 import type { Result } from '@polymarket/result';
 import type { AccountCorrectionPlan } from './accountCorrectionPlan.js';
 import type { AccountVenueStateScope } from './AuthoritativeAccountState.js';
 import type { AccountReconciliationError } from './errors.js';
+import type { UnresolvedFill } from './unresolvedFills.js';
 
 /** Что сделал успешный проход (см. описание модуля). */
 export type AccountReconciliationOutcome = AccountReconciliationPass['outcome'];
@@ -81,6 +81,18 @@ interface AccountReconciliationPassBase {
    * ограниченного scope не выдаётся за проверку всего аккаунта.
    */
   readonly uncoveredPositions?: readonly InstrumentId[];
+  /**
+   * Исполнения площадки, с которыми локальный учёт после прохода не согласован
+   * (целевой путь); нет поля — таких нет.
+   *
+   * @remarks
+   * Не только из ответа этого прохода: сделка, которую площадка показала раньше,
+   * остаётся здесь, пока её не разобрали, — см. {@link UnresolvedFill}. Они НЕ
+   * применены и обработанными НЕ помечены: себестоимость и PnL из них не
+   * восстановлены. Сами по себе `verified` они не снимают: это решают текущие
+   * величины.
+   */
+  readonly unresolvedFills?: readonly UnresolvedFill[];
   /** Коррекции, применённые за цепочку проходов запроса (заполняет координатор) */
   readonly appliedCorrections?: readonly TradingAccountReconciledEvent[];
   /** Отказы соседних обработчиков за цепочку проходов запроса (заполняет координатор) */
@@ -101,16 +113,6 @@ export interface AccountReconciliationNoOpPass extends AccountReconciliationPass
   readonly outcome: 'NO_OP';
   /** Подтверждена ли согласованность всего аккаунта на `accountVersion` */
   readonly verified: boolean;
-  /**
-   * Сделки площадки раньше принятой у неё величины, эффект которых мог быть уже
-   * учтён (`FILL_PRECEDES_BASELINE`); нет поля — таких нет.
-   *
-   * @remarks
-   * Они НЕ применены и обработанными НЕ помечены: себестоимость и PnL из них не
-   * восстановлены. Текущих величин это не касается — деньги и токены совпали с
-   * площадкой, — поэтому `verified` они не снимают.
-   */
-  readonly unresolvedFills?: readonly FillId[];
   readonly event?: never;
   readonly handlerFailure?: never;
 }

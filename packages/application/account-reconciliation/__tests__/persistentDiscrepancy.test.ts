@@ -95,15 +95,18 @@ describe('накопление наблюдений', () => {
     expect(counted(pass(gone, deposit(), 240), deposit())).toBe(1);
   });
 
-  it('политика, подтверждающая одним проходом, — дефект конфигурации', () => {
-    expect(() => checkedPersistencePolicy({ minObservations: 1, minIntervalMs: 60_000 })).toThrow(RangeError);
-    expect(() => checkedPersistencePolicy({ minObservations: 2.5, minIntervalMs: 60_000 })).toThrow(RangeError);
-    expect(() => checkedPersistencePolicy({ minObservations: 2, minIntervalMs: 0 })).toThrow(RangeError);
-    expect(checkedPersistencePolicy({ minObservations: 3, minIntervalMs: 1 })).toEqual({ minObservations: 3, minIntervalMs: 1 });
+  it('политика, подтверждающая одним проходом или ставящая границу раньше чтения, — дефект конфигурации', () => {
+    expect(() => checkedPersistencePolicy({ ...POLICY, minObservations: 1 })).toThrow(RangeError);
+    expect(() => checkedPersistencePolicy({ ...POLICY, minObservations: 2.5 })).toThrow(RangeError);
+    expect(() => checkedPersistencePolicy({ ...POLICY, minIntervalMs: 0 })).toThrow(RangeError);
+    expect(() => checkedPersistencePolicy({ ...POLICY, maxClockSkewMs: -1 })).toThrow(RangeError);
+    expect(() => checkedPersistencePolicy({ ...POLICY, maxClockSkewMs: 0.5 })).toThrow(RangeError);
+    const loosest = { minObservations: 2, minIntervalMs: 1, maxClockSkewMs: 0 };
+    expect(checkedPersistencePolicy(loosest)).toEqual(loosest);
   });
 
   it('больше наблюдений по политике — позже подтверждение', () => {
-    const strict = { minObservations: 3, minIntervalMs: 60_000 };
+    const strict = { ...POLICY, minObservations: 3 };
     const two = pass(pass(NO_DISCREPANCY_EVIDENCE, deposit(), 0, strict), deposit(), 120, strict);
     const identity = observe(deposit()).candidates[0]!.identity;
     expect(isDiscrepancyConfirmed(two, identity, strict)).toBe(false);
@@ -112,17 +115,16 @@ describe('накопление наблюдений', () => {
 });
 
 describe('граница принятой величины', () => {
-  it('середина между первым наблюдением и подтверждающим чтением — запас в обе стороны', () => {
-    expect(authoritativeBoundary(at(1), at(121)).equals(at(61))).toBe(true);
+  it('не раньше конца подтверждающего чтения: всё, что могло войти в ответ, — по эту сторону', () => {
+    expect(authoritativeBoundary(at(122), { ...POLICY, maxClockSkewMs: 0 }).equals(at(122))).toBe(true);
   });
 
-  it('целые миллисекунды; вырожденное окно — само первое наблюдение', () => {
-    expect(authoritativeBoundary(ts(1_000), ts(1_003)).toNumber()).toBe(1_001);
-    expect(authoritativeBoundary(at(5), at(5)).equals(at(5))).toBe(true);
-    expect(authoritativeBoundary(at(5), at(4)).equals(at(5))).toBe(true);
+  it('сверху — допуск на расхождение часов площадки и наших', () => {
+    expect(authoritativeBoundary(at(122), POLICY).equals(at(127))).toBe(true);
+    expect(authoritativeBoundary(ts(1_000), { ...POLICY, maxClockSkewMs: 3 }).toNumber()).toBe(1_003);
   });
 
-  it('отсчёт — от ПЕРВОГО наблюдения, сколько бы их ни засчитали', () => {
+  it('первое наблюдение помнится, сколько бы их ни засчитали: с него токены уже были', () => {
     let evidence = pass(NO_DISCREPANCY_EVIDENCE, deposit(), 0);
     for (const second of [120, 240]) evidence = pass(evidence, deposit(), second);
     expect([...evidence.values()][0]?.firstObservedAt.equals(at(1))).toBe(true);
@@ -193,9 +195,48 @@ describe('идентичность разницы', () => {
     const same = identities(world({}));
     expect(same).toHaveLength(1);
     expect(identities(world({}))).toEqual(same);
-    for (const facts of [{ price: '0.6' }, { size: '2' }, { fee: '0.01' }, { side: 'SELL' as const }, { asset: DOWN }, { at: OBSERVED_FROM + 1 }]) {
+    for (const facts of [
+      { price: '0.6' },
+      { size: '2' },
+      { fee: '0.01' },
+      { side: 'SELL' as const },
+      { asset: DOWN },
+      { at: OBSERVED_FROM + 1 },
+      { orderId: 'another-order' },
+    ]) {
       expect(identities(world(facts))).not.toEqual(same);
     }
+  });
+
+  it('…или с другим статусом: не состоялась и подтверждена — не одно и то же', () => {
+    const early = fill({ id: 'f', size: '1', price: '0.5', at: OBSERVED_FROM });
+    const adopted = must(base.local.portfolio.adoptInstrumentQuantity({ asset: UP, quantity: qty('10'), observedAt: at(60), positionId: asPositionId('p')! }));
+    const world = (status: 'CONFIRMED' | 'FAILED'): AccountStateMatchInput =>
+      input(snapshot({ portfolio: adopted }), venue({ collateral: '150', balances: [[UP, '10'], [DOWN, '0']], fills: [venueFill(early, status)] }));
+    expect(identities(world('FAILED'))).toHaveLength(1);
+    expect(identities(world('FAILED'))).not.toEqual(identities(world('CONFIRMED')));
+  });
+
+  it('…в том числе с другим рынком', () => {
+    const world = (market: typeof MARKET_A): AccountStateMatchInput => {
+      const known = fill({ id: 'f', size: '1', market });
+      const local = snapshot({ portfolio: portfolio({ available: '100' }), fills: [record(known, 'CONFIRMED')] });
+      return {
+        ...input(local, venue({ collateral: '150', fills: [venueFill(known, 'CONFIRMED')] })),
+        scope: { marketIds: [MARKET_A, MARKET_B], assets: SCOPE.assets },
+      };
+    };
+    expect(identities(world(MARKET_A))).toHaveLength(1);
+    expect(identities(world(MARKET_A))).not.toEqual(identities(world(MARKET_B)));
+  });
+
+  it('у открытой заявки другое время создания — это другая заявка', () => {
+    const world = (createdAt: number): AccountStateMatchInput => ({
+      ...deposit(),
+      venue: venue({ collateral: '150', openOrders: [venueOpenOrder({ id: 'x', price: '0.5', size: '10', createdAtMs: createdAt })] }),
+    });
+    expect(identities(world(1_000))).toEqual(identities(world(1_000)));
+    expect(identities(world(1_000))).not.toEqual(identities(world(2_000)));
   });
 
   it('внешняя заявка площадки и другой ответ getOrderState — другие условия', () => {

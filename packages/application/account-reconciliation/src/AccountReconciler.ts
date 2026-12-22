@@ -80,6 +80,14 @@
  * Поэтому «сбросить» ничего отдельно не нужно и забыть нельзя. Сам reconciler
  * проходов не планирует: наблюдения копятся между независимыми `request()`.
  *
+ * ### Неразобранные исполнения тоже, но живут иначе
+ *
+ * Свидетельство — серия одинаковых ответов, и любой сбой её рвёт. Исполнение,
+ * которое площадка однажды показала, — факт: ни отказ следующего прохода, ни его
+ * отсутствие в следующем ответе факта не отменяют. Поэтому список
+ * (`unresolvedFills.ts`) переживает всё, а убирает сделку из него только
+ * согласие с ней локального учёта.
+ *
  * ### Ограниченный scope — не проверка всего аккаунта
  *
  * Площадка отвечает балансами только по активам scope. Локальная позиция,
@@ -109,7 +117,6 @@ import {
   assetIdToInstrumentId,
   assetIdToString,
   type AccountId,
-  type FillId,
   type InstrumentId,
   type OrderId,
   type VenueId,
@@ -144,6 +151,7 @@ import {
 import { planAccountCorrection } from './planAccountCorrection.js';
 import type { AccountReconciliationPassResult } from './reconciliationPass.js';
 import { freezeScope } from './reconciliationScope.js';
+import { observeFills, unsettledFills, type UnresolvedFill } from './unresolvedFills.js';
 
 /**
  * Пустой scope: только account-wide части — collateral и живые заявки.
@@ -246,6 +254,8 @@ interface OrderLookup {
 export class AccountReconciler {
   /** Свидетельства необъяснённых разниц между проходами, по аккаунтам. */
   private readonly _evidence = new AccountScopedMap<DiscrepancyEvidence>();
+  /** Исполнения площадки, с которыми локальный учёт не согласован, по аккаунтам. */
+  private readonly _unresolvedFills = new AccountScopedMap<readonly UnresolvedFill[]>();
 
   private constructor(
     private readonly _deps: AccountReconcilerDependencies,
@@ -259,8 +269,8 @@ export class AccountReconciler {
    *   metadata, точность collateral, часы и политика подтверждения
    * @returns Готовый reconciler
    * @throws {RangeError} Если `collateralDecimals` не целое ≥ 0 либо политика
-   *   подтверждала бы разницу одним проходом — дефект конфигурации, а не отказ
-   *   прохода
+   *   подтверждала бы разницу одним проходом или ставила границу раньше чтения —
+   *   дефект конфигурации, а не отказ прохода
    *
    * @example
    * ```typescript
@@ -294,9 +304,7 @@ export class AccountReconciler {
    * ```text
    * Ok(NO_OP)                 текущие величины совпали, версия актуальна;
    *                           verified — если нет unverifiedAssets, позиций вне
-   *                           scope (uncoveredPositions) и неразрешённых заявок;
-   *                           сделки, которые нельзя ни применить, ни назвать
-   *                           учтёнными, — в unresolvedFills
+   *                           scope (uncoveredPositions) и неразрешённых заявок
    * Ok(CORRECTION_APPLIED)    проектор ЗАПИСАЛ коррекцию; не verified; отказ
    *                           соседнего обработчика того же события — в
    *                           handlerFailure, запись остаётся фактом
@@ -317,6 +325,9 @@ export class AccountReconciler {
    * Err(Publish)              шина не обработала коррекцию, и проектор
    *                           исхода не записал
    * ```
+   *
+   * Любой `Ok` несёт `unresolvedFills` — исполнения, с которыми локальный учёт
+   * не согласован, включая показанные площадкой раньше.
    *
    * Проходы одного аккаунта вызывающий обязан выполнять по одному: иначе
    * отложенный проход вернул бы свидетельства, последовательность которых уже
@@ -355,6 +366,9 @@ export class AccountReconciler {
     const input = { local: snapshot, venue: venue.value, scope: passScope, collateralDecimals };
     const initial = matchAccountState(input);
     if (!initial.ok) return Err(rejected(venueId, accountId, initial.error));
+    // Ответ принят matcher-ом — его исполнения уже факты: чем бы проход ни
+    // закончился, забыть их нельзя.
+    this._rememberFills(venueId, accountId, observeFills(this._unresolvedFills.get(venueId, accountId) ?? [], venue.value.recentFills));
 
     const lookup = await this._lookUpOrders(venueId, accountId, initial.value.ordersToLookUp);
     if (!lookup.ok) return lookup;
@@ -373,13 +387,31 @@ export class AccountReconciler {
 
     const plan = planAccountCorrection({
       ...resolved,
-      persistence: { evidence, policy: this._policy, startedAt },
+      persistence: { evidence, policy: this._policy, completedAt },
     });
     if (!plan.ok) return Err(rejected(venueId, accountId, plan.error));
 
     const pass = await this._conclude(snapshot, passScope, plan.value, lookup.value.unresolved);
-    if (pass.ok && pass.value.outcome === 'DEFERRED') this._evidence.set(venueId, accountId, evidence);
-    return pass;
+    if (!pass.ok) return pass;
+    if (pass.value.outcome === 'DEFERRED') this._evidence.set(venueId, accountId, evidence);
+    // Коррекция могла разобрать часть списка: сверяем его с тем, что записано.
+    const unresolvedFills = this._rememberFills(venueId, accountId, this._unresolvedFills.get(venueId, accountId) ?? []);
+    return unresolvedFills.length === 0 ? pass : Ok({ ...pass.value, unresolvedFills });
+  }
+
+  /**
+   * Запоминает исполнения, с которыми не согласован ТЕКУЩИЙ учёт аккаунта.
+   *
+   * @param venueId - Площадка аккаунта
+   * @param accountId - Аккаунт
+   * @param known - Известные исполнения площадки
+   * @returns Те из них, которые не разобраны
+   */
+  private _rememberFills(venueId: VenueId, accountId: AccountId, known: readonly UnresolvedFill[]): readonly UnresolvedFill[] {
+    const account = this._deps.accountState.getAccount(venueId, accountId);
+    const unresolved = unsettledFills(known, (fillId) => account?.getFill(fillId));
+    this._unresolvedFills.set(venueId, accountId, unresolved);
+    return unresolved;
   }
 
   /**
@@ -474,7 +506,7 @@ export class AccountReconciler {
    * ({@link uncoveredPositions}) и нет неразрешённых заявок.
    *
    * План, в котором отложены ОДНИ сделки раньше authoritative-границы, — тоже
-   * NO_OP ({@link unresolvedHistory}): деньги, токены, резервы и заявки
+   * NO_OP ({@link onlyHistoryDeferred}): деньги, токены, резервы и заявки
    * совпали, а неразобранное прошлое текущих величин не меняет. `DEFERRED`
    * здесь держал бы аккаунт неподтверждённым, пока рынок в scope, — площадка
    * показывает его сделки все и всегда.
@@ -516,11 +548,11 @@ export class AccountReconciler {
     }
 
     const coverage = { accountVersion: snapshot.version, plan, scope, unresolvedOrders, uncoveredPositions: uncovered };
-    const unresolvedFills = plan.kind === 'DEFERRED' ? unresolvedHistory(plan, scope) : [];
-    if (unresolvedFills === undefined) return Ok({ outcome: 'DEFERRED', verified: false, ...coverage });
+    if (plan.kind === 'DEFERRED' && !onlyHistoryDeferred(plan, scope)) {
+      return Ok({ outcome: 'DEFERRED', verified: false, ...coverage });
+    }
     return Ok({
       outcome: 'NO_OP',
-      ...(unresolvedFills.length === 0 ? {} : { unresolvedFills }),
       verified:
         plan.comparison.unverifiedAssets.length === 0 &&
         uncovered.length === 0 &&
@@ -531,12 +563,12 @@ export class AccountReconciler {
 }
 
 /**
- * Сделки, из-за которых отложен план, — если кроме них не отложено ничего.
+ * Отложены ли планом ОДНИ сделки раньше authoritative-границы.
  *
  * @param plan - План без изменений
  * @param scope - Scope прохода
- * @returns `FillId` сделок в порядке плана; `undefined`, если отложено что-то
- *   ещё или величина такой сделки этим проходом не сверялась
+ * @returns `false`, если отложено что-то ещё или количество актива такой сделки
+ *   этим проходом не сверялось
  *
  * @remarks
  * Каждое расхождение плана либо исправлено, либо отложено. Поэтому «отложены
@@ -546,18 +578,15 @@ export class AccountReconciler {
  *
  * @example
  * ```typescript
- * unresolvedHistory(plan, scope); // → [lateFillId] — READY возможен, сделка видна
+ * onlyHistoryDeferred(plan, scope); // → true — READY возможен, сделки в unresolvedFills
  * ```
  */
-function unresolvedHistory(plan: AccountCorrectionPlan, scope: AccountVenueStateScope): readonly FillId[] | undefined {
+function onlyHistoryDeferred(plan: AccountCorrectionPlan, scope: AccountVenueStateScope): boolean {
   const assets = new Set(scope.assets.map(assetIdToString));
-  const fills: FillId[] = [];
-  for (const { mismatch, reason } of plan.deferred) {
-    if (mismatch.subject !== 'FILL' || reason !== 'FILL_PRECEDES_BASELINE') return undefined;
-    if (!assets.has(assetIdToString(mismatch.asset))) return undefined;
-    fills.push(mismatch.fillId);
-  }
-  return Object.freeze(fills);
+  return plan.deferred.every(
+    ({ mismatch, reason }) =>
+      mismatch.subject === 'FILL' && reason === 'FILL_PRECEDES_BASELINE' && assets.has(assetIdToString(mismatch.asset)),
+  );
 }
 
 /**

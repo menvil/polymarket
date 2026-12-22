@@ -203,26 +203,54 @@ describe('8. collateral', () => {
 describe('к какому моменту относится принятое', () => {
   const both = input(snapshot({ portfolio: cash('100') }), ups('10', '150'));
 
-  it('граница денег и токенов — между наблюдениями; открытая позиция — с первого из них', () => {
+  it('граница денег и токенов — конец подтверждающего чтения с допуском; открытая позиция — с первого наблюдения', () => {
     const { portfolio: next } = correction(both).correction;
     expect(next.baseline.collateralObservedAt?.equals(at(BOUNDARY))).toBe(true);
     expect(next.baseline.instruments.get(instrumentOf(UP))?.observedAt.equals(at(BOUNDARY))).toBe(true);
     expect(next.getPosition(instrumentOf(UP))?.openedAt.equals(at(FIRST_SEEN))).toBe(true);
   });
 
-  it('разницы замечены не одновременно: отсчёт от последней', () => {
+  it('разницы замечены не одновременно: граница одна, а токены держим с их собственного наблюдения', () => {
     const { persistence } = confirmed(both);
     const [first, second] = [...persistence!.evidence];
     const evidence = new Map([first!, [second![0], { ...second![1], firstObservedAt: at(141) }]]);
     const built = must(planAccountCorrection({ ...both, persistence: { ...persistence!, evidence } }));
     if (built.kind !== 'CORRECTION') throw new Error(`expected CORRECTION, got ${built.kind}`);
-    expect(built.correction.portfolio.baseline.collateralObservedAt?.equals(at(181))).toBe(true);
+    expect(built.correction.portfolio.baseline.collateralObservedAt?.equals(at(BOUNDARY))).toBe(true);
+    expect(built.correction.portfolio.getPosition(instrumentOf(UP))?.openedAt.equals(at(141))).toBe(true);
+  });
+
+  it('граница ставится всему срезу: совпавшие величины могли сложиться из двух пропущенных операций', () => {
+    // Приняты только токены UP; деньги и DOWN совпали и не меняются.
+    const local = portfolio({ available: '100', positions: [{ asset: UP, quantity: '8' }, { asset: DOWN, quantity: '3' }] });
+    const source = input(snapshot({ portfolio: local }), venue({ collateral: '100', balances: [[UP, '10'], [DOWN, '3']] }));
+    const built = correction(source);
+    const { portfolio: next } = built.correction;
+    expect(built.adopted.map(({ subject }) => subject)).toEqual(['ASSET_QUANTITY']);
+    expect(cashOf(next)).toBe('100/100/0');
+    expect(next.getPosition(instrumentOf(DOWN))).toBe(local.getPosition(instrumentOf(DOWN)));
+    expect(next.baseline.collateralObservedAt?.equals(at(BOUNDARY))).toBe(true);
+    expect(next.baseline.instruments.get(instrumentOf(DOWN))?.observedAt.equals(at(BOUNDARY))).toBe(true);
+    expectSettled(source, built);
+  });
+
+  it('…кроме актива, сделка которого ещё без ответа площадки: её откат за границей инструмента невозможен', () => {
+    const pending = trade('pending', 'BUY', '3', '0.5', 10, DOWN);
+    const { portfolio: local, records } = history(holding('8'), [{ fill: pending, status: 'APPLIED' }]);
+    const source = input(snapshot({ portfolio: local, fills: records }), venue({ collateral: '98.5', balances: [[UP, '10'], [DOWN, '3']] }));
+    const { baseline } = correction(source).correction.portfolio;
+    expect([...baseline.instruments.keys()]).toEqual([instrumentOf(UP)]);
+    expect(baseline.collateralObservedAt?.equals(at(BOUNDARY))).toBe(true);
   });
 
   it('сделка между первым наблюдением и границей, которой в принятом не было, ложится в открытую коррекцией позицию', () => {
     const { portfolio: next } = correction(both).correction;
-    const late = trade('late', 'BUY', '2', '0.5', 130);
-    const source = input(snapshot({ portfolio: next }), ups('12', '149', { fills: [venueFill(late, 'CONFIRMED')] }));
+    const late = fill({ id: 'late', orderId: 'o', size: '2', price: '0.5', at: OBSERVED_FROM + 130_000 });
+    const order = { id: 'o', price: '0.5', size: '10' };
+    const source = input(
+      snapshot({ portfolio: must(next.reserveForOrder(money('5'))), orders: [localOrder(order)] }),
+      ups('12', '149', { openOrders: [venueOpenOrder({ ...order, filled: '2' })], fills: [venueFill(late, 'CONFIRMED')] }),
+    );
     const built = correction(source);
     expect(tokensOf(built.correction.portfolio)).toBe('12 = 2 + 10, 0 reserved');
     expect(built.correction.fills.map(({ id }) => String(id))).toEqual(['late']);
@@ -452,13 +480,14 @@ describe('7. опоздавшая сделка после принятия', () 
     expect(reasons(built)).toEqual(['FILL: FILL_PRECEDES_BASELINE']);
   });
 
-  it('площадка изменилась РОВНО на неё: в принятой величине её не было — обычный импорт с ценой', () => {
+  it('площадка изменилась РОВНО на неё: это не доказательство — количество верное, цены у него нет', () => {
     const late = trade('late', 'BUY', '2', '0.5', 30);
     const source = input(snapshot({ portfolio: mixed }), ups('12', '99', { fills: [venueFill(late, 'CONFIRMED')] }));
     const built = correction(source);
-    expect(tokensOf(built.correction.portfolio)).toBe('12 = 10 + 2, 0 reserved');
-    expect(built.adopted).toEqual([]);
-    expectSettled(source, built);
+    expect(tokensOf(built.correction.portfolio)).toBe('12 = 8 + 4, 0 reserved');
+    expect(cashOf(built.correction.portfolio)).toBe('99/99/0');
+    expect(built.correction.fills).toHaveLength(0);
+    expect(reasons(built)).toEqual(['FILL: FILL_PRECEDES_BASELINE']);
   });
 
   it('деньги говорят «уже учтена», токены — «нет»: сделка не доказана, а разница — обычная неизвестная', () => {
@@ -548,10 +577,18 @@ describe('7. опоздавшая сделка после принятия', () 
 });
 
 describe('неразобранная сделка не портит следующие', () => {
-  it('одна уже внутри принятого, другая — нет: импортируется с ценой ровно пропущенная', () => {
-    const local = adoptedUp(holding('8'), '10', 60);
-    const late = [trade('in', 'BUY', '2', '0.5', 20), trade('out', 'BUY', '3', '0.5', 30)];
-    const built = correction(input(snapshot({ portfolio: local }), ups('13', '98.5', { fills: late.map((item) => venueFill(item, 'CONFIRMED')) })));
+  it('своя заявка доказывает свою сделку, чужая рядом остаётся неразобранной', () => {
+    const order = { id: 'o', price: '0.5', size: '10' };
+    const local = adoptedUp(portfolio({ available: '95', reserved: '5', positions: [{ asset: UP, quantity: '8' }] }), '10', 60);
+    const out = fill({ id: 'out', orderId: 'o', size: '3', price: '0.5', at: OBSERVED_FROM + 30_000 });
+    const source = input(
+      snapshot({ portfolio: local, orders: [localOrder(order)] }),
+      ups('13', '98.5', {
+        openOrders: [venueOpenOrder({ ...order, filled: '3' })],
+        fills: [venueFill(trade('in', 'BUY', '2', '0.5', 20), 'CONFIRMED'), venueFill(out, 'CONFIRMED')],
+      }),
+    );
+    const built = correction(source);
     expect(tokensOf(built.correction.portfolio)).toBe('13 = 11 + 2, 0 reserved');
     expect(built.correction.fills.map(({ id }) => String(id))).toEqual(['out']);
     expect(reasons(built)).toEqual(['FILL: FILL_PRECEDES_BASELINE']);

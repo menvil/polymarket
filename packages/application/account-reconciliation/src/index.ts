@@ -132,6 +132,7 @@ export type {
   AccountReconciliationIncompleteReason,
 } from './health.js';
 export type { AccountReconciliationTrigger } from './trigger.js';
+export type { UnresolvedFill } from './unresolvedFills.js';
 export {
   matchAccountState,
   type AccountStateMatchInput,

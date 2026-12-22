@@ -75,7 +75,7 @@ import type {
   ReserveEvidence,
 } from './accountStateComparison.js';
 import { AccountStateMatchError, type AccountStateMatchErrorReason } from './errors.js';
-import { orderProgressEvidence, progressExplained, type OrderProgressEvidence } from './orderProgress.js';
+import { orderProgressEvidence, progressExplained, type OrderProgressEvidence, type VenueFillState } from './orderProgress.js';
 
 /**
  * Вход matcher-а: один согласованный локальный снимок и один проход площадки.
@@ -147,7 +147,8 @@ export type AccountStateMatchResult = Result<AccountStateComparison, AccountStat
  *    SELL вне scope токенный учёт не трогает — актив попадает в
  *    `unverifiedAssets`.
  * 7. Исполнение раньше authoritative-границы объясняет разницы, только если
- *    доказано, что в принятую величину оно не вошло (см. `settleEarlyFills`).
+ *    независимый от них факт доказывает, что в принятую величину оно не вошло
+ *    (см. `settleEarlyFills`).
  * 8. Расхождения сортируются канонически — результат не зависит от порядка
  *    входных массивов.
  *
@@ -230,7 +231,7 @@ interface MatchContext {
   /** Локальные исполнения по строке `FillId` */
   readonly localFills: ReadonlyMap<string, AccountFillRecord>;
   /** Исполнения площадки по строке `FillId` */
-  readonly venueFills: ReadonlyMap<string, VenueFill>;
+  readonly venueFills: ReadonlyMap<string, VenueFillState>;
 }
 
 /** Актив scope с его инструментом и балансом площадки. */
@@ -238,12 +239,6 @@ interface ScopeAsset {
   readonly asset: AuthoritativeOutcomeAssetId;
   readonly instrumentId: InstrumentId;
   readonly venueQuantity: Quantity;
-}
-
-/** Исполнение площадки с его статусом. */
-interface VenueFill {
-  readonly fill: Fill;
-  readonly tradeStatus: TradeStatus;
 }
 
 /**
@@ -321,7 +316,7 @@ function prepareContext(input: AccountStateMatchInput): Result<MatchContext, Acc
     localFills.set(String(record.fill.id), record);
   }
 
-  const venueFills = new Map<string, VenueFill>();
+  const venueFills = new Map<string, VenueFillState>();
   for (const { fill, metadata } of venue.recentFills) {
     const key = String(fill.id);
     if (venueFills.has(key)) return fail('DUPLICATE_VENUE_FILL', `venue listed fill ${key} twice`);
@@ -652,7 +647,7 @@ function compareFills(ctx: MatchContext, early: EarlyFills): FillMismatch[] {
  */
 function compareFill(
   local: AccountFillRecord | undefined,
-  venue: VenueFill,
+  venue: VenueFillState,
   early: Pick<FillMismatch, 'precedesBaseline' | 'baselineEffect'>,
 ): FillMismatch | undefined {
   const { fill, tradeStatus } = venue;
@@ -675,6 +670,26 @@ function compareFill(
   if (tradeStatus === 'CONFIRMED') return { ...withLocal, kind: 'VENUE_CONFIRMED', classification: 'CONFIRMED' };
   if (tradeStatus === 'FAILED') return { ...withLocal, ...early, kind: 'VENUE_FAILED', classification: 'CONFIRMED' };
   return undefined;
+}
+
+/**
+ * Согласован ли локальный учёт с исполнением площадки.
+ *
+ * @param local - Локальная запись исполнения; `undefined` — записи нет
+ * @param venue - Факт исполнения и статус сделки
+ * @returns `true`, если разбирать больше нечего: `compareFill` расхождения не
+ *   находит либо площадка лишь подтвердила уже учтённое
+ * @throws Не бросает
+ *
+ * @example
+ * ```typescript
+ * isFillSettled(undefined, { fill, tradeStatus: 'CONFIRMED' }); // false — не применено
+ * isFillSettled(undefined, { fill, tradeStatus: 'FAILED' });    // true — и не нужно
+ * ```
+ */
+export function isFillSettled(local: AccountFillRecord | undefined, venue: VenueFillState): boolean {
+  const mismatch = compareFill(local, venue, {});
+  return mismatch === undefined || mismatch.kind === 'VENUE_CONFIRMED';
 }
 
 /** Чья authoritative-граница не раньше исполнения. */
@@ -745,12 +760,10 @@ interface EarlyFills {
   readonly moneyAbsorbed: ReadonlySet<string>;
 }
 
-/** Исполнение раньше границы, судьбу которого решает разница с площадкой. */
+/** Исполнение раньше границы денег: токены в портфель не попадали, судьба денег неизвестна. */
 interface EarlyCandidate {
   readonly key: string;
   readonly assetKey: string;
-  readonly boundary: BaselineBoundary;
-  readonly fact: Fill;
 }
 
 /** Разница одной величины и вклады исполнений в неё. */
@@ -768,39 +781,44 @@ interface ValueDifference {
  * @returns Решение либо отказ арифметики
  *
  * @remarks
- * Вошёл ли эффект такой сделки в принятую величину, из неё самой не видно.
- * Доказательств два: прогресс её заявки ({@link fillsAheadOfOrders}) и разница с
- * площадкой. Сделка меняет деньги и токены сразу, поэтому разницы проверяются
- * вместе: совпадение одной — совпадение чисел, а не доказательство.
+ * ### Совпадение разницы — не доказательство
+ *
+ * Вошёл ли эффект такой сделки в принятую величину, из неё самой не видно, и
+ * разница с площадкой этого тоже не говорит:
  *
  * ```text
- * локально 10 (принято), опоздала покупка 2 @ 0.5; у площадки 12
- * деньги −1       её не было в принятой величине — объясняет обе разницы
- * деньги те же    токены пришли откуда-то ещё — не объясняет ничего
+ * принято 10 токенов и 100; опоздала покупка 2 @ 0.5; у площадки 12 и 99
+ *   сделки в принятом не было, она дошла только сейчас
+ *   сделка уже внутри 10 и 100, а потом пришли 2 токена и ушла 1
  * ```
  *
- * Гипотезы — от самой скромной; первая доказанная побеждает:
+ * Итог одинаков, а себестоимость двух токенов — нет: во втором случае 0.5 к ним
+ * не относится. Поэтому нужен факт, который от этой разницы не зависит. Он
+ * зависит от того, ЧТО у площадки принимали:
  *
  * ```text
- * 1. не пропущено ничего     разницы объясняются без ранних сделок
- * 2. пропущены все           рынок только что вошёл в scope
- * 3. пропущены все сделки    то же, но разница другого актива сделками не
- *    одного актива           объясняется
- * 4. пропущена ровно одна    остальные уже внутри принятой величины
+ * граница INSTRUMENT   количество актива принято: доказывает только прогресс
+ *                      заявки этой сделки ({@link fillsAheadOfOrders})
+ * граница COLLATERAL   приняты деньги, а количество актива — нет: оно и сейчас
+ *                      сумма известных операций, поэтому учтены ли в нём токены
+ *                      сделки, говорит локальная запись. Неизвестно лишь, внутри
+ *                      ли её деньги, а от этого ни количество, ни лот не зависят
  * ```
  *
- * Участвуют только сделки активов, количество которых иначе не объяснить:
- * сделка по сошедшемуся активу пропущенной быть не может. Гипотеза доказана,
- * только если то же самое нельзя объяснить без какой-то из её сделок
- * ({@link hasOtherExplanation}); если на четвёртом шаге подходят две сделки
- * одного актива, не доказана ни одна. Сами гипотезы из произвольных подмножеств
- * не строятся: чем больше вариантов, тем вероятнее случайное совпадение. Не
- * доказанная разница остаётся необъяснённой, и её примут повторные проходы,
- * просто без цены.
+ * Не доказанная сделка разницу не объясняет. Разница остаётся необъяснённой, и
+ * её примут повторные проходы — верным количеством, но без цены.
  *
- * Сначала ищется гипотеза, которая сводит и деньги; только потом — та, при
- * которой разница денег остаётся необъяснённой ({@link judgeEarly}). Каждый шаг
- * цикла решает судьбу хотя бы одной сделки, поэтому он конечен.
+ * ### Граница COLLATERAL
+ *
+ * Локальное количество разошлось с площадкой на КАЖДУЮ такую сделку актива,
+ * поэтому сделки актива проверяются только вместе: «одна из двух» совпала бы
+ * лишь случайно. Активы независимы и разбираются по одному; участвуют те,
+ * количество которых без сделок не сходится.
+ *
+ * Сначала ищется актив, сделки которого сводят и деньги; только потом — тот, при
+ * котором разница денег остаётся необъяснённой ({@link judgeEarly}): её могут
+ * объяснить сделки следующего актива. Каждый шаг цикла решает судьбу хотя бы
+ * одной сделки, поэтому он конечен.
  */
 function settleEarlyFills(
   ctx: MatchContext,
@@ -811,11 +829,10 @@ function settleEarlyFills(
   if (!money.ok) return money;
   // Деньги меняет любая сделка, поэтому среди вкладов денег — все ранние.
   const candidates: EarlyCandidate[] = [];
-  for (const { key, early } of money.value.terms) {
+  for (const { key } of money.value.terms) {
     const fact = ctx.venueFills.get(key)?.fill ?? ctx.localFills.get(key)?.fill;
-    const boundary = fact === undefined ? undefined : baselineOf(ctx, fact);
-    if (!early || fact === undefined || boundary === undefined || settled.missing.has(key)) continue;
-    candidates.push({ key, assetKey: assetIdToString(fact.tokenId), boundary, fact });
+    if (fact === undefined || baselineOf(ctx, fact) !== 'COLLATERAL' || settled.missing.has(key)) continue;
+    candidates.push({ key, assetKey: assetIdToString(fact.tokenId) });
   }
   if (candidates.length === 0) return Ok(settled);
 
@@ -852,18 +869,18 @@ function settleEarlyFills(
 interface EarlyEvidence {
   readonly money: ValueDifference;
   readonly quantities: ReadonlyMap<string, ValueDifference>;
-  /** Разницы денег нет либо она объяснена без новых гипотез */
+  /** Разницы денег нет либо она объяснена без ещё не решённых сделок */
   readonly moneySettled: boolean;
 }
 
 /**
- * Первая доказанная гипотеза о пропущенных ранних сделках.
+ * Первый актив, все ранние сделки которого сходятся с площадкой.
  *
  * @param ctx - Контекст сравнения
  * @param evidence - Разницы прохода
  * @param open - Сделки, судьба которых ещё не решена
  * @param settled - Уже решённое
- * @returns Дополненное решение, `undefined` (ничего не доказано) либо отказ
+ * @returns Дополненное решение, `undefined` (не сошёлся ни один) либо отказ
  *   арифметики
  */
 function proveEarly(
@@ -872,165 +889,63 @@ function proveEarly(
   open: readonly EarlyCandidate[],
   settled: EarlyFills,
 ): Result<EarlyFills | undefined, AccountStateMatchError> {
-  if (open.length === 0) return Ok(undefined);
-  const byAsset = new Map<string, EarlyCandidate[]>();
-  for (const candidate of open) {
-    const known = byAsset.get(candidate.assetKey);
-    if (known === undefined) byAsset.set(candidate.assetKey, [candidate]);
-    else known.push(candidate);
-  }
+  const assets = new Set(open.map(({ assetKey }) => assetKey));
   for (const moneyMayStayUnexplained of [false, true]) {
-    for (const group of [open, ...byAsset.values()]) {
-      const verdict = judgeEarly(ctx, evidence, group, settled, moneyMayStayUnexplained);
-      if (!verdict.ok) return verdict;
-      if (verdict.value !== undefined && !hasOtherExplanation(ctx, open, group)) return verdict;
-    }
-    for (const group of byAsset.values()) {
-      const proven: EarlyFills[] = [];
-      for (const candidate of group) {
-        const verdict = judgeEarly(ctx, evidence, [candidate], settled, moneyMayStayUnexplained);
-        if (!verdict.ok) return verdict;
-        if (verdict.value !== undefined && !hasOtherExplanation(ctx, open, [candidate])) proven.push(verdict.value);
-      }
-      if (proven.length === 1) return Ok(proven[0]);
+    for (const asset of assets) {
+      const fills = open.filter(({ assetKey }) => assetKey === asset).map(({ key }) => key);
+      const verdict = judgeEarly(ctx, evidence, asset, fills, settled, moneyMayStayUnexplained);
+      if (!verdict.ok || verdict.value !== undefined) return verdict;
     }
   }
   return Ok(undefined);
 }
 
 /**
- * Сколько разных сумм ранних сделок просматривается в поисках другого объяснения.
- *
- * @remarks
- * Одинаковые суммы сливаются, а активы разбираются по одному, поэтому предел
- * достижим только на десятке и более неразобранных ранних сделок ОДНОГО актива,
- * и все разного размера. Тогда ничего не доказано:
- * неоднозначность не исключена, а разницу примут повторные проходы.
- */
-const MAX_EARLY_SUMS = 4096;
-
-/**
- * Есть ли у разницы, объяснённой гипотезой, другое такое же объяснение.
- *
- * @param ctx - Контекст сравнения
- * @param open - Сделки, судьба которых ещё не решена
- * @param group - Сделки гипотезы: разницу они уже объясняют
- * @returns `true`, если тот же эффект даёт набор, в котором какой-то сделки
- *   гипотезы нет, либо если исключить такой набор не удалось
- *
- * @remarks
- * Сходится сумма, а доказать нужно каждую сделку:
- *
- * ```text
- * покупка 2, покупка 1, продажа 1 — все по 0.5; у площадки +2 токена, −1 pUSD
- *   все три либо только первая   доказана лишь первая: пара гасит сама себя
- * покупка 2, покупка 1, покупка 1 — все по 0.5; та же разница
- *   первая либо две другие       не доказана ни одна
- * ```
- *
- * Перебор здесь только ОПРОВЕРГАЕТ: гипотез он не добавляет, и случайное
- * совпадение доказательством не становится. Деньги у сделок общие, а количество
- * каждого актива scope обязано сойтись отдельно, поэтому активы разбираются по
- * очереди: число сумм не растёт с числом активов.
- *
- * Сделки с границей `COLLATERAL` не перебираются: количество их актива не
- * принималось, и токены в портфель заведомо не попадали.
- */
-function hasOtherExplanation(
-  ctx: MatchContext,
-  open: readonly EarlyCandidate[],
-  group: readonly EarlyCandidate[],
-): boolean {
-  const claimed = new Set(group.map(({ key }) => key));
-  const pool = open.filter(({ boundary }) => boundary === 'INSTRUMENT');
-  if (!pool.some(({ key }) => claimed.has(key))) return false;
-
-  // Каждая сумма — отличие набора от гипотезы. Другое объяснение — нулевое
-  // отличие при пропущенной сделке гипотезы.
-  const zero = Quantity.ZERO.value();
-  let sums: readonly EarlySum[] = [{ omitsClaimed: false, money: zero, tokens: zero }];
-  for (const asset of new Set(pool.map(({ assetKey }) => assetKey))) {
-    const scoped = ctx.scopeAssets.has(asset);
-    for (const { key, fact } of pool.filter(({ assetKey }) => assetKey === asset)) {
-      const isClaimed = claimed.has(key);
-      const money = fact.getNetCashFlow().amount.value();
-      const tokens = scoped ? fact.getSignedQuantity().amount.value() : zero;
-      const next = new Map<string, EarlySum>();
-      for (const sum of sums) {
-        const changed: EarlySum = isClaimed
-          ? { omitsClaimed: true, money: sum.money.minus(money), tokens: sum.tokens.minus(tokens) }
-          : { ...sum, money: sum.money.plus(money), tokens: sum.tokens.plus(tokens) };
-        for (const item of [sum, changed]) next.set(`${String(item.omitsClaimed)}|${item.money.toString()}|${item.tokens.toString()}`, item);
-      }
-      if (next.size > MAX_EARLY_SUMS) return true;
-      sums = [...next.values()];
-    }
-    // Сделки других активов это количество уже не изменят: не сошлось — отброшено.
-    sums = sums.filter(({ tokens }) => tokens.isZero());
-  }
-  return sums.some(({ omitsClaimed, money }) => omitsClaimed && money.isZero());
-}
-
-/** Отличие набора ранних сделок от гипотезы. */
-interface EarlySum {
-  /** В наборе нет хотя бы одной сделки гипотезы */
-  readonly omitsClaimed: boolean;
-  /** Отличие денег по всем просмотренным сделкам */
-  readonly money: ReturnType<SignedQuantity['value']>;
-  /** Отличие количества текущего актива; у актива вне scope — ноль: оно не запрошено */
-  readonly tokens: ReturnType<SignedQuantity['value']>;
-}
-
-/**
- * Доказывает ли разница с площадкой, что эти сделки в принятую величину не вошли.
+ * Сходятся ли ранние сделки актива с площадкой и где их деньги.
  *
  * @param ctx - Контекст сравнения
  * @param evidence - Разницы прохода
- * @param group - Сделки гипотезы
+ * @param assetKey - Актив, количество которого у площадки не принимали
+ * @param fills - Все его ранние сделки, судьба которых не решена
  * @param settled - Уже решённое
- * @param moneyMayStayUnexplained - Допустима ли гипотеза, при которой разница
- *   денег остаётся необъяснённой
- * @returns Дополненное решение, `undefined` (не доказано) либо отказ арифметики
+ * @param moneyMayStayUnexplained - Допустимо ли, чтобы разница денег осталась
+ *   необъяснённой
+ * @returns Дополненное решение, `undefined` (не сошлись) либо отказ арифметики
  *
  * @remarks
- * Количество каждого актива сделок обязано сойтись. Дальше решают деньги:
+ * Количество актива обязано сойтись. Дальше решают деньги:
  *
  * ```text
- * сошлись вместе со сделками            missing
- * сошлись и без них, принимались        moneyAbsorbed: токены в портфель не
- *   одни деньги                         попадали, а деньги уже внутри принятого
- * не сошлись никак, принимались         missing: разницу денег план примет
- *   одни деньги                         целиком, порядок на итог не влияет
- * иначе                                 не доказано
+ * сошлись вместе со сделками   missing
+ * сошлись и без них            moneyAbsorbed: деньги уже внутри принятого
+ * не сошлись никак             missing: разницу денег план примет целиком
  * ```
  *
- * Два средних случая — только для границы `COLLATERAL`: принятый collateral о
- * токенах не говорит ничего. Количество актива вне scope не запрошено, поэтому
- * о такой сделке судят по одним деньгам.
+ * Ошибка здесь безвредна: полный collateral после плана в любом случае равен
+ * площадке, а лот и цену даёт сама сделка. Количество актива вне scope не
+ * запрошено, поэтому о такой сделке судят по одним деньгам.
  */
 function judgeEarly(
   ctx: MatchContext,
   evidence: EarlyEvidence,
-  group: readonly EarlyCandidate[],
+  assetKey: string,
+  fills: readonly string[],
   settled: EarlyFills,
   moneyMayStayUnexplained: boolean,
 ): Result<EarlyFills | undefined, AccountStateMatchError> {
-  const missing: EarlyFills = { ...settled, missing: new Set([...settled.missing, ...group.map(({ key }) => key)]) };
-  for (const assetKey of new Set(group.map((candidate) => candidate.assetKey))) {
-    const quantity = evidence.quantities.get(assetKey);
-    if (quantity === undefined) continue;
-    const explanation = explainDifference(ctx, quantity.difference, selectTerms(quantity.terms, missing, 'QUANTITY'));
-    if (!explanation.ok) return explanation;
-    if (explanation.value === undefined) return Ok(undefined);
+  const missing: EarlyFills = { ...settled, missing: new Set([...settled.missing, ...fills]) };
+  const quantity = evidence.quantities.get(assetKey);
+  if (quantity !== undefined) {
+    const tokens = explainDifference(ctx, quantity.difference, selectTerms(quantity.terms, missing, 'QUANTITY'));
+    if (!tokens.ok) return tokens;
+    if (tokens.value === undefined) return Ok(undefined);
   }
 
   const money = explainDifference(ctx, evidence.money.difference, selectTerms(evidence.money.terms, missing, 'COLLATERAL'));
   if (!money.ok) return money;
   if (money.value !== undefined) return Ok(missing);
-  if (group.some(({ assetKey, boundary }) => boundary !== 'COLLATERAL' || !ctx.scopeAssets.has(assetKey))) return Ok(undefined);
-  if (evidence.moneySettled) {
-    return Ok({ ...settled, moneyAbsorbed: new Set([...settled.moneyAbsorbed, ...group.map(({ key }) => key)]) });
-  }
+  if (quantity === undefined) return Ok(undefined);
+  if (evidence.moneySettled) return Ok({ ...settled, moneyAbsorbed: new Set([...settled.moneyAbsorbed, ...fills]) });
   return Ok(moneyMayStayUnexplained ? missing : undefined);
 }
 
@@ -1612,7 +1527,7 @@ function effectTerms(ctx: MatchContext, effectOf: (fill: Fill) => SignedQuantity
  * @param venue - Исполнение площадки
  * @returns Известное отражение либо группа гипотезы
  */
-function reflectionOf(local: AccountFillRecord | undefined, venue: VenueFill | undefined): VenueReflection {
+function reflectionOf(local: AccountFillRecord | undefined, venue: VenueFillState | undefined): VenueReflection {
   if (venue !== undefined) {
     if (venue.tradeStatus === 'CONFIRMED') return 'REFLECTED';
     if (venue.tradeStatus === 'FAILED') return 'NOT_REFLECTED';
@@ -1648,7 +1563,7 @@ function reflectionOf(local: AccountFillRecord | undefined, venue: VenueFill | u
  */
 function categoryOf(
   local: AccountFillRecord | undefined,
-  venue: VenueFill | undefined,
+  venue: VenueFillState | undefined,
   reflection: VenueReflection,
   conflicting: boolean,
 ): ExplanationCategory {

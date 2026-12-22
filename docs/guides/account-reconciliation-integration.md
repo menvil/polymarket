@@ -187,7 +187,7 @@ reconciler бросил
 | статус | когда |
 | --- | --- |
 | `INITIALIZING` | подтверждающей сверки ещё не было |
-| `READY` | verified `NO_OP` на версии, текущей в момент записи: нет `unverifiedAssets`, позиций вне scope и неразрешённых заявок; пишет `verifiedAccountVersion` и `verifiedScope`, а неразобранные опоздавшие сделки — в `unresolvedFills` |
+| `READY` | verified `NO_OP` на версии, текущей в момент записи: нет `unverifiedAssets`, позиций вне scope и неразрешённых заявок; пишет `verifiedAccountVersion` и `verifiedScope` |
 | `DEGRADED` | `VERIFICATION_PENDING` (сразу после коррекции), `DEFERRED`, `INCOMPLETE_SCOPE`, `UNVERIFIED_ASSETS`, `VERSION_CONFLICTS_EXHAUSTED` (`incompleteReason`, `deferralReasons`) |
 | `UNHEALTHY` | технический отказ: источник, вход, состояние, шина, `CORRECTION_NOT_APPLIED`; дефект reconciler-а — `RECONCILER_DEFECT` |
 
@@ -201,12 +201,16 @@ RiskGuard. Отказ соседнего обработчика после за�
 
 ### Неразобранные сделки и READY
 
-Сделка раньше принятой величины, о которой разница с площадкой ничего не
-говорит, остаётся неразобранной (`FILL_PRECEDES_BASELINE`). Если это
-ЕДИНСТВЕННОЕ, что план отложил, и активы таких сделок в scope, текущие величины
-совпали с площадкой целиком. Проход — `NO_OP` с `unresolvedFills`, проверяется
-как обычно и даёт `READY`; список попадает в health. Почему так —
-`account-persistent-discrepancies.md`, «Готовность аккаунта и полнота истории».
+Сделка раньше принятой величины, о которой независимого факта нет, остаётся
+неразобранной (`FILL_PRECEDES_BASELINE`). Если это ЕДИНСТВЕННОЕ, что план отложил,
+и активы таких сделок в scope, текущие величины совпали с площадкой целиком:
+проход — `NO_OP`, проверяется как обычно и даёт `READY`.
+
+Сами сделки перечисляет `unresolvedFills` — у любого успешного прохода и в health,
+независимо от статуса. Список копится: сделка, которую площадка перестала
+показывать, остаётся в нём с `reportedByLastPass: false`, пока локальный учёт с ней
+не согласован. Почему так — `account-persistent-discrepancies.md`, «Готовность
+аккаунта и полнота истории».
 
 ## Пример кода
 

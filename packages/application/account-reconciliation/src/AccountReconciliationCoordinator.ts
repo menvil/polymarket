@@ -420,6 +420,9 @@ export class AccountReconciliationCoordinator {
         if (result.ok) {
           const pass = result.value;
           if (pass.event !== undefined) applied.push(pass.event);
+          // Факт о прошлом, а не о версии: верен и тогда, когда подтверждение
+          // прохода уже устарело.
+          this._health.recordUnresolvedFills(venueId, accountId, pass.unresolvedFills);
           if ('handlerFailure' in pass) {
             // Запись коррекции — факт; отказ соседнего обработчика того же
             // события фиксируется отдельно, повторного применения нет.
@@ -562,7 +565,6 @@ export class AccountReconciliationCoordinator {
         {
           accountVersion: pass.accountVersion,
           ...(pass.scope === undefined ? {} : { scope: pass.scope }),
-          ...(pass.outcome === 'NO_OP' && pass.unresolvedFills !== undefined ? { unresolvedFills: pass.unresolvedFills } : {}),
         },
         now,
       );

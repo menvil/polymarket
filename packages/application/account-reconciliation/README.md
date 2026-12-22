@@ -1202,9 +1202,10 @@ RiskGuard, который сравнит текущую версию аккау�
 | событие | status | поля |
 | --- | --- | --- |
 | начат проход | не меняется | `lastAttemptAt`, `lastTrigger` |
-| verified `NO_OP`, версия всё ещё текущая | `READY` | `lastSuccessAt`, `verifiedAccountVersion`, `verifiedScope`, `unresolvedFills` (если есть; прежний список снят); поля отказа и неполноты сняты |
+| verified `NO_OP`, версия всё ещё текущая | `READY` | `lastSuccessAt`, `verifiedAccountVersion`, `verifiedScope`; поля отказа и неполноты сняты |
 | verified `NO_OP`, версия уже ушла | **не меняется** | как конфликт версий — свежий проход |
 | `DEFERRED` | `DEGRADED` | `lastIncompleteAt`, `incompleteReason: DEFERRED`, `deferralReasons`; `lastSuccessAt` не меняется |
+| любой успешный проход | — | `unresolvedFills` — исполнения, с которыми локальный учёт не согласован; список заменяется целиком, отказ его не трогает |
 | `NO_OP`, локальные позиции вне scope | `DEGRADED` | `incompleteReason: INCOMPLETE_SCOPE` |
 | `NO_OP`, активы живых SELL вне scope | `DEGRADED` | `incompleteReason: UNVERIFIED_ASSETS` |
 | коррекция записана (сразу, до проверочного прохода) | `DEGRADED` | `incompleteReason: VERIFICATION_PENDING`, `deferralReasons` |
@@ -1234,7 +1235,7 @@ const reconciler = AccountReconciler.create({
   metadata,                        // MessageMetadataGenerator рантайма
   clock,                           // интервал между наблюдениями и момент границы
   collateralDecimals: 6,           // pUSD: on-chain decimals() = 6
-  // persistence: { minObservations: 2, minIntervalMs: 60_000 } — по умолчанию
+  // persistence: { minObservations: 2, minIntervalMs: 60_000, maxClockSkewMs: 5_000 } — по умолчанию
 });
 // Один координатор на аккаунт — гарантия composition root.
 const coordinator = AccountReconciliationCoordinator.create({
@@ -1267,7 +1268,8 @@ coordinator.health().get(venueId, accountId).status; // 'READY' | 'DEGRADED' | '
   сколько угодно проходов.
 - **Опоздавшая сделка, эффект которой мог уже войти в принятую величину, не
   применяется.** Если всё остальное совпало с площадкой, аккаунт `READY`, а
-  сделка видна в `health.unresolvedFills`.
+  сделка видна в `health.unresolvedFills` — и тогда, когда площадка её больше не
+  показывает. Перезапуск процесса список не переживает.
 - **ACC-05 (старый `OPEN` после `CANCELED`)** — на этапе подключения
   источника приватных событий.
 - **Защитная проверка `unresolvedOrders` в `verified`.** План при
@@ -1324,6 +1326,7 @@ coordinator.health().get(venueId, accountId).status; // 'READY' | 'DEGRADED' | '
 | `planAccountCorrection.test.ts` | что безопасно применить: no-op, пропущенные BUY/SELL, исполнение без заявки, подтверждение без повторной экономики, откат BUY с комиссией и SELL по FIFO, отказ при последующих исполнениях, полёт, конфликты, внешние заявки, отмена в два прохода, частичное исполнение, scope, округление, равные резервы, неизвестный провенанс, двойной эффект, зависимости, детерминизм — см. `docs/guides/account-correction-plan.md` |
 | `persistentDiscrepancy.test.ts` | подтверждение разницы: накопление и интервал, идентичность и перестановка входа, сбросы, случаи, где повторение ничего не доказывает |
 | `matchBaseline.test.ts` | matcher и исполнения раньше принятой величины |
+| `unresolvedFills.test.ts` | список неразобранных исполнений: наблюдение площадки отдельно, вывод «разобрано» отдельно |
 | `adoptionPlan.test.ts` | план принятия величин: деньги, активы, резервы, остаток рядом с известными сделками, опоздавшие сделки и откаты |
 | `persistentReconciliation.test.ts` | сквозной путь двух проходов через настоящие шину и проектор: `DEGRADED` → коррекция → проверка → `READY`; сбросы, CAS, повторная доставка, живые сделки после коррекции |
 | `correctionIntegration.test.ts` | сквозной путь через настоящие шину и проектор: пропущенный `FILL_APPLIED` → план → коррекция → повторный matcher чист; откат SELL после живого `FILL_APPLIED`; атомарность, CAS, одна версия, повтор, изоляция аккаунтов |

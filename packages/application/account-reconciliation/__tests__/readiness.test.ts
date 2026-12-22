@@ -27,6 +27,7 @@ import {
   AccountReconciliationSourceError,
   type AccountReconciliationCoordinatorOptions,
   type AccountReconciliationRequestResult,
+  type UnresolvedFill,
 } from '../src/index.js';
 import { AccountReconciliationHealthState } from '../src/health.js';
 import {
@@ -350,12 +351,25 @@ describe('R6. отказ цепочки после записанной корр
   });
 });
 
-describe('health хранит собственную копию подтверждения', () => {
-  it('изменённый вызывающим список неразобранных сделок записанное не меняет', () => {
+describe('health хранит собственную копию списка неразобранных сделок', () => {
+  const late: UnresolvedFill = { fill: fill({ id: 'late', size: '1' }), tradeStatus: 'CONFIRMED', reportedByLastPass: true };
+
+  it('изменённый вызывающим список записанное не меняет', () => {
     const health = new AccountReconciliationHealthState();
-    const unresolvedFills = [fill({ id: 'late', size: '1' }).id];
-    health.recordSuccess(VENUE, ACCOUNT, { accountVersion: 7, unresolvedFills }, ts(1_000));
-    unresolvedFills.push(fill({ id: 'other', size: '1' }).id);
-    expect(health.get(VENUE, ACCOUNT).unresolvedFills?.map(String)).toEqual(['late']);
+    const fills = [late];
+    health.recordUnresolvedFills(VENUE, ACCOUNT, fills);
+    fills.push({ ...late, fill: fill({ id: 'other', size: '1' }) });
+    expect(health.get(VENUE, ACCOUNT).unresolvedFills?.map((item) => String(item.fill.id))).toEqual(['late']);
+  });
+
+  it('список от статуса не зависит: ни успех, ни отказ его не трогают, пустой — убирает', () => {
+    const health = new AccountReconciliationHealthState();
+    health.recordUnresolvedFills(VENUE, ACCOUNT, [late]);
+    expect(health.get(VENUE, ACCOUNT).status).toBe('INITIALIZING');
+    health.recordSuccess(VENUE, ACCOUNT, { accountVersion: 7 }, ts(1_000));
+    expect(health.get(VENUE, ACCOUNT)).toMatchObject({ status: 'READY', unresolvedFills: [late] });
+    health.recordUnresolvedFills(VENUE, ACCOUNT, []);
+    expect(health.get(VENUE, ACCOUNT)).toMatchObject({ status: 'READY', verifiedAccountVersion: 7 });
+    expect(health.get(VENUE, ACCOUNT)).not.toHaveProperty('unresolvedFills');
   });
 });

@@ -53,8 +53,8 @@ export function pass(
 /** Конец первого чтения {@link confirmed}, секунды: позже всех сделок и прежних принятий тестов. */
 export const FIRST_SEEN = 101;
 
-/** Граница, которую поставит план по {@link confirmed}, секунды: середина между 101 и 221. */
-export const BOUNDARY = 161;
+/** Граница, которую поставит план по {@link confirmed}, секунды: конец чтения (222) и допуск часов. */
+export const BOUNDARY = 227;
 
 /**
  * Вход плана, подтверждённый двумя независимыми проходами: чтения 100–101 и
@@ -65,5 +65,5 @@ export const BOUNDARY = 161;
  */
 export function confirmed(input: AccountStateMatchInput): AccountCorrectionPlanInput {
   const evidence = pass(pass(NO_DISCREPANCY_EVIDENCE, input, 100), input, 221);
-  return { ...input, persistence: { evidence, policy: DEFAULT_PERSISTENT_DISCREPANCY_POLICY, startedAt: at(221) } };
+  return { ...input, persistence: { evidence, policy: DEFAULT_PERSISTENT_DISCREPANCY_POLICY, completedAt: at(222) } };
 }

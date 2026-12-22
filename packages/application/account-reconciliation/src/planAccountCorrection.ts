@@ -115,6 +115,7 @@ import {
   isDiscrepancyConfirmed,
   isUnexplained,
   observeDiscrepancies,
+  unreportedFills,
   type DiscrepancyPersistence,
   type PersistenceBlocker,
   type UnexplainedMismatch,
@@ -190,7 +191,8 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  *   объясняет, по ОДНОМУ проходу; подтверждённое несколькими — принимает как
  *   инвентарь неизвестного происхождения, без лота и цены;
  * - не применяет и не откатывает исполнение раньше authoritative-границы, пока
- *   разница с площадкой не равна его эффекту;
+ *   факт, не зависящий от разницы с площадкой, не доказал, что в принятую
+ *   величину оно не вошло;
  * - не отменяет заявку, которой нет среди открытых (`NEEDS_ORDER_LOOKUP`);
  * - не откатывает `CONFIRMED` и не переписывает конфликтующие факты;
  * - не меняет заявку, идентичность которой конфликтует с площадкой;
@@ -267,7 +269,7 @@ type Adoption =
   | {
       readonly kind: 'ADMITTED';
       readonly mismatches: readonly UnexplainedMismatch[];
-      /** Момент границы — между первым и подтверждающим наблюдением */
+      /** Граница: исполненное позже неё в эти величины войти не могло */
       readonly observedAt: Timestamp;
       /** Когда площадка впервые показала эти величины: раньше границы */
       readonly firstObservedAt: Timestamp;
@@ -296,12 +298,12 @@ function adoptionVerdict(input: AccountCorrectionPlanInput, comparison: AccountS
   const mismatches = candidates.map(({ mismatch }) => mismatch);
   if (blocker !== undefined) return withholdAdoption(mismatches, blocker);
 
-  const { evidence, policy, startedAt } = persistence;
-  // Граница одна на все величины плана, поэтому отсчёт — от самой поздней из
-  // них: остальные к этому моменту уже были такими же.
+  const { evidence, policy, completedAt } = persistence;
+  // Первое наблюдение — самой поздней из величин: остальные к этому моменту уже
+  // были такими же.
   const firstObservedAt = latest(candidates.map(({ identity }) => evidence.get(identity)?.firstObservedAt));
   if (firstObservedAt !== undefined && candidates.every(({ identity }) => isDiscrepancyConfirmed(evidence, identity, policy))) {
-    return { kind: 'ADMITTED', mismatches, observedAt: authoritativeBoundary(firstObservedAt, startedAt), firstObservedAt };
+    return { kind: 'ADMITTED', mismatches, observedAt: authoritativeBoundary(completedAt, policy), firstObservedAt };
   }
   return {
     kind: 'WITHHELD',
@@ -701,9 +703,10 @@ type BaselineVerdict = 'ORDINARY' | 'PROVEN' | 'MONEY_ABSORBED' | 'REFUSED';
  * @returns Решение
  *
  * @remarks
- * План его только читает: доказательство требует денег, токенов и прогресса
- * заявок сразу, и всё это уже сопоставил matcher (`baselineEffect`). «Сделка
- * настоящая» само по себе не значит «её ещё не посчитали».
+ * План его только читает: доказательство — в прогрессе заявок и в том, что
+ * именно у площадки принимали, и всё это уже сопоставил matcher
+ * (`baselineEffect`). «Сделка настоящая» само по себе не значит «её ещё не
+ * посчитали», и точное совпадение разницы с её эффектом — тоже.
  *
  * @example
  * ```typescript
@@ -762,8 +765,8 @@ interface EconomicsPackage {
  * заявок, в прогрессе которых есть откатываемое, и заявок, прогресс которых площадка сняла
  * (`settles`).
  *
- * Исполнение раньше authoritative-границы входит, только если площадка
- * доказала, что в принятой величине его нет ({@link baselineVerdict}).
+ * Исполнение раньше authoritative-границы входит, только если доказано, что в
+ * принятой величине его нет ({@link baselineVerdict}).
  */
 function economicsPackage(ctx: PlanContext): EconomicsPackage {
   const imports: PackageImport[] = [];
@@ -947,6 +950,9 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  *                                               на итог порядок не влияет, а
  *                                               промежуточный баланс не уходит в минус
  * ```
+ *
+ * Граница ставится всему срезу, а не только изменившимся величинам
+ * ({@link AdoptedResidual.afterFills}).
  *
  * ### Проверка кандидата
  *
@@ -1270,7 +1276,7 @@ class AdoptedResidual {
       const heldSince = this._imports.find((fill) => assetIdToString(fill.tokenId) === key)?.timestamp;
       const instrumentId = this._ctx.scopeAssets.get(key)?.instrumentId;
       if (instrumentId !== undefined && current.getPosition(instrumentId) === undefined) this._opened.add(key);
-      const adopted = this._adoptQuantity(current, mismatch, Quantity.of(before), heldSince);
+      const adopted = this._adoptQuantity(current, mismatch.asset, Quantity.of(before), heldSince);
       if (!adopted.ok) return adopted;
       current = adopted.value;
       this._movesBaselineFirst = true;
@@ -1290,27 +1296,62 @@ class AdoptedResidual {
   }
 
   /**
-   * Принимает остальное: величины площадки как они есть.
+   * Принимает остальное: величины площадки как они есть, и ставит границу всему
+   * срезу.
    *
    * @param portfolio - Портфель после импорта
    * @returns Портфель либо отказ с причиной
+   *
+   * @remarks
+   * Границу получают деньги и КАЖДЫЙ актив scope, в том числе совпавшие.
+   * Необъяснённое изменение одной величины — признак, что в этом интервале мы
+   * чего-то не видели, а совпадение другой могло сложиться из двух таких
+   * операций:
+   *
+   * ```text
+   * пропущены: покупка 2 UP за 1 и продажа 2 токенов рынка вне scope за 1
+   * видно      UP +2, деньги те же → приняты токены UP
+   * потом      доходит продажа: без границы денег она прибавила бы 1 к уже
+   *            сверенной сумме — и баланс был бы неверен до следующей сверки
+   * ```
+   *
+   * Совпавшая величина при этом НЕ меняется: берётся количество самого
+   * кандидата, а не площадки, и расхождение, которое внесли бы сделки пакета,
+   * по-прежнему поймает проверка кандидата.
+   *
+   * Исключение — актив, у которого есть учтённая сделка без ответа площадки: её
+   * судьба не решена, а откат за границей инструмента невозможен.
    */
   public afterFills(portfolio: Portfolio): Result<Portfolio, EconomicsRefusal> {
     let current = portfolio;
     for (const { mismatch, first } of this._quantities) {
       if (first) continue;
-      const adopted = this._adoptQuantity(current, mismatch, mismatch.expected);
+      const adopted = this._adoptQuantity(current, mismatch.asset, mismatch.expected);
       if (!adopted.ok) return adopted;
       current = adopted.value;
     }
-    return this._moneyDone ? Ok(current) : this._adoptMoney(current, this._ctx.input.venue.collateralBalance.value());
+
+    const changed = new Set(this._quantities.map(({ mismatch }) => assetIdToString(mismatch.asset)));
+    const undecided = new Set(unreportedFills(this._ctx.input).map(({ tokenId }) => assetIdToString(tokenId)));
+    for (const asset of this._ctx.input.scope.assets) {
+      const key = assetIdToString(asset);
+      const instrumentId = assetIdToInstrumentId(asset);
+      if (instrumentId === undefined || changed.has(key) || undecided.has(key)) continue;
+      const matched = this._adoptQuantity(current, asset, current.getPosition(instrumentId)?.quantity ?? Quantity.ZERO);
+      if (!matched.ok) return matched;
+      current = matched.value;
+    }
+    return this._adoptMoney(
+      current,
+      this._moneyDone ? current.balance.total().value() : this._ctx.input.venue.collateralBalance.value(),
+    );
   }
 
   /**
    * Принимает количество одного актива.
    *
    * @param portfolio - Портфель кандидата
-   * @param mismatch - Разница количества
+   * @param asset - Актив
    * @param quantity - Принимаемое количество
    * @param soldAt - Первая сделка пакета по этому активу, если она доказывает,
    *   что токены были уже тогда
@@ -1327,16 +1368,16 @@ class AdoptedResidual {
    */
   private _adoptQuantity(
     portfolio: Portfolio,
-    mismatch: AssetQuantityMismatch,
+    asset: AssetQuantityMismatch['asset'],
     quantity: Quantity,
     soldAt?: Timestamp,
   ): Result<Portfolio, EconomicsRefusal> {
     const { observedAt, firstObservedAt } = this._adoption;
-    const key = assetIdToString(mismatch.asset);
+    const key = assetIdToString(asset);
     const positionId = asPositionId(`position:unattributed:${key}@${observedAt.toNumber()}`);
     if (positionId === undefined) return Err({ reason: 'DOMAIN_REJECTED', detail: `cannot derive a position id for ${key}` });
     const adopted = portfolio.adoptInstrumentQuantity({
-      asset: mismatch.asset,
+      asset,
       quantity,
       observedAt,
       positionId,
@@ -1364,8 +1405,8 @@ class AdoptedResidual {
  * Параметр доменной операции для исполнения раньше authoritative-границы.
  *
  * @param verdict - Решение {@link baselineVerdict}
- * @returns `beyondBaseline`, если площадка доказала, что эффекта в принятой
- *   величине нет; пусто для обычного исполнения
+ * @returns `beyondBaseline`, если доказано, что эффекта в принятой величине нет;
+ *   пусто для обычного исполнения
  */
 function beyondBaseline(verdict: BaselineVerdict): { readonly beyondBaseline?: BeyondBaselineProof } {
   return verdict === 'PROVEN' ? { beyondBaseline: 'PROVEN_BY_VENUE' } : {};

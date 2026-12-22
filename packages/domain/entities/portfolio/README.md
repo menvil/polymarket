@@ -26,9 +26,10 @@ adoptCollateralTotal(total, observedAt)  →  total holding, reserved untouched
 adoptInstrumentQuantity({ ... })         →  position + token balance, no lot, no PnL
 ```
 
-Both record `observedAt` in `portfolio.baseline`. `applyFill` / `revertFill`
-reject fills that are not later than it (`FILL_PRECEDES_BASELINE`), because
-their effect may already be counted.
+Both record `observedAt` in `portfolio.baseline`: anything executed not later
+than it may already be inside the adopted total. `applyFill` / `revertFill`
+reject such fills (`FILL_PRECEDES_BASELINE`) unless the caller has a venue fact,
+independent of the totals, that says otherwise.
 
 ## Valuation
 

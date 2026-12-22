@@ -16,7 +16,7 @@
  * observeDiscrepancies    что этот проход свидетельствует (или почему ничего)
  * accumulateEvidence      прошлые свидетельства + этот проход → новые
  * isDiscrepancyConfirmed  хватает ли их по политике
- * authoritativeBoundary   к какому моменту относится принятая величина
+ * authoritativeBoundary   исполненное до какого момента могло войти в принятое
  * ```
  *
  * Все функции чистые и синхронные: часов и хранилища здесь нет, время и прошлые
@@ -47,10 +47,10 @@
  * const evidence = accumulateEvidence(previous, observation, window, policy);
  * ```
  */
-import type { Fill } from '@polymarket/fill';
+import { fillFactKey, type Fill } from '@polymarket/fill';
 import { assetIdToInstrumentId, assetIdToString, accountIdToString } from '@polymarket/ids';
 import { fillPrecedesBaseline } from '@polymarket/portfolio';
-import type { Timestamp } from '@polymarket/timestamp';
+import { TimestampService, type Timestamp } from '@polymarket/timestamp';
 import type { AccountCorrectionDeferralReason } from './accountCorrectionPlan.js';
 import type {
   AccountMismatch,
@@ -75,6 +75,14 @@ export interface PersistentDiscrepancyPolicy {
   readonly minObservations: number;
   /** Минимальный интервал между засчитанными наблюдениями, мс; больше нуля */
   readonly minIntervalMs: number;
+  /**
+   * Насколько часы площадки могут спешить относительно наших, мс; не меньше нуля.
+   *
+   * @remarks
+   * Время сделки ставит площадка, время чтения — мы. На этот допуск граница
+   * принятой величины отодвигается вперёд ({@link authoritativeBoundary}).
+   */
+  readonly maxClockSkewMs: number;
 }
 
 /**
@@ -96,18 +104,22 @@ export interface PersistentDiscrepancyPolicy {
  * отразится (число изменится — отсчёт заново), либо останется нефинальной в
  * `recentFills` (не засчитывается).
  *
- * Тот же интервал — запас на расхождение часов площадки и рантайма для
- * authoritative-границы: она ставится посередине между первым наблюдением и
- * подтверждающим, и с обеих сторон остаётся не меньше его половины
- * ({@link authoritativeBoundary}).
+ * ### Почему допуск часов — пять секунд
  *
- * Точная длительность окна на площадке не измерена: минута — консервативное
- * начальное значение, а не результат замера. Runtime задаёт своё через
+ * Столько же рантайм прощает рыночным данным «из будущего» (`maxFutureSkewMs`).
+ * Часы, которые синхронизируются по NTP, расходятся на доли секунды, а
+ * округление времени сделки до секунды вниз ошибается в безопасную сторону —
+ * сделка кажется старше. Больший допуск безопаснее, но дороже: столько времени
+ * после коррекции новые сделки идут не живым путём, а через сверку.
+ *
+ * Ни окно площадки, ни расхождение часов не измерены: это консервативные
+ * начальные значения, а не результат замера. Runtime задаёт свои через
  * `AccountReconcilerDependencies.persistence`.
  */
 export const DEFAULT_PERSISTENT_DISCREPANCY_POLICY: PersistentDiscrepancyPolicy = Object.freeze({
   minObservations: 2,
   minIntervalMs: 60_000,
+  maxClockSkewMs: 5_000,
 });
 
 /**
@@ -116,11 +128,12 @@ export const DEFAULT_PERSISTENT_DISCREPANCY_POLICY: PersistentDiscrepancyPolicy 
  * @param policy - Политика
  * @returns Замороженная копия политики
  * @throws {RangeError} Если наблюдений меньше двух или интервал не положительный —
- *   такая политика подтверждала бы расхождение одним проходом
+ *   такая политика подтверждала бы расхождение одним проходом; если допуск
+ *   часов отрицательный — граница легла бы раньше самого наблюдения
  *
  * @example
  * ```typescript
- * const policy = checkedPersistencePolicy({ minObservations: 3, minIntervalMs: 30_000 });
+ * const policy = checkedPersistencePolicy({ minObservations: 3, minIntervalMs: 30_000, maxClockSkewMs: 5_000 });
  * ```
  */
 export function checkedPersistencePolicy(policy: PersistentDiscrepancyPolicy): PersistentDiscrepancyPolicy {
@@ -130,7 +143,14 @@ export function checkedPersistencePolicy(policy: PersistentDiscrepancyPolicy): P
   if (!Number.isInteger(policy.minIntervalMs) || policy.minIntervalMs < 1) {
     throw new RangeError(`minIntervalMs must be a positive integer, got ${String(policy.minIntervalMs)}`);
   }
-  return Object.freeze({ minObservations: policy.minObservations, minIntervalMs: policy.minIntervalMs });
+  if (!Number.isInteger(policy.maxClockSkewMs) || policy.maxClockSkewMs < 0) {
+    throw new RangeError(`maxClockSkewMs must be a non-negative integer, got ${String(policy.maxClockSkewMs)}`);
+  }
+  return Object.freeze({
+    minObservations: policy.minObservations,
+    minIntervalMs: policy.minIntervalMs,
+    maxClockSkewMs: policy.maxClockSkewMs,
+  });
 }
 
 /** Когда читалось состояние площадки. */
@@ -203,8 +223,8 @@ export interface DiscrepancyPersistence {
   readonly evidence: DiscrepancyEvidence;
   /** Политика подтверждения */
   readonly policy: PersistentDiscrepancyPolicy;
-  /** Начало чтения площадки этого прохода — от него отсчитывается граница */
-  readonly startedAt: Timestamp;
+  /** Конец чтения площадки этого прохода — от него отсчитывается граница */
+  readonly completedAt: Timestamp;
 }
 
 /** Свидетельств нет. */
@@ -354,41 +374,41 @@ export function isDiscrepancyConfirmed(
 }
 
 /**
- * Момент, к которому относится принятая величина.
+ * Authoritative-граница: исполненное не позже неё могло войти в принятую величину.
  *
- * @param firstObservedAt - Конец чтения ПЕРВОГО наблюдения этой величины
- * @param startedAt - Начало подтверждающего чтения
- * @returns Середина между ними, целое число миллисекунд
- * @throws Не бросает
+ * @param completedAt - Конец ПОДТВЕРЖДАЮЩЕГО чтения площадки, по нашим часам
+ * @param policy - Политика подтверждения
+ * @returns Конец чтения плюс допуск часов
+ * @throws {RangeError} Если такого момента `Timestamp` не представляет (позже
+ *   2286 года) — дефект часов или политики; граница раньше была бы опасной
  *
  * @remarks
- * Величина не менялась между наблюдениями при неизменных сделках и заявках:
+ * Ошибиться границей можно в две стороны, и цена разная:
  *
  * ```text
- * первое наблюдение ├──── ≥ половины интервала ────┤ граница ├──── столько же ────┤ подтверждение
- * всё, что вошло в величину,                                    всё, что исполнится после
- * исполнено не позже него                                       коррекции, — позже границы
+ * граница раньше, чем надо    сделка, которая уже внутри величины, применится
+ *                             второй раз: баланс неверен до следующей сверки
+ * граница позже, чем надо     новую сделку живой путь отвергнет, и её разберёт
+ *                             сверка: баланс верен, сделка доходит позже
  * ```
  *
- * Время сделки ставит ПЛОЩАДКА и округляет вниз до секунды, а наблюдения
- * датируют наши часы. Граница на конце подтверждающего чтения была бы впритык к
- * новым сделкам: исполненная сразу после коррекции получила бы время «раньше
- * границы» и отвергалась бы как уже учтённая. Граница на первом наблюдении — так
- * же впритык к старым. Середина терпит расхождение часов в обе стороны.
+ * Поэтому граница стоит с безопасной стороны — там, где в величину уже
+ * заведомо ничего войти не могло. Число, одинаковое в двух наблюдениях, не
+ * значит, что между ними ничего не исполнялось: покупка двух токенов и перевод
+ * двух токенов наружу его не меняют.
  *
- * Чего она не ловит: сделку второй половины окна, эффект которой УЖЕ в
- * величине, а сама величина не изменилась, потому что его ровно погасило
- * встречное неизвестное изменение. Она применится второй раз, разница снова
- * станет видна, и её примет следующая пара наблюдений.
+ * Время сделки ставит площадка (и округляет вниз до секунды), конец чтения —
+ * наши часы; их расхождение покрывает `maxClockSkewMs`.
  *
  * @example
  * ```typescript
- * authoritativeBoundary(at(1), at(121)); // → at(61)
+ * authoritativeBoundary(at(121), { ...policy, maxClockSkewMs: 5_000 }); // → at(126)
  * ```
  */
-export function authoritativeBoundary(firstObservedAt: Timestamp, startedAt: Timestamp): Timestamp {
-  const elapsed = startedAt.diffMs(firstObservedAt);
-  return elapsed.isPositive() ? firstObservedAt.addMs(elapsed.div(2).floor()) : firstObservedAt;
+export function authoritativeBoundary(completedAt: Timestamp, policy: PersistentDiscrepancyPolicy): Timestamp {
+  const boundary = TimestampService.addMs(completedAt, policy.maxClockSkewMs);
+  if (!boundary.ok) throw new RangeError(`authoritative boundary is out of range: ${boundary.error.message}`);
+  return boundary.value;
 }
 
 /**
@@ -408,33 +428,11 @@ function passConditions(input: AccountStateMatchInput): readonly string[] {
     canonicalSet((scope.assetMarkets ?? []).map(({ asset, marketId }) => canonicalKey([assetIdToString(asset), String(marketId)]))),
     canonicalSet(venue.openOrders.map(orderFacts)),
     canonicalSet((input.resolvedOrders ?? []).map(orderFacts)),
-    canonicalSet(venue.recentFills.map(({ fill, metadata }) => fillFacts(fill, metadata.tradeStatus))),
+    // Факты одного FillId меняться не должны, но у неразобранной сделки нет
+    // локальной записи, с которой их сверил бы matcher. Ответы, которые о ней
+    // расходятся, — не два наблюдения одного и того же.
+    canonicalSet(venue.recentFills.map(({ fill, metadata }) => canonicalKey([fillFactKey(fill), metadata.tradeStatus]))),
   ];
-}
-
-/**
- * Факты сделки площадки одной строкой.
- *
- * @param fill - Исполнение
- * @param tradeStatus - Статус сделки
- * @returns Канонический ключ: изменился любой факт — изменились условия прохода
- *
- * @remarks
- * Факты одного `FillId` меняться не должны, но локальной записи, с которой их
- * сверил бы matcher, у неразобранной сделки нет. Ответы, которые о ней
- * расходятся, — не два наблюдения одного и того же.
- */
-function fillFacts(fill: Fill, tradeStatus: string): string {
-  return canonicalKey([
-    String(fill.id),
-    tradeStatus,
-    assetIdToString(fill.tokenId),
-    fill.side,
-    fill.price.value().toString(),
-    fill.size.value().toString(),
-    fill.getNetCashFlow().amount.value().toString(),
-    fill.timestamp.toNumber().toString(),
-  ]);
 }
 
 /**
@@ -482,6 +480,7 @@ function orderFacts(order: AuthoritativeOrderState): string {
     order.size.value().toString(),
     order.filledSize.value().toString(),
     order.status,
+    order.createdAt.toISO(),
   ]);
 }
 
@@ -575,25 +574,44 @@ function concerns(candidates: readonly DiscrepancyCandidate[], assetKey: string)
 }
 
 /**
- * Локально учтённая нефинальная сделка, о которой площадка в этом проходе молчит.
+ * Сделка без ответа площадки, которая могла дать какую-то из разниц.
  *
  * @param input - Вход matcher-а
  * @param candidates - Необъяснённые расхождения прохода
  * @returns `FillId` первой по строке такой сделки либо `undefined`
+ */
+function unseenFill(input: AccountStateMatchInput, candidates: readonly DiscrepancyCandidate[]): string | undefined {
+  return unreportedFills(input)
+    .filter((fill) => concerns(candidates, assetIdToString(fill.tokenId)))
+    .map((fill) => String(fill.id))
+    .sort()[0];
+}
+
+/**
+ * Локально учтённые нефинальные сделки, о которых площадка в этом проходе молчит.
+ *
+ * @param input - Вход matcher-а
+ * @returns Такие сделки в порядке снимка
+ * @throws Не бросает
  *
  * @remarks
- * Чаще всего её рынок вне scope: `recentFills` ограничен рынками scope, а
- * деньги у аккаунта общие. Наш эффект уже в локальной величине, отражён ли он у
- * площадки — неизвестно, и принять её число значило бы стереть выручку, которая
- * ещё в пути. Финальную (`CONFIRMED`) площадка отразила — она не мешает.
+ * Чаще всего рынок такой сделки вне scope: `recentFills` ограничен рынками
+ * scope, а деньги у аккаунта общие. Наш эффект уже в локальной величине, отражён
+ * ли он у площадки — неизвестно, и принять её число значило бы стереть выручку,
+ * которая ещё в пути. Финальную (`CONFIRMED`) площадка отразила — её здесь нет.
  *
- * Не мешает и сделка, после которой количество её инструмента уже приняли у
+ * Нет здесь и сделки, после которой количество её инструмента уже приняли у
  * площадки: принимают его, только когда рядом нет сделок в пути, то есть судьба
  * её тогда была решена. Запись при этом может остаться `APPLIED` навсегда —
  * откат `FAILED` за такой границей не применяется, — и иначе она держала бы
  * деньги аккаунта вечно, стоило рынку выйти из scope.
+ *
+ * @example
+ * ```typescript
+ * unreportedFills(input).map(({ id }) => id); // → сделки, судьба которых не видна
+ * ```
  */
-function unseenFill(input: AccountStateMatchInput, candidates: readonly DiscrepancyCandidate[]): string | undefined {
+export function unreportedFills(input: AccountStateMatchInput): readonly Fill[] {
   const reported = new Set(input.venue.recentFills.map(({ fill }) => String(fill.id)));
   const { baseline } = input.local.portfolio;
   const replaced = (fill: Fill): boolean => {
@@ -601,10 +619,8 @@ function unseenFill(input: AccountStateMatchInput, candidates: readonly Discrepa
     return instrumentId !== undefined && fillPrecedesBaseline(baseline, instrumentId, fill.timestamp) === 'INSTRUMENT';
   };
   return input.local.fills
-    .filter(({ status, fill }) => status === 'APPLIED' && !reported.has(String(fill.id)) && concerns(candidates, assetIdToString(fill.tokenId)))
-    .filter(({ fill }) => !replaced(fill))
-    .map(({ fill }) => String(fill.id))
-    .sort()[0];
+    .filter(({ status, fill }) => status === 'APPLIED' && !reported.has(String(fill.id)) && !replaced(fill))
+    .map(({ fill }) => fill);
 }
 
 /** Порядок проверки: сделки и заявки — раньше выведенных из них резервов. */

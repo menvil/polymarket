@@ -5,7 +5,8 @@
  * @remarks
  * Класс факта граница НЕ меняет: подтверждённая площадкой сделка остаётся
  * подтверждённой. Меняется только вопрос «есть ли её эффект в локальной
- * величине» — и ответ даёт сама разница с площадкой, а не статус сделки.
+ * величине» — и ответа на него не даёт ни статус сделки, ни совпадение разницы с
+ * её эффектом: нужен факт, который от этой разницы не зависит.
  */
 import { describe, expect, it } from '@jest/globals';
 import type { Fill } from '@polymarket/fill';
@@ -20,8 +21,6 @@ import {
 } from '../src/index.js';
 import {
   DOWN,
-  MARKET_B,
-  OTHER,
   SCOPE,
   UP,
   fill,
@@ -106,11 +105,16 @@ describe('что объясняет сделка раньше границы', (
     expect(found.fill).toBeDefined();
   });
 
-  it('разница РОВНО равна её эффекту: в принятой величине её не было', () => {
+  it('разница РОВНО равна её эффекту — это совпадение чисел, а не доказательство', () => {
+    // Сделки в принятом не было — или была, а потом пришли 2 токена и ушла 1:
+    // площадка в обоих случаях показывает 12 и 99.
     const found = mismatches(world('99', '12'));
-    expect(ids(found.tokens?.explainedBy?.confirmed)).toEqual(['late']);
-    expect(ids(found.money?.explainedBy?.confirmed)).toEqual(['late']);
-    expect(found.tokens?.classification).toBe('CONFIRMED');
+    expect(found.tokens).toMatchObject({ classification: 'NEEDS_FRESH_PASS', provenance: 'UNKNOWN' });
+    expect(found.tokens?.explainedBy).toBeUndefined();
+    expect(found.money).toMatchObject({ classification: 'NEEDS_FRESH_PASS' });
+    expect(found.money?.explainedBy).toBeUndefined();
+    expect(found.fill).toMatchObject({ kind: 'DISCOVERED', classification: 'CONFIRMED', precedesBaseline: 'INSTRUMENT' });
+    expect(found.fill).not.toHaveProperty('baselineEffect');
   });
 
   it('любая другая разница ею не объяснена', () => {
@@ -127,74 +131,65 @@ describe('что объясняет сделка раньше границы', (
   });
 });
 
-describe('деньги и токены обязаны говорить о ней одно и то же', () => {
-  const late = buy('late', '2', 30);
+describe('количество актива принято: никакое совпадение сумм сделку не доказывает', () => {
   const local = snapshot({ portfolio: adoptedUp(holding('8'), '10') });
-  const world = (collateral: string, tokens: string, fills = [venueFill(late, 'CONFIRMED')]): AccountStateMatchInput =>
-    input(local, venue({ collateral, balances: [[UP, tokens], [DOWN, '0']], fills }));
-  const unexplained = { classification: 'NEEDS_FRESH_PASS' };
+  const one = buy('one', '1', 25);
+  const two = buy('two', '2', 20);
+  const back = fill({ id: 'back', side: 'SELL', size: '1', price: '0.5', at: OBSERVED_FROM + 40_000 });
+  const world = (collateral: string, tokens: string, fills: readonly Fill[]): AccountStateMatchInput =>
+    input(local, venue({ collateral, balances: [[UP, tokens], [DOWN, '0']], fills: fills.map((item) => venueFill(item, 'CONFIRMED')) }));
 
-  it('токены разошлись на неё, деньги нет — количество не объяснено, сделка остаётся расхождением', () => {
-    const found = mismatches(world('100', '12'));
-    expect(found.tokens).toMatchObject({ ...unexplained, provenance: 'UNKNOWN' });
-    expect(found.tokens?.explainedBy).toBeUndefined();
-    expect(found.money).toBeUndefined();
-    expect(found.fill).toMatchObject({ kind: 'DISCOVERED', classification: 'CONFIRMED', precedesBaseline: 'INSTRUMENT' });
+  it.each<[string, AccountStateMatchInput]>([
+    ['сошлись токены, деньги нет', world('100', '12', [two])],
+    ['сошлись деньги, токены нет', world('99', '10', [two])],
+    ['сошлась одна из двух', world('99', '12', [two, one])],
+    ['сошлись обе', world('98.5', '13', [two, one])],
+    ['сошлась и одна, и все три: пара гасит себя', world('99', '12', [two, one, back])],
+  ])('%s', (_, source) => {
+    const comparison = must(matchAccountState(source));
+    for (const item of comparison.mismatches) {
+      if (item.subject === 'FILL') expect(item).not.toHaveProperty('baselineEffect');
+      else expect(item).toMatchObject({ classification: 'NEEDS_FRESH_PASS' });
+    }
+    expect(comparison.matches).toBe(false);
   });
 
-  it('деньги разошлись на неё, токены нет — деньги не объяснены', () => {
-    const found = mismatches(world('99', '10'));
-    expect(found.money).toMatchObject(unexplained);
-    expect(found.tokens).toBeUndefined();
-  });
-
-  it('деньги разошлись на что-то другое — токены тоже не объяснены', () => {
-    const found = mismatches(world('150', '12'));
-    expect(found.money).toMatchObject(unexplained);
-    expect(found.tokens).toMatchObject(unexplained);
-  });
-
-  it('новая сделка рядом остаётся объяснением и без опровергнутой', () => {
+  it('обычная сделка рядом остаётся объяснением', () => {
     const next = buy('next', '4', 90);
-    // Деньги: только next (−2). Токены: next и ещё 2 неизвестно откуда — не late.
-    const found = mismatches(world('98', '16', [venueFill(late, 'CONFIRMED'), venueFill(next, 'CONFIRMED')]));
+    // Деньги: только next (−2). Токены: next и ещё 2 неизвестно откуда — не two.
+    const found = mismatches(world('98', '16', [two, next]));
     expect(ids(found.money?.explainedBy?.confirmed)).toEqual(['next']);
-    expect(found.tokens).toMatchObject(unexplained);
+    expect(found.tokens).toMatchObject({ classification: 'NEEDS_FRESH_PASS' });
   });
 
-  it('опровержение одной тянет за собой ту, что объясняла деньги вместе с ней', () => {
-    const down = fill({ id: 'z', asset: DOWN, size: '4', price: '0.5', at: OBSERVED_FROM });
-    const both = snapshot({
-      portfolio: must(adoptedUp(holding('8'), '10').adoptInstrumentQuantity({ asset: DOWN, quantity: qty('0'), observedAt: at(60), positionId: asPositionId('d')! })),
-    });
-    // −3 = late (−1) и z (−2), но токенов z нет: сумма перестаёт что-либо доказывать.
-    const source = input(both, venue({ collateral: '97', balances: [[UP, '12'], [DOWN, '0']], fills: [venueFill(late, 'CONFIRMED'), venueFill(down, 'CONFIRMED')] }));
-    const found = mismatches(source);
-    expect(found.money).toMatchObject(unexplained);
-    expect(found.tokens).toMatchObject(unexplained);
-  });
-
-  it('опровергнутая на прошлом шаге не возвращается: сравнение заканчивается', () => {
-    const down = fill({ id: 'z', asset: DOWN, size: '4', price: '0.5', at: OBSERVED_FROM });
-    const both = snapshot({
-      portfolio: must(adoptedUp(holding('8'), '10').adoptInstrumentQuantity({ asset: DOWN, quantity: qty('0'), observedAt: at(60), positionId: asPositionId('d')! })),
-    });
-    // Шаг 1: токены говорят о late, деньги нет. Шаг 2: без неё деньги говорят о z, токены нет.
-    const source = input(both, venue({ collateral: '98', balances: [[UP, '12'], [DOWN, '0']], fills: [venueFill(late, 'CONFIRMED'), venueFill(down, 'CONFIRMED')] }));
-    const found = mismatches(source);
-    expect(found.money).toMatchObject(unexplained);
-    expect(found.tokens).toMatchObject(unexplained);
-  });
-
-  it('актив сделки вне scope: его количество не запрошено, судить не о чем — деньги объяснены ею', () => {
-    const source = input(local, venue({ collateral: '99', balances: [[DOWN, '0']], fills: [venueFill(late, 'CONFIRMED')] }), {
+  it('актив сделки вне scope: количество его принято раньше, и одни деньги о ней тоже не говорят', () => {
+    const source = input(local, venue({ collateral: '99', balances: [[DOWN, '0']], fills: [venueFill(two, 'CONFIRMED')] }), {
       scope: { marketIds: SCOPE.marketIds, assets: [DOWN] },
     });
-    expect(ids(mismatches(source).money?.explainedBy?.confirmed)).toEqual(['late']);
+    expect(mismatches(source).money).toMatchObject({ classification: 'NEEDS_FRESH_PASS' });
+    expect(mismatches(source).money?.explainedBy).toBeUndefined();
   });
 });
 
-describe('приняты только деньги', () => {
+describe('приняты только деньги: количество актива — всё ещё сумма известных операций', () => {
+  it('токены и деньги разошлись ровно на сделку: её не было ни там, ни там', () => {
+    const early = buy('early', '2', 30);
+    const local = snapshot({ portfolio: adoptedMoney(holding('8'), '200') });
+    const found = mismatches(input(local, venue({ collateral: '199', balances: [[UP, '10'], [DOWN, '0']], fills: [venueFill(early, 'CONFIRMED')] })));
+    expect(found.fill).toMatchObject({ precedesBaseline: 'COLLATERAL', baselineEffect: 'MISSING' });
+    expect(ids(found.tokens?.explainedBy?.confirmed)).toEqual(['early']);
+    expect(ids(found.money?.explainedBy?.confirmed)).toEqual(['early']);
+  });
+
+  it('актив сделки вне scope: количество не запрошено, деньги разошлись ровно на неё — объяснены ею', () => {
+    const early = buy('early', '2', 30);
+    const local = snapshot({ portfolio: adoptedMoney(holding('8'), '200') });
+    const source = input(local, venue({ collateral: '199', balances: [[DOWN, '0']], fills: [venueFill(early, 'CONFIRMED')] }), {
+      scope: { marketIds: SCOPE.marketIds, assets: [DOWN] },
+    });
+    expect(ids(mismatches(source).money?.explainedBy?.confirmed)).toEqual(['early']);
+  });
+
   it('токены сделки пришли, деньги молчат — не противоречие: они уже внутри принятого', () => {
     const early = buy('early', '2', 30);
     const local = snapshot({ portfolio: adoptedMoney(holding('8'), '200') });
@@ -235,160 +230,59 @@ describe('приняты только деньги', () => {
   });
 });
 
-describe('ранних сделок несколько: судьба каждой — своя', () => {
-  const local = snapshot({ portfolio: adoptedUp(holding('8'), '10') });
+describe('приняты только деньги, а сделок несколько: сделки актива проверяются вместе', () => {
+  const local = snapshot({ portfolio: adoptedMoney(holding('8'), '200') });
   const two = buy('two', '2', 20);
   const three = buy('three', '3', 30);
+  const down = (id: string, size: string): Fill => fill({ id, asset: DOWN, size, price: '0.5', at: OBSERVED_FROM });
   const effects = (source: AccountStateMatchInput): Record<string, string | undefined> =>
     Object.fromEntries(
       must(matchAccountState(source)).mismatches.flatMap((item) => (item.subject === 'FILL' ? [[String(item.fillId), item.baselineEffect]] : [])),
     );
-  const world = (collateral: string, tokens: string, fills: readonly Fill[], down = '0'): AccountStateMatchInput =>
-    input(local, venue({ collateral, balances: [[UP, tokens], [DOWN, down]], fills: fills.map((item) => venueFill(item, 'CONFIRMED')) }));
+  const world = (collateral: string, tokens: string, fills: readonly Fill[], downs = '0'): AccountStateMatchInput =>
+    input(local, venue({ collateral, balances: [[UP, tokens], [DOWN, downs]], fills: fills.map((item) => venueFill(item, 'CONFIRMED')) }));
 
-  it('одна уже внутри принятой величины, другая — нет: доказана только пропущенная', () => {
-    const source = world('98.5', '13', [two, three]);
-    expect(effects(source)).toEqual({ two: undefined, three: 'MISSING' });
-    const found = mismatches(source);
-    expect(ids(found.tokens?.explainedBy?.confirmed)).toEqual(['three']);
-    expect(ids(found.money?.explainedBy?.confirmed)).toEqual(['three']);
+  it('количество сошлось на всех — доказаны все, даже если пара гасит сама себя', () => {
+    const pair = [buy('one', '1', 25), fill({ id: 'back', side: 'SELL', size: '1', price: '0.5', at: OBSERVED_FROM + 40_000 })];
+    expect(effects(world('199', '10', [two, ...pair]))).toEqual({ two: 'MISSING', one: 'MISSING', back: 'MISSING' });
   });
 
-  it('пропущены обе', () => {
-    expect(effects(world('97.5', '15', [two, three]))).toEqual({ two: 'MISSING', three: 'MISSING' });
+  it('количество сошлось лишь на одной из них — это случайность: не доказана ни одна', () => {
+    expect(effects(world('199', '10', [two, three]))).toEqual({ two: undefined, three: undefined });
+    expect(effects(world('199', '10', [two, buy('twin', '2', 30)]))).toEqual({ two: undefined, twin: undefined });
   });
 
-  it('две одинаковые, пропущена одна: которая — неизвестно, не доказана ни одна', () => {
-    const source = world('99', '12', [two, buy('twin', '2', 40)]);
-    expect(effects(source)).toEqual({ two: undefined, twin: undefined });
-    expect(mismatches(source).tokens?.explainedBy).toBeUndefined();
-  });
-
-  describe('покупка и продажа, которые гасят друг друга', () => {
-    const one = buy('one', '1', 25);
-    const back = fill({ id: 'back', side: 'SELL', size: '1', price: '0.5', at: OBSERVED_FROM + 40_000 });
-
-    it('доказана только сделка, без которой не сходится: пара могла быть уже учтена', () => {
-      expect(effects(world('99', '12', [two, one, back]))).toEqual({ two: 'MISSING', one: undefined, back: undefined });
-    });
-
-    it('другого объяснения нет — доказаны обе, хоть стороны и разные', () => {
-      expect(effects(world('99', '12', [three, back]))).toEqual({ three: 'MISSING', back: 'MISSING' });
-    });
-
-    it('одна покупка неотличима от двух других — не доказана ни одна', () => {
-      const again = buy('again', '1', 35);
-      expect(effects(world('99', '12', [two, one, again]))).toEqual({ two: undefined, one: undefined, again: undefined });
-      // Другая цена пары — другие деньги: неоднозначности нет.
-      const dear = fill({ id: 'again', size: '1', price: '0.6', at: OBSERVED_FROM + 35_000 });
-      expect(effects(world('99', '12', [two, one, dear]))).toEqual({ two: 'MISSING', one: undefined, again: undefined });
-    });
-
-    it('те же деньги за другое количество — не то же объяснение', () => {
-      const cheap = fill({ id: 'cheap', size: '4', price: '0.25', at: OBSERVED_FROM + 35_000 });
-      expect(effects(world('99', '12', [two, cheap]))).toEqual({ two: 'MISSING', cheap: undefined });
-    });
-
-    it('актив вне scope: количество не запрошено, и другой набор с теми же деньгами — тоже объяснение', () => {
-      const outside = (id: string, size: string, price: string) =>
-        fill({ id, asset: OTHER, market: MARKET_B, size, price, at: OBSERVED_FROM + 25_000 });
-      const source = input(
-        snapshot({ portfolio: must(holding('10').adoptInstrumentQuantity({ asset: OTHER, quantity: qty('0'), observedAt: at(60), positionId: asPositionId('o')! })) }),
-        venue({
-          collateral: '98',
-          balances: [[UP, '10'], [DOWN, '0']],
-          fills: [outside('single', '4', '0.5'), outside('half', '2', '0.5'), outside('rest', '4', '0.25')].map((item) => venueFill(item, 'CONFIRMED')),
-        }),
-        // Сделки рынка запрошены, а баланс его актива — нет.
-        { scope: { ...SCOPE, marketIds: [...SCOPE.marketIds, MARKET_B] } },
-      );
-      expect(effects(source)).toEqual({ single: undefined, half: undefined, rest: undefined });
-    });
-
-    it('предел — на один актив: много сделок по разным активам друг другу не мешают', () => {
-      const up = Array.from({ length: 7 }, (_unused, index) => buy(`u${index}`, String(2 ** index), 25));
-      const down = Array.from({ length: 7 }, (_unused, index) =>
-        fill({ id: `d${index}`, asset: DOWN, size: String(2 ** index), price: '0.5', at: OBSERVED_FROM + 25_000 }));
-      const local = must(
-        adoptedUp(holding('8', '1000'), '10').adoptInstrumentQuantity({ asset: DOWN, quantity: qty('0'), observedAt: at(60), positionId: asPositionId('d')! }),
-      );
-      // По 127 токенов каждого актива за 0.5.
-      const source = input(
-        snapshot({ portfolio: local }),
-        venue({ collateral: '873', balances: [[UP, '137'], [DOWN, '127']], fills: [...up, ...down].map((item) => venueFill(item, 'CONFIRMED')) }),
-      );
-      expect(new Set(Object.values(effects(source)))).toEqual(new Set(['MISSING']));
-    });
-
-    it('слишком много разных сумм — неоднозначность не исключена, ничего не доказано', () => {
-      const many = Array.from({ length: 13 }, (_unused, index) => buy(`m${index}`, String(2 ** index), 25));
-      // 2 ** 13 − 1 токенов по 0.5: сходится ровно на всех.
-      const source = input(
-        snapshot({ portfolio: adoptedUp(holding('8', '10000'), '10') }),
-        venue({ collateral: '5904.5', balances: [[UP, '8201'], [DOWN, '0']], fills: many.map((item) => venueFill(item, 'CONFIRMED')) }),
-      );
-      expect(new Set(Object.values(effects(source)))).toEqual(new Set([undefined]));
-    });
-
-    it('количество не принималось: токены всех сделок в портфель не попадали', () => {
-      const source = input(
-        snapshot({ portfolio: adoptedMoney(holding('8'), '200') }),
-        venue({ collateral: '199', balances: [[UP, '10'], [DOWN, '0']], fills: [two, one, back].map((item) => venueFill(item, 'CONFIRMED')) }),
-      );
-      expect(effects(source)).toEqual({ two: 'MISSING', one: 'MISSING', back: 'MISSING' });
-    });
-  });
-
-  it('приняты только деньги, подходят две одинаковые сделки — не доказана ни одна', () => {
-    const twins = [buy('left', '2', 25), buy('right', '2', 30)];
-    const source = input(
-      snapshot({ portfolio: adoptedMoney(holding('8'), '200') }),
-      venue({ collateral: '199', balances: [[UP, '10'], [DOWN, '0']], fills: twins.map((item) => venueFill(item, 'CONFIRMED')) }),
-    );
-    expect(effects(source)).toEqual({ left: undefined, right: undefined });
-  });
-
-  it('приняты только деньги: купленное и проданное раньше не мешает новой сделке', () => {
+  it('купленное и проданное раньше не мешает новой сделке', () => {
     const roundTrip = [buy('b', '10', 10), fill({ id: 's', side: 'SELL', size: '10', price: '0.5', at: OBSERVED_FROM + 20_000 })];
-    const next = buy('next', '2', 90);
-    const source = input(
-      snapshot({ portfolio: adoptedMoney(holding('8'), '200') }),
-      venue({ collateral: '199', balances: [[UP, '10'], [DOWN, '0']], fills: [...roundTrip, next].map((item) => venueFill(item, 'CONFIRMED')) }),
-    );
+    const source = world('199', '10', [...roundTrip, buy('next', '2', 90)]);
     expect(effects(source)).toEqual({ b: undefined, s: undefined, next: undefined });
     expect(ids(mismatches(source).tokens?.explainedBy?.confirmed)).toEqual(['next']);
     expect(ids(mismatches(source).money?.explainedBy?.confirmed)).toEqual(['next']);
   });
 
-  describe('разные активы', () => {
-    const down = (id: string, size: string): Fill => fill({ id, asset: DOWN, size, price: '0.5', at: OBSERVED_FROM });
-    const moneyOnly = snapshot({ portfolio: adoptedMoney(holding('8'), '200') });
-
-    it('разницу одного сделки объясняют, другого — нет: первый от второго не зависит', () => {
-      const fills = [two, three, down('z', '4')].map((item) => venueFill(item, 'CONFIRMED'));
-      const source = input(moneyOnly, venue({ collateral: '200', balances: [[UP, '13'], [DOWN, '1']], fills }));
-      expect(effects(source)).toEqual({ two: 'MONEY_ABSORBED', three: 'MONEY_ABSORBED', z: undefined });
+  it('разницу одного актива сделки объясняют, другого — нет: первый от второго не зависит', () => {
+    expect(effects(world('200', '13', [two, three, down('z', '4')], '1'))).toEqual({
+      two: 'MONEY_ABSORBED',
+      three: 'MONEY_ABSORBED',
+      z: undefined,
     });
+  });
 
-    it('пропущены сделки двух активов: деньги сходятся только на обеих сразу', () => {
-      const target = must(
-        adoptedUp(holding('8'), '10').adoptInstrumentQuantity({ asset: DOWN, quantity: qty('0'), observedAt: at(60), positionId: asPositionId('d')! }),
-      );
-      const fills = [two, down('z', '4')].map((item) => venueFill(item, 'CONFIRMED'));
-      const source = input(snapshot({ portfolio: target }), venue({ collateral: '97', balances: [[UP, '12'], [DOWN, '4']], fills }));
-      expect(effects(source)).toEqual({ two: 'MISSING', z: 'MISSING' });
-    });
+  it('пропущены сделки двух активов: деньги сходятся, когда разобраны оба', () => {
+    expect(effects(world('197', '10', [two, down('z', '4')], '4'))).toEqual({ two: 'MISSING', z: 'MISSING' });
+  });
 
-    it('сначала — гипотеза, которая сводит и деньги: порядок активов ответа не меняет', () => {
-      // DOWN принят по количеству, UP — нет. −1 в деньгах — это z; two уже внутри принятых денег.
-      const target = must(
-        adoptedMoney(holding('8'), '200').adoptInstrumentQuantity({ asset: DOWN, quantity: qty('0'), observedAt: at(60), positionId: asPositionId('d')! }),
-      );
-      const fills = [three, down('z', '2')].map((item) => venueFill(item, 'CONFIRMED'));
-      const source = input(snapshot({ portfolio: target }), venue({ collateral: '199', balances: [[UP, '11'], [DOWN, '2']], fills }));
-      expect(effects(source)).toEqual({ three: 'MONEY_ABSORBED', z: 'MISSING' });
-      expect(ids(mismatches(source).money?.explainedBy?.confirmed)).toEqual(['z']);
-    });
+  it('сначала — актив, сделки которого сводят и деньги: порядок активов ответа не меняет', () => {
+    // −1 в деньгах — это z; деньги three уже внутри принятых.
+    const source = world('199', '11', [three, down('z', '2')], '2');
+    expect(effects(source)).toEqual({ three: 'MONEY_ABSORBED', z: 'MISSING' });
+    expect(ids(mismatches(source).money?.explainedBy?.confirmed)).toEqual(['z']);
+  });
+
+  it('деньги разошлись ещё и на своё: сделку доказывают токены, а деньги остаются необъяснёнными', () => {
+    const source = world('250', '10', [two]);
+    expect(effects(source)).toEqual({ two: 'MISSING' });
+    expect(mismatches(source).money).toMatchObject({ classification: 'NEEDS_FRESH_PASS' });
   });
 });
 

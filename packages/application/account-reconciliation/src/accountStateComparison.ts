@@ -327,7 +327,8 @@ export interface FillMismatch {
    * @remarks
    * Факт подтверждён, но его эффект может быть уже внутри величины, которую
    * сверка приняла у площадки. Применить или откатить его план вправе, только
-   * если matcher доказал обратное — см. `baselineEffect`.
+   * если matcher доказал обратное — см. `baselineEffect`. Совпадение разницы с
+   * его эффектом доказательством не является.
    */
   readonly precedesBaseline?: 'INSTRUMENT' | 'COLLATERAL';
   /**
