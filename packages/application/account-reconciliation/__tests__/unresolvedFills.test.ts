@@ -53,6 +53,17 @@ describe('вывод: разобрана ли сделка', () => {
     expect(settled(local, status)).toBe(expected);
   });
 
+  it.each<[string, AccountFillRecord | undefined, TradeStatus, boolean, boolean]>([
+    ['подтверждена у нас, площадка молчит с тех пор, как была MATCHED', record(item, 'CONFIRMED'), 'MATCHED', false, true],
+    ['откачена у нас, площадка молчит с тех пор, как была MINED', record(item, 'REVERTED'), 'MINED', false, true],
+    ['…но если площадка говорит это СЕЙЧАС — противоречие', record(item, 'CONFIRMED'), 'MATCHED', true, false],
+    ['финальный статус не стареет', record(item, 'REVERTED'), 'CONFIRMED', false, false],
+    ['записи у нас так и нет', undefined, 'MATCHED', false, false],
+    ['запись есть, но о другом факте', record(fill({ id: 'a', size: '3' }), 'CONFIRMED'), 'MATCHED', false, false],
+  ])('запомненный статус: %s', (_, local, status, reportedNow, expected) => {
+    expect(unsettledFills([known(item, status, reportedNow)], () => local).length === 0).toBe(expected);
+  });
+
   it('порядок — по времени, затем по идентификатору; список чужой правки не допускает', () => {
     const items = [fill({ id: 'c', at: 2_000 }), fill({ id: 'b', at: 1_000 }), fill({ id: 'a', at: 2_000 })].map((value) => known(value));
     const listed = unsettledFills(items, nothing);

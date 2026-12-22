@@ -506,6 +506,21 @@ describe('7. жизнь после коррекции', () => {
     expect(pass.value.unresolvedFills?.map(({ fill: { id } }) => String(id))).toEqual(['late']);
   });
 
+  it('сделка в полёте, которую потом подтвердил живой поток, из списка уходит, хотя площадка больше о ней не сказала', async () => {
+    const flying = trade('flying', 'BUY', '2', '0.5', 3 * MINUTE);
+    world(ups('10', '100', { fills: [venueFill(flying, 'MATCHED')] }));
+    wait(2 * MINUTE);
+    await reconcile();
+    expect(unresolved()).toEqual(['flying']);
+
+    expect((await applyLive(flying, afterFill(account().portfolio, flying))).ok).toBe(true);
+    await runtime.bus.publish({ type: 'TRADING_ACCOUNT_FILL_CONFIRMED', payload: { fill: flying }, metadata: runtime.metadata.nextRoot() });
+    world(ups('12', '99'));
+    await reconcile();
+    expect(health().status).toBe('READY');
+    expect(health()).not.toHaveProperty('unresolvedFills');
+  });
+
   it('неразобранная сделка одного аккаунта другому не видна', async () => {
     const other = walletAccount('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd');
     await runtime.initializeAccount(other, portfolio({ accountId: other, available: '100' }));

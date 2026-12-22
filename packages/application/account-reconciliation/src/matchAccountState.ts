@@ -760,7 +760,7 @@ interface EarlyFills {
   readonly moneyAbsorbed: ReadonlySet<string>;
 }
 
-/** Исполнение раньше границы денег: токены в портфель не попадали, судьба денег неизвестна. */
+/** Исполнение раньше границы денег: количество его актива не принимали, судьба денег неизвестна. */
 interface EarlyCandidate {
   readonly key: string;
   readonly assetKey: string;
