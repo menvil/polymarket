@@ -7,7 +7,7 @@
  * не по строке.
  */
 import { describe, expect, it } from '@jest/globals';
-import { findFillFactDifference, sameFillFact } from '../../src/factIdentity';
+import { fillFactKey, findFillFactDifference, sameFillFact } from '../../src/factIdentity';
 import {
   DOWN_TOKEN,
   OTHER_VENUE,
@@ -23,6 +23,7 @@ describe('§46. неизменяемый факт исполнения', () => {
     expect(a).not.toBe(b);
     expect(sameFillFact(a, b)).toBe(true);
     expect(findFillFactDifference(a, b)).toBeUndefined();
+    expect(fillFactKey(a)).toBe(fillFactKey(b));
   });
 
   it('каждое поле факта участвует в сравнении', () => {
@@ -44,6 +45,7 @@ describe('§46. неизменяемый факт исполнения', () => {
     for (const [field, other] of cases) {
       expect(findFillFactDifference(base, other)?.field).toBe(field);
       expect(sameFillFact(base, other)).toBe(false);
+      expect(fillFactKey(other)).not.toBe(fillFactKey(base));
     }
   });
 
@@ -51,6 +53,19 @@ describe('§46. неизменяемый факт исполнения', () => {
     const base = makeFill({ accountId: walletAccount() });
     const otherSettlement = makeFill({ settlementAssetId: DOWN_TOKEN });
     expect(findFillFactDifference(base, otherSettlement)?.field).toBe('settlementAssetId');
+    expect(fillFactKey(otherSettlement)).not.toBe(fillFactKey(makeFill({})));
+  });
+
+  it('ключ не зависит от записи числа и различает соседние миллисекунды', () => {
+    const base = makeFill({ price: 0.5, timestampMs: 1_700_000_000_000 });
+    expect(fillFactKey(makeFill({ price: Number('0.500'), timestampMs: 1_700_000_000_000 }))).toBe(fillFactKey(base));
+    expect(fillFactKey(makeFill({ price: 0.5, timestampMs: 1_700_000_000_001 }))).not.toBe(fillFactKey(base));
+  });
+
+  it('части ключа не склеиваются: граница между ними однозначна', () => {
+    const left = makeFill({ accountId: walletAccount(), id: 'a', orderId: 'bc' });
+    const right = makeFill({ accountId: walletAccount(), id: 'ab', orderId: 'c' });
+    expect(fillFactKey(left)).not.toBe(fillFactKey(right));
   });
 
   it('одинаковая величина комиссии в разных активах фактом не совпадает', () => {
@@ -74,5 +89,6 @@ describe('§46. неизменяемый факт исполнения', () => {
     expect(usdcFee.fee.asset).not.toEqual(outcomeTokenFee.fee.asset);
     expect(findFillFactDifference(usdcFee, outcomeTokenFee)?.field).toBe('fee');
     expect(sameFillFact(usdcFee, outcomeTokenFee)).toBe(false);
+    expect(fillFactKey(usdcFee)).not.toBe(fillFactKey(outcomeTokenFee));
   });
 });

@@ -36,7 +36,7 @@ export type { TradeStatusObservation } from './tradeStatus.js';
  * площадкой, приватное состояние и восстановление после разрыва задают один и
  * тот же вопрос; ответ должен быть один.
  */
-export { findFillFactDifference, sameFillFact } from './factIdentity.js';
+export { fillFactKey, findFillFactDifference, sameFillFact } from './factIdentity.js';
 export type { FillFactDifference, FillFactField } from './factIdentity.js';
 export { FillMapper } from './mappers/FillMapper.js';
 export type { PolymarketTradeEventMappingOptions } from './mappers/FillMapper.js';
