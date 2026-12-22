@@ -1,0 +1,27 @@
+packages/domain/entities/fill/__tests__/unit/fillFactIdentity.test.ts
+  s_d536f80e790aa1::t_169d709bca98df 59-62
+  s_d536f80e790aa1::t_f6d4806114e36e 10,26,48,56,63-68,92
+packages/domain/entities/fill/src/index.ts
+  s_d536f80e790aa1::t_f6d4806114e36e 39
+packages/domain/entities/fill/src/factIdentity.ts
+  s_d536f80e790aa1::t_f6d4806114e36e 64-106,109-120,129,143-147,152-177
+  s_d536f80e790aa1::t_169d709bca98df 107-108
+packages/domain/entities/fill/docs/fill.md
+  s_d536f80e790aa1::t_1c2d59b1f7d7e6 181-199
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "f83ada76f543ef1bd71cdb8be7d4cd808d8e6d4b",
+  "prompts": {},
+  "sessions": {
+    "s_d536f80e790aa1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "464e83cb-3163-4f6c-80e2-ecc688b86432",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Ivan Moroz <menvil.menvil@gmail.com>"
+    }
+  }
+}
