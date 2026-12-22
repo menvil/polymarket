@@ -26,7 +26,10 @@ health.
 - matcher, план и бухгалтерия `Portfolio` не переписаны — проход их только
   вызывает;
 - `AccountHotState` напрямую не мутируется — только событием через проектор;
-- планировщика, таймеров и vendor-типов в application/domain нет.
+- планировщика, таймеров и vendor-типов в application/domain нет;
+- подтверждение устойчивых расхождений — тот же проход и тот же координатор:
+  свидетельства копит `AccountReconciler` между независимыми запросами
+  (`account-persistent-discrepancies.md`).
 
 ### Успешный план — не восстановленный аккаунт
 
@@ -83,10 +86,12 @@ sequenceDiagram
     participant P as AccountStateProjector
     C->>R: reconcile(venue, account, scope)
     R->>V: captureAccountSnapshot (до первого await)
+    Note over R: забрать свидетельства аккаунта
     R->>S: getAccountState(scope)
     Note over R: matchAccountState → ordersToLookUp
     R->>S: getOrderState(o) — только ordersToLookUp
-    Note over R: planAccountCorrection(resolvedOrders, collateralDecimals)
+    Note over R: observeDiscrepancies → accumulateEvidence
+    Note over R: planAccountCorrection(resolvedOrders, collateralDecimals, persistence)
     alt CORRECTION
         R->>B: publishConfirmed(TRADING_ACCOUNT_RECONCILED)
         B->>P: critical: reconcileAccount (CAS + один commit)
@@ -101,7 +106,9 @@ sequenceDiagram
 1. `getAccount`. Аккаунта нет — `ACCOUNT_NOT_INITIALIZED`, к площадке не
    ходим.
 2. `captureAccountSnapshot` — версия, портфель, заявки и исполнения одним
-   синхронным участком до первого `await`.
+   синхронным участком до первого `await`. Там же проход забирает накопленные
+   свидетельства аккаунта: вернутся они только при `DEFERRED` на актуальной
+   версии.
 3. `getAccountState(scope)` — scope из запроса, заморожен на проход
    (координатор копирует его ещё при постановке запроса в очередь).
 4. `matchAccountState` → `ordersToLookUp`. Отказ matcher-а —
@@ -110,8 +117,11 @@ sequenceDiagram
    нести тот же `OrderId` (`ORDER_ID_MISMATCH`). `undefined` оставляет заявку
    неразрешённой — никакой автоматической отмены. Отказ запроса — отказ
    прохода. Ответы идут только в `resolvedOrders` плана, не в `openOrders`.
-6. `planAccountCorrection({ local, venue, scope, resolvedOrders,
-   collateralDecimals })` — `collateralDecimals` приходит из зависимостей.
+6. Свидетельства обновляются этим проходом: `observeDiscrepancies` по
+   сравнению с учётом ответов `getOrderState`, затем `accumulateEvidence` с
+   моментами начала и конца чтения. Потом `planAccountCorrection({ local,
+   venue, scope, resolvedOrders, collateralDecimals, persistence })` —
+   `collateralDecimals`, политика и часы приходят из зависимостей.
 7. Исход:
    - `CORRECTION` → `publishConfirmed()` → исход проектора; `accountVersion`
      — версия, которую он записал;
@@ -168,8 +178,9 @@ reconciler бросил
   тоже несёт `appliedCorrections` (всегда, пусть пустой): коррекция могла
   быть записана до того, как проверочный проход не прочитал площадку.
 - Один координатор на аккаунт — гарантия composition root.
-- Повтор того же неподтверждённого расхождения его не подтверждает:
-  multi-pass confirmation — следующий этап.
+- Координатор устойчивую разницу не подтверждает и сам не повторяет: её
+  подтверждают независимые запросы, между которыми прошёл интервал политики.
+  Проверочный проход и повтор после конфликта версий — другие механизмы.
 
 ## Health
 
@@ -207,6 +218,7 @@ const reconciler = AccountReconciler.create({
   accountState: projector.state(), // только чтение
   corrections: projector,          // AccountCorrectionResultView
   metadata,                        // MessageMetadataGenerator рантайма
+  clock,                           // интервал между наблюдениями и момент границы
   collateralDecimals: 6,           // pUSD: on-chain decimals() = 6
 });
 // ОДИН координатор на аккаунт.
@@ -242,8 +254,12 @@ matcher, план; fake только площадка и часы.
                                резерв → проверка → READY (3 прохода)
 снимок → живая мутация       → устаревшая коррекция отвергнута CAS → свежий
                                снимок → согласованный исход
-устойчивое расхождение       → DEFERRED, без мутации, без READY, без повторов
+необъяснённое расхождение    → DEFERRED, без мутации, без READY, без повторов
 ```
+
+`__tests__/persistentReconciliation.test.ts` — устойчивое расхождение: два
+независимых прохода → одна коррекция → проверка → `READY`; что сбрасывает
+последовательность; живые сделки после коррекции.
 
 `__tests__/readiness.test.ts` — готовность по health:
 
@@ -256,8 +272,9 @@ verified v1, мутация → v2    → не READY по v1, свежий пр�
 
 ## Ограничения
 
-- Устойчивое неподтверждённое расхождение остаётся `DEFERRED` до
-  multi-pass confirmation.
+- Устойчивое расхождение остаётся `DEFERRED`, пока не набрано независимых
+  наблюдений или рядом есть другая неразрешённая причина
+  (`account-persistent-discrepancies.md`, «Ограничения»).
 - ACC-05 (старый `OPEN` после `CANCELED`) — на этапе подключения источника
   приватных событий.
 - Runtime сверку ещё не подключает (STARTUP / PERIODIC / RECONNECT).
