@@ -902,8 +902,9 @@ function proveEarly(
  * Сколько разных сумм ранних сделок просматривается в поисках другого объяснения.
  *
  * @remarks
- * Одинаковые суммы сливаются, поэтому предел достижим только на десятке и более
- * неразобранных ранних сделок разного размера. Тогда ничего не доказано:
+ * Одинаковые суммы сливаются, а активы разбираются по одному, поэтому предел
+ * достижим только на десятке и более неразобранных ранних сделок ОДНОГО актива,
+ * и все разного размера. Тогда ничего не доказано:
  * неоднозначность не исключена, а разницу примут повторные проходы.
  */
 const MAX_EARLY_SUMS = 4096;
@@ -928,8 +929,9 @@ const MAX_EARLY_SUMS = 4096;
  * ```
  *
  * Перебор здесь только ОПРОВЕРГАЕТ: гипотез он не добавляет, и случайное
- * совпадение доказательством не становится. Наборы сравниваются сразу по
- * деньгам и по количеству каждого актива scope.
+ * совпадение доказательством не становится. Деньги у сделок общие, а количество
+ * каждого актива scope обязано сойтись отдельно, поэтому активы разбираются по
+ * очереди: число сумм не растёт с числом активов.
  *
  * Сделки с границей `COLLATERAL` не перебираются: количество их актива не
  * принималось, и токены в портфель заведомо не попадали.
@@ -942,36 +944,41 @@ function hasOtherExplanation(
   const claimed = new Set(group.map(({ key }) => key));
   const pool = open.filter(({ boundary }) => boundary === 'INSTRUMENT');
   if (!pool.some(({ key }) => claimed.has(key))) return false;
-  const assets = [...new Set(pool.map(({ assetKey }) => assetKey))].filter((assetKey) => ctx.scopeAssets.has(assetKey));
 
-  // Сумма — отличие набора от гипотезы: деньги и количества активов. Другое
-  // объяснение — нулевое отличие при пропущенной сделке гипотезы.
-  let sums: readonly EarlySum[] = [{ omitsClaimed: false, values: [] }];
-  for (const { key, assetKey, fact } of pool) {
-    const tokens = fact.getSignedQuantity().amount.value();
-    const effect = [fact.getNetCashFlow().amount.value(), ...assets.map((asset) => (asset === assetKey ? tokens : tokens.minus(tokens)))];
-    const isClaimed = claimed.has(key);
-    const next = new Map<string, EarlySum>();
-    for (const { omitsClaimed, values } of sums) {
-      const base = values.length === 0 ? effect.map((value) => value.minus(value)) : values;
-      const changed: EarlySum = {
-        omitsClaimed: omitsClaimed || isClaimed,
-        values: base.map((value, index) => (isClaimed ? value.minus(effect[index] ?? 0) : value.plus(effect[index] ?? 0))),
-      };
-      for (const sum of [{ omitsClaimed, values: base }, changed]) next.set(`${String(sum.omitsClaimed)}|${sum.values.join('|')}`, sum);
+  // Каждая сумма — отличие набора от гипотезы. Другое объяснение — нулевое
+  // отличие при пропущенной сделке гипотезы.
+  const zero = Quantity.ZERO.value();
+  let sums: readonly EarlySum[] = [{ omitsClaimed: false, money: zero, tokens: zero }];
+  for (const asset of new Set(pool.map(({ assetKey }) => assetKey))) {
+    const scoped = ctx.scopeAssets.has(asset);
+    for (const { key, fact } of pool.filter(({ assetKey }) => assetKey === asset)) {
+      const isClaimed = claimed.has(key);
+      const money = fact.getNetCashFlow().amount.value();
+      const tokens = scoped ? fact.getSignedQuantity().amount.value() : zero;
+      const next = new Map<string, EarlySum>();
+      for (const sum of sums) {
+        const changed: EarlySum = isClaimed
+          ? { omitsClaimed: true, money: sum.money.minus(money), tokens: sum.tokens.minus(tokens) }
+          : { ...sum, money: sum.money.plus(money), tokens: sum.tokens.plus(tokens) };
+        for (const item of [sum, changed]) next.set(`${String(item.omitsClaimed)}|${item.money.toString()}|${item.tokens.toString()}`, item);
+      }
+      if (next.size > MAX_EARLY_SUMS) return true;
+      sums = [...next.values()];
     }
-    if (next.size > MAX_EARLY_SUMS) return true;
-    sums = [...next.values()];
+    // Сделки других активов это количество уже не изменят: не сошлось — отброшено.
+    sums = sums.filter(({ tokens }) => tokens.isZero());
   }
-  return sums.some(({ omitsClaimed, values }) => omitsClaimed && values.every((value) => value.isZero()));
+  return sums.some(({ omitsClaimed, money }) => omitsClaimed && money.isZero());
 }
 
 /** Отличие набора ранних сделок от гипотезы. */
 interface EarlySum {
   /** В наборе нет хотя бы одной сделки гипотезы */
   readonly omitsClaimed: boolean;
-  /** Отличие денег, затем количеств активов scope */
-  readonly values: readonly ReturnType<SignedQuantity['value']>[];
+  /** Отличие денег по всем просмотренным сделкам */
+  readonly money: ReturnType<SignedQuantity['value']>;
+  /** Отличие количества текущего актива; у актива вне scope — ноль: оно не запрошено */
+  readonly tokens: ReturnType<SignedQuantity['value']>;
 }
 
 /**
