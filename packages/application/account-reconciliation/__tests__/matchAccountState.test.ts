@@ -22,6 +22,7 @@ import {
 } from '../src/index.js';
 import {
   DOWN,
+  MARKET_A,
   MARKET_B,
   OTHER,
   SCOPE,
@@ -305,6 +306,16 @@ describe('outcome-активы scope', () => {
         }),
       ),
     ).toBe('INVALID_SCOPE');
+  });
+
+  it.each([
+    ['актив связан с рынком дважды', [{ asset: UP, marketId: MARKET_A }, { asset: UP, marketId: MARKET_B }]],
+    ['связан актив, которого в scope нет', [{ asset: OTHER, marketId: MARKET_B }]],
+  ])('%s → отказ', (_label, assetMarkets) => {
+    const state = input(snapshot({ portfolio: portfolio({ available: '100' }) }), venue({ collateral: '100' }), {
+      scope: { marketIds: SCOPE.marketIds, assets: SCOPE.assets, assetMarkets },
+    });
+    expect(rejection(state)).toBe('INVALID_SCOPE');
   });
 
   it('19. позиция 10 против площадки 7 при неполном recentFills → свежий проход, provenance неизвестна', () => {

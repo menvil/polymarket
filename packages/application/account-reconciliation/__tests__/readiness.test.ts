@@ -272,10 +272,12 @@ describe('R5. scope запроса копируется при постанов�
 
     const marketIds = [MARKET_A, MARKET_B];
     const assets = [UP, DOWN, OTHER];
-    const second = runtime.coordinator.request(VENUE, ACCOUNT, 'MANUAL', { marketIds, assets });
+    const assetMarkets = [{ asset: OTHER, marketId: MARKET_B }];
+    const second = runtime.coordinator.request(VENUE, ACCOUNT, 'MANUAL', { marketIds, assets, assetMarkets });
     // Запрос ещё в очереди: вызывающий переиспользует свои массивы.
     marketIds.pop();
     assets.splice(0, assets.length);
+    assetMarkets[0]!.marketId = MARKET_A;
     hold.release();
 
     expect(summary(await first)).toEqual({ outcome: 'NO_OP', verified: true, applied: 0 });
@@ -283,6 +285,7 @@ describe('R5. scope запроса копируется при постанов�
     const queued = runtime.source.scopes[1];
     expect(queued?.marketIds.map(String)).toEqual([String(MARKET_A), String(MARKET_B)]);
     expect(queued?.assets).toEqual([UP, DOWN, OTHER]);
+    expect(queued?.assetMarkets).toEqual([{ asset: OTHER, marketId: MARKET_B }]);
   });
 });
 

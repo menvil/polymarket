@@ -23,6 +23,7 @@ import {
   DOWN,
   MARKET_B,
   OTHER,
+  OTHER_SCOPE,
   SCOPE,
   UP,
   fill,
@@ -39,7 +40,7 @@ import {
   venueFill,
   venueOpenOrder,
 } from './helpers/matcherFixtures.js';
-import { at, confirmed, OBSERVED_FROM, pass } from './helpers/persistence.js';
+import { at, BOUNDARY, confirmed, FIRST_SEEN, OBSERVED_FROM, pass } from './helpers/persistence.js';
 import { afterFill, cash, history } from './helpers/planFixtures.js';
 
 const POSITION = asPositionId('position-adopted')!;
@@ -196,6 +197,36 @@ describe('8. collateral', () => {
     const built = plan(source);
     expect(built.kind).toBe('DEFERRED');
     expect(reasons(built)).toContain('COLLATERAL_TOTAL: RESERVE_NOT_CONFIRMED');
+  });
+});
+
+describe('к какому моменту относится принятое', () => {
+  const both = input(snapshot({ portfolio: cash('100') }), ups('10', '150'));
+
+  it('граница денег и токенов — между наблюдениями; открытая позиция — с первого из них', () => {
+    const { portfolio: next } = correction(both).correction;
+    expect(next.baseline.collateralObservedAt?.equals(at(BOUNDARY))).toBe(true);
+    expect(next.baseline.instruments.get(instrumentOf(UP))?.observedAt.equals(at(BOUNDARY))).toBe(true);
+    expect(next.getPosition(instrumentOf(UP))?.openedAt.equals(at(FIRST_SEEN))).toBe(true);
+  });
+
+  it('разницы замечены не одновременно: отсчёт от последней', () => {
+    const { persistence } = confirmed(both);
+    const [first, second] = [...persistence!.evidence];
+    const evidence = new Map([first!, [second![0], { ...second![1], firstObservedAt: at(141) }]]);
+    const built = must(planAccountCorrection({ ...both, persistence: { ...persistence!, evidence } }));
+    if (built.kind !== 'CORRECTION') throw new Error(`expected CORRECTION, got ${built.kind}`);
+    expect(built.correction.portfolio.baseline.collateralObservedAt?.equals(at(181))).toBe(true);
+  });
+
+  it('сделка между первым наблюдением и границей, которой в принятом не было, ложится в открытую коррекцией позицию', () => {
+    const { portfolio: next } = correction(both).correction;
+    const late = trade('late', 'BUY', '2', '0.5', 130);
+    const source = input(snapshot({ portfolio: next }), ups('12', '149', { fills: [venueFill(late, 'CONFIRMED')] }));
+    const built = correction(source);
+    expect(tokensOf(built.correction.portfolio)).toBe('12 = 2 + 10, 0 reserved');
+    expect(built.correction.fills.map(({ id }) => String(id))).toEqual(['late']);
+    expectSettled(source, built);
   });
 });
 
@@ -421,22 +452,45 @@ describe('7. опоздавшая сделка после принятия', () 
     expectSettled(source, built);
   });
 
-  it('деньги говорят «уже учтена», токены — «нет»: противоречие, а не доказательство', () => {
+  it('деньги говорят «уже учтена», токены — «нет»: сделка не доказана, а разница — обычная неизвестная', () => {
     const late = trade('late', 'BUY', '2', '0.5', 30);
-    const built = plan(input(snapshot({ portfolio: mixed }), ups('12', '100', { fills: [venueFill(late, 'CONFIRMED')] })));
-    expect(built.kind).toBe('DEFERRED');
-    expect(reasons(built)).toContain('FILL: FILL_PRECEDES_BASELINE');
+    const source = input(snapshot({ portfolio: mixed }), ups('12', '100', { fills: [venueFill(late, 'CONFIRMED')] }));
+    const once = must(planAccountCorrection({ ...source, persistence: { ...confirmed(source).persistence!, evidence: pass(new Map(), source, 100) } }));
+    expect(reasons(once)).toEqual(['ASSET_QUANTITY: AWAITING_CONFIRMATION', 'FILL: FILL_PRECEDES_BASELINE']);
+
+    const built = correction(source);
+    expect(tokensOf(built.correction.portfolio)).toBe('12 = 8 + 4, 0 reserved');
+    expect(built.correction.fills).toHaveLength(0);
+    expect(reasons(built)).toEqual(['FILL: FILL_PRECEDES_BASELINE']);
   });
 
-  it('другой актив разошёлся из-за недоказанной сделки: рядом с ним не принимается ничего', () => {
+  it('…и депозит рядом совпавшее количество доказательством не делает: цена сделки переводу не приписывается', () => {
+    const late = trade('late', 'BUY', '2', '0.5', 30);
+    const built = correction(input(snapshot({ portfolio: mixed }), ups('12', '150', { fills: [venueFill(late, 'CONFIRMED')] })));
+    expect(tokensOf(built.correction.portfolio)).toBe('12 = 8 + 4, 0 reserved');
+    expect(cashOf(built.correction.portfolio)).toBe('150/150/0');
+    expect(built.correction.fills).toHaveLength(0);
+    expect(reasons(built)).toEqual(['FILL: FILL_PRECEDES_BASELINE']);
+  });
+
+  it('…и наоборот: деньги разошлись ровно на неё, токены нет — деньги приняты, сделка нет', () => {
+    const late = trade('late', 'BUY', '2', '0.5', 30);
+    const built = correction(input(snapshot({ portfolio: mixed }), ups('10', '99', { fills: [venueFill(late, 'CONFIRMED')] })));
+    expect(tokensOf(built.correction.portfolio)).toBe('10 = 8 + 2, 0 reserved');
+    expect(cashOf(built.correction.portfolio)).toBe('99/99/0');
+    expect(built.correction.fills).toHaveLength(0);
+  });
+
+  it('другой актив разошёлся на недоказанную сделку: приняты оба количества, сделка — нет', () => {
     // DOWN 0 → 2 ровно на опоздавшую покупку, но деньги её не показывают.
     const local = adoptedUp(adoptedUp(holding('8'), '8', 60), '0', 60, DOWN);
     const late = trade('late', 'BUY', '2', '0.5', 30, DOWN);
     const source = input(snapshot({ portfolio: local }), venue({ collateral: '100', balances: [[UP, '10'], [DOWN, '2']], fills: [venueFill(late, 'CONFIRMED')] }));
-    const built = plan(source);
-    expect(built.kind).toBe('DEFERRED');
-    expect(reasons(built)).toContain('FILL: FILL_PRECEDES_BASELINE');
-    expect(reasons(built).some((reason) => reason.startsWith('ASSET_QUANTITY: AWAITING'))).toBe(false);
+    const built = correction(source);
+    expect(tokensOf(built.correction.portfolio)).toBe('10 = 8 + 2, 0 reserved');
+    expect(tokensOf(built.correction.portfolio, DOWN)).toBe('2 = 0 + 2, 0 reserved');
+    expect(built.correction.fills).toHaveLength(0);
+    expect(reasons(built)).toEqual(['FILL: FILL_PRECEDES_BASELINE']);
   });
 
   it('10 → 0 (redeem) → опоздавшая покупка 10: позиция не воскресает', () => {
@@ -459,7 +513,7 @@ describe('7. опоздавшая сделка после принятия', () 
     const elsewhere = trade('m', 'BUY', '10', '0.5', 30, OTHER);
     const local = adoptedMoney(cash('5'), '0', 60); // её 5 pUSD уже ушли «без причины»
     const source = input(snapshot({ portfolio: local }), venue({ collateral: '0', balances: [[OTHER, '10']], fills: [venueFill(elsewhere, 'CONFIRMED')] }), {
-      scope: { marketIds: [MARKET_B], assets: [OTHER] as never },
+      scope: OTHER_SCOPE,
     });
     const built = correction(source);
     expect(cashOf(built.correction.portfolio)).toBe('0/0/0');
@@ -475,11 +529,53 @@ describe('7. опоздавшая сделка после принятия', () 
     const sold = trade('m', 'SELL', '10', '0.9', 30, OTHER);
     const known: AccountFillRecord = record(trade('a', 'BUY', '10', '0.5', 0, OTHER), 'CONFIRMED');
     const source = input(snapshot({ portfolio: start, fills: [known] }), venue({ collateral: '14', balances: [[OTHER, '0']], fills: [venueFill(sold, 'CONFIRMED')] }), {
-      scope: { marketIds: [MARKET_B], assets: [OTHER] as never },
+      scope: OTHER_SCOPE,
     });
     const built = correction(source);
     expect(cashOf(built.correction.portfolio)).toBe('14/14/0');
     expect(tokensOf(built.correction.portfolio, OTHER)).toBe('none');
+    expectSettled(source, built);
+  });
+});
+
+describe('неразобранная сделка не портит следующие', () => {
+  it('одна уже внутри принятого, другая — нет: импортируется с ценой ровно пропущенная', () => {
+    const local = adoptedUp(holding('8'), '10', 60);
+    const late = [trade('in', 'BUY', '2', '0.5', 20), trade('out', 'BUY', '3', '0.5', 30)];
+    const built = correction(input(snapshot({ portfolio: local }), ups('13', '98.5', { fills: late.map((item) => venueFill(item, 'CONFIRMED')) })));
+    expect(tokensOf(built.correction.portfolio)).toBe('13 = 11 + 2, 0 reserved');
+    expect(built.correction.fills.map(({ id }) => String(id))).toEqual(['out']);
+    expect(reasons(built)).toEqual(['FILL: FILL_PRECEDES_BASELINE']);
+  });
+
+  it('старые покупка и продажа рынка, вошедшего в scope позже, не блокируют импорт пропущенной сделки', () => {
+    const old = [trade('b', 'BUY', '10', '0.5', 10), trade('s', 'SELL', '10', '0.6', 20)];
+    const live = trade('n', 'BUY', '3', '0.5', 70);
+    const missed = trade('m', 'BUY', '2', '0.5', 80);
+    const start = adoptedMoney(cash('100'), '101', 60);
+    const source = input(
+      snapshot({ portfolio: afterFill(start, live), fills: [record(live, 'CONFIRMED')] }),
+      ups('5', '98.5', { fills: [...old, live, missed].map((item) => venueFill(item, 'CONFIRMED')) }),
+    );
+    const built = correction(source);
+    expect(cashOf(built.correction.portfolio)).toBe('98.5/98.5/0');
+    expect(tokensOf(built.correction.portfolio)).toBe('5 = 5 + 0, 0 reserved');
+    expect(built.correction.fills.map(({ id }) => String(id))).toEqual(['m']);
+    expect(reasons(built)).toEqual(['FILL: FILL_PRECEDES_BASELINE', 'FILL: FILL_PRECEDES_BASELINE']);
+  });
+
+  it('опоздавшая сделка своей живой заявки и депозит рядом: сходятся деньги, токены и прогресс', () => {
+    const own = fill({ id: 'own', orderId: 'o', size: '2', price: '0.5', at: OBSERVED_FROM + 30_000 });
+    const order = { id: 'o', price: '0.5', size: '10' };
+    const local = adoptedUp(portfolio({ available: '95', reserved: '5', positions: [{ asset: UP, quantity: '8' }] }), '10', 60);
+    const source = input(
+      snapshot({ portfolio: local, orders: [localOrder(order)] }),
+      ups('12', '149', { openOrders: [venueOpenOrder({ ...order, filled: '2' })], fills: [venueFill(own, 'CONFIRMED')] }),
+    );
+    const built = correction(source);
+    expect(cashOf(built.correction.portfolio)).toBe('149/145/4');
+    expect(tokensOf(built.correction.portfolio)).toBe('12 = 10 + 2, 0 reserved');
+    expect(built.correction.orders.map((item) => item.filledSize.value().toString())).toEqual(['2']);
     expectSettled(source, built);
   });
 });
@@ -519,11 +615,42 @@ describe('7. FAILED после принятия', () => {
     expectSettled(source, built);
   });
 
-  it('приняты только деньги, а разницы нет: откат мог быть уже учтён — не трогаем', () => {
+  it('приняты только деньги, а разницы в них нет: возврат уже внутри — откат меняет только токены и бережёт прежние лоты', () => {
     const local = adoptedMoney(traded, '200', 60);
-    const built = plan(input(snapshot({ portfolio: local, fills: records }), ups('8', '200', failedFills)));
-    expect(built.kind).toBe('DEFERRED');
-    expect(reasons(built)).toContain('FILL: FILL_PRECEDES_BASELINE');
+    const source = input(snapshot({ portfolio: local, fills: records }), ups('8', '200', failedFills));
+    const built = correction(source);
+    expect(cashOf(built.correction.portfolio)).toBe('200/200/0');
+    expect(tokensOf(built.correction.portfolio)).toBe('8 = 8 + 0, 0 reserved');
+    expect(built.correction.portfolio.getPosition(instrumentOf(UP))?.averageEntryPrice?.value().toString()).toBe('0.5');
+    expect(built.correction.portfolio.baseline.collateralObservedAt?.equals(at(60))).toBe(true);
+    expect(built.correction.revertedFills.map(({ fill: value }) => String(value.id))).toEqual(['f']);
+    expectSettled(source, built);
+  });
+
+  it('то же для несостоявшейся продажи: выручка из денег уже ушла, токены возвращаются с лотами', () => {
+    const sale = trade('s', 'SELL', '8', '0.9', 10);
+    const sold = history(cash('4'), [
+      { fill: base, status: 'CONFIRMED' },
+      { fill: sale, status: 'APPLIED' },
+    ]);
+    const source = input(
+      snapshot({ portfolio: adoptedMoney(sold.portfolio, '0', 60), fills: sold.records }),
+      ups('8', '0', { fills: [venueFill(base, 'CONFIRMED'), venueFill(sale, 'FAILED')] }),
+    );
+    const built = correction(source);
+    expect(cashOf(built.correction.portfolio)).toBe('0/0/0');
+    expect(tokensOf(built.correction.portfolio)).toBe('8 = 8 + 0, 0 reserved');
+    expectSettled(source, built);
+  });
+
+  it('приняты только деньги, а их разница не объяснена: revertFill точен, остаток денег принимается', () => {
+    const local = adoptedMoney(traded, '200', 60);
+    const source = input(snapshot({ portfolio: local, fills: records }), ups('8', '250', failedFills));
+    const built = correction(source);
+    expect(cashOf(built.correction.portfolio)).toBe('250/250/0');
+    expect(tokensOf(built.correction.portfolio)).toBe('8 = 8 + 0, 0 reserved');
+    expect(built.correction.revertedFills.map(({ fill: value }) => String(value.id))).toEqual(['f']);
+    expectSettled(source, built);
   });
 });
 
@@ -543,7 +670,7 @@ describe('порядок входа значения не имеет', () => {
     );
     const shuffled: AccountStateMatchInput = {
       ...direct,
-      scope: { marketIds: SCOPE.marketIds, assets: [...SCOPE.assets].reverse() },
+      scope: { ...SCOPE, assets: [...SCOPE.assets].reverse(), assetMarkets: [...SCOPE.assetMarkets!].reverse() },
       local: { ...direct.local, orders: [...direct.local.orders].reverse() },
       venue: {
         ...direct.venue,
@@ -563,4 +690,3 @@ describe('порядок входа значения не имеет', () => {
     expectSettled(direct, straight);
   });
 });
-

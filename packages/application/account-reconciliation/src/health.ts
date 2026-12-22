@@ -46,6 +46,11 @@
  * себестоимости и PnL потребитель читает из позиции и портфеля
  * (`Position.costBasisStatus`, `Portfolio.isRealizedPnLComplete`).
  *
+ * По той же причине `READY` не снимают сделки, которые старше принятой величины
+ * и могли в неё войти: применить их нельзя, назвать учтёнными — тоже, а деньги и
+ * токены уже совпали. Они перечислены в `unresolvedFills` — это диагностика
+ * прошлого, а не сомнение в настоящем.
+ *
  * ### Какую версию подтвердили
  *
  * `READY` привязан к версии: `verifiedAccountVersion` и `verifiedScope`
@@ -66,7 +71,7 @@
  * Health — текущее состояние, а не история: хранится последний исход, а не
  * лента попыток. Время — только от инъецированных часов.
  */
-import type { AccountId, VenueId } from '@polymarket/ids';
+import type { AccountId, FillId, VenueId } from '@polymarket/ids';
 import type { Timestamp } from '@polymarket/timestamp';
 import type { AccountCorrectionDeferralReason } from './accountCorrectionPlan.js';
 import { AccountScopedMap } from './accountScopedMap.js';
@@ -118,9 +123,10 @@ export type AccountReconciliationIncompleteReason =
  * `lastFailureAt` и `lastIncompleteAt` остаются — это время последнего
  * события, а не признак текущего.
  *
- * `lastSuccessAt`, `verifiedAccountVersion` и `verifiedScope` описывают
- * ПОСЛЕДНЮЮ подтверждающую сверку и обновляются только вместе: когда, какая
- * версия, с каким покрытием. Вне `READY` они — история.
+ * `lastSuccessAt`, `verifiedAccountVersion`, `verifiedScope` и
+ * `unresolvedFills` описывают ПОСЛЕДНЮЮ подтверждающую сверку и обновляются
+ * только вместе: когда, какая версия, с каким покрытием, что осталось
+ * неразобранным в прошлом. Вне `READY` они — история.
  *
  * @example
  * ```typescript
@@ -156,6 +162,16 @@ export interface AccountReconciliationHealth {
    * Нет у transitional-снимка старого источника: тот полный по построению.
    */
   readonly verifiedScope?: AccountVenueStateScope;
+  /**
+   * Сделки, которые последняя подтверждающая сверка увидела, но не смогла ни
+   * применить, ни признать учтёнными; нет поля — таких не было.
+   *
+   * @remarks
+   * Их цена и PnL в учёте отсутствуют. Обновляется вместе с
+   * `verifiedAccountVersion`; пока аккаунт не подтверждён, те же сделки видны
+   * причиной `FILL_PRECEDES_BASELINE` в `deferralReasons`.
+   */
+  readonly unresolvedFills?: readonly FillId[];
   /** Когда последний раз сверка завершилась без подтверждения (`DEGRADED`) */
   readonly lastIncompleteAt?: Timestamp;
   /** Почему согласованность не подтверждена — только в `DEGRADED` */
@@ -215,6 +231,8 @@ export interface AccountReconciliationVerification {
   readonly accountVersion: number;
   /** Scope прохода; нет у transitional-снимка */
   readonly scope?: AccountVenueStateScope;
+  /** Сделки, которые нельзя ни применить, ни признать учтёнными */
+  readonly unresolvedFills?: readonly FillId[];
 }
 
 /**
@@ -310,14 +328,18 @@ export class AccountReconciliationHealthState implements AccountReconciliationHe
   ): void {
     // Текущих отказа и неполноты больше нет — их описания снимаются; время
     // последнего события остаётся историей. Подтверждение заменяется целиком:
-    // transitional-снимок без scope не наследует scope прошлой сверки.
-    const { verifiedScope: _previousScope, ...rest } = withoutCurrentProblem(this.get(venueId, accountId));
+    // transitional-снимок без scope не наследует scope прошлой сверки, а
+    // разобранные сделки не остаются в списке неразобранных.
+    const { verifiedScope: _previousScope, unresolvedFills: _previousFills, ...rest } = withoutCurrentProblem(
+      this.get(venueId, accountId),
+    );
     this._records.set(venueId, accountId, {
       ...rest,
       status: 'READY',
       lastSuccessAt: at,
       verifiedAccountVersion: verification.accountVersion,
       ...(verification.scope === undefined ? {} : { verifiedScope: verification.scope }),
+      ...(verification.unresolvedFills === undefined ? {} : { unresolvedFills: verification.unresolvedFills }),
     });
   }
 

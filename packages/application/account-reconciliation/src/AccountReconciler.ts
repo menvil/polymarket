@@ -105,7 +105,15 @@ import {
   type AccountStateSnapshot,
 } from '@polymarket/account-state';
 import type { IEventBus } from '@polymarket/event-bus';
-import { assetIdToInstrumentId, type AccountId, type InstrumentId, type OrderId, type VenueId } from '@polymarket/ids';
+import {
+  assetIdToInstrumentId,
+  assetIdToString,
+  type AccountId,
+  type FillId,
+  type InstrumentId,
+  type OrderId,
+  type VenueId,
+} from '@polymarket/ids';
 import type { MessageMetadataGenerator } from '@polymarket/messages';
 import { Err, Ok, type Result } from '@polymarket/result';
 import type { IClock } from '@polymarket/time';
@@ -135,6 +143,7 @@ import {
 } from './persistentDiscrepancy.js';
 import { planAccountCorrection } from './planAccountCorrection.js';
 import type { AccountReconciliationPassResult } from './reconciliationPass.js';
+import { freezeScope } from './reconciliationScope.js';
 
 /**
  * Пустой scope: только account-wide части — collateral и живые заявки.
@@ -283,9 +292,11 @@ export class AccountReconciler {
    * состояния или шины — `Err`.
    *
    * ```text
-   * Ok(NO_OP)                 расхождений нет, версия актуальна; verified —
-   *                           если нет unverifiedAssets, позиций вне scope
-   *                           (uncoveredPositions) и неразрешённых заявок
+   * Ok(NO_OP)                 текущие величины совпали, версия актуальна;
+   *                           verified — если нет unverifiedAssets, позиций вне
+   *                           scope (uncoveredPositions) и неразрешённых заявок;
+   *                           сделки, которые нельзя ни применить, ни назвать
+   *                           учтёнными, — в unresolvedFills
    * Ok(CORRECTION_APPLIED)    проектор ЗАПИСАЛ коррекцию; не verified; отказ
    *                           соседнего обработчика того же события — в
    *                           handlerFailure, запись остаётся фактом
@@ -357,7 +368,7 @@ export class AccountReconciler {
 
     const plan = planAccountCorrection({
       ...resolved,
-      persistence: { evidence, policy: this._policy, observedAt: completedAt },
+      persistence: { evidence, policy: this._policy, startedAt },
     });
     if (!plan.ok) return Err(rejected(venueId, accountId, plan.error));
 
@@ -456,6 +467,12 @@ export class AccountReconciler {
    * `verified` — только NO_OP с полным покрытием: нет активов живых SELL вне
    * scope (`unverifiedAssets` matcher-а), нет локальных позиций вне scope
    * ({@link uncoveredPositions}) и нет неразрешённых заявок.
+   *
+   * План, в котором отложены ОДНИ сделки раньше authoritative-границы, — тоже
+   * NO_OP ({@link unresolvedHistory}): деньги, токены, резервы и заявки
+   * совпали, а неразобранное прошлое текущих величин не меняет. `DEFERRED`
+   * здесь держал бы аккаунт неподтверждённым, пока рынок в scope, — площадка
+   * показывает его сделки все и всегда.
    */
   private async _conclude(
     snapshot: AccountStateSnapshot,
@@ -494,9 +511,11 @@ export class AccountReconciler {
     }
 
     const coverage = { accountVersion: snapshot.version, plan, scope, unresolvedOrders, uncoveredPositions: uncovered };
-    if (plan.kind === 'DEFERRED') return Ok({ outcome: 'DEFERRED', verified: false, ...coverage });
+    const unresolvedFills = plan.kind === 'DEFERRED' ? unresolvedHistory(plan, scope) : [];
+    if (unresolvedFills === undefined) return Ok({ outcome: 'DEFERRED', verified: false, ...coverage });
     return Ok({
       outcome: 'NO_OP',
+      ...(unresolvedFills.length === 0 ? {} : { unresolvedFills }),
       verified:
         plan.comparison.unverifiedAssets.length === 0 &&
         uncovered.length === 0 &&
@@ -504,6 +523,36 @@ export class AccountReconciler {
       ...coverage,
     });
   }
+}
+
+/**
+ * Сделки, из-за которых отложен план, — если кроме них не отложено ничего.
+ *
+ * @param plan - План без изменений
+ * @param scope - Scope прохода
+ * @returns `FillId` сделок в порядке плана; `undefined`, если отложено что-то
+ *   ещё или величина такой сделки этим проходом не сверялась
+ *
+ * @remarks
+ * Каждое расхождение плана либо исправлено, либо отложено. Поэтому «отложены
+ * только `FILL_PRECEDES_BASELINE`» значит, что величины, резервы и заявки
+ * совпали с площадкой. Сделка актива вне scope — исключение: его баланс не
+ * запрошен, и совпадение величин на него не распространяется.
+ *
+ * @example
+ * ```typescript
+ * unresolvedHistory(plan, scope); // → [lateFillId] — READY возможен, сделка видна
+ * ```
+ */
+function unresolvedHistory(plan: AccountCorrectionPlan, scope: AccountVenueStateScope): readonly FillId[] | undefined {
+  const assets = new Set(scope.assets.map(assetIdToString));
+  const fills: FillId[] = [];
+  for (const { mismatch, reason } of plan.deferred) {
+    if (mismatch.subject !== 'FILL' || reason !== 'FILL_PRECEDES_BASELINE') return undefined;
+    if (!assets.has(assetIdToString(mismatch.asset))) return undefined;
+    fills.push(mismatch.fillId);
+  }
+  return Object.freeze(fills);
 }
 
 /**
@@ -539,19 +588,6 @@ function uncoveredPositions(snapshot: AccountStateSnapshot, scope: AccountVenueS
   return Object.freeze(
     [...uncovered.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)).map(([, id]) => id),
   );
-}
-
-/**
- * Неизменяемая копия scope прохода.
- *
- * @param scope - Scope запроса
- * @returns Замороженная копия: вызывающий не может поменять scope посреди прохода
- */
-function freezeScope(scope: AccountVenueStateScope): AccountVenueStateScope {
-  return Object.freeze({
-    marketIds: Object.freeze([...scope.marketIds]),
-    assets: Object.freeze([...scope.assets]),
-  });
 }
 
 /**

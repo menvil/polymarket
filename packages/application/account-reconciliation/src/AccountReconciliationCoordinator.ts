@@ -123,7 +123,7 @@ import {
   AccountReconciliationVersionConflictError,
   type AccountHotStateView,
 } from '@polymarket/account-state';
-import { assetIdToString, type AccountId, type VenueId } from '@polymarket/ids';
+import type { AccountId, VenueId } from '@polymarket/ids';
 import type { IClock } from '@polymarket/time';
 import { TimestampService, type Timestamp } from '@polymarket/timestamp';
 import type { AccountCorrectionDeferralReason } from './accountCorrectionPlan.js';
@@ -140,6 +140,7 @@ import type {
   AccountReconciliationPass,
   AccountReconciliationRequestResult,
 } from './reconciliationPass.js';
+import { freezeScope, mergeScopes } from './reconciliationScope.js';
 import type { AccountReconciliationTrigger } from './trigger.js';
 
 /**
@@ -558,7 +559,11 @@ export class AccountReconciliationCoordinator {
       this._health.recordSuccess(
         venueId,
         accountId,
-        { accountVersion: pass.accountVersion, ...(pass.scope === undefined ? {} : { scope: pass.scope }) },
+        {
+          accountVersion: pass.accountVersion,
+          ...(pass.scope === undefined ? {} : { scope: pass.scope }),
+          ...(pass.outcome === 'NO_OP' && pass.unresolvedFills !== undefined ? { unresolvedFills: pass.unresolvedFills } : {}),
+        },
         now,
       );
       return;
@@ -603,19 +608,6 @@ function reconcilerDefect(error: unknown): { readonly failureCode: 'RECONCILER_D
 }
 
 /**
- * Неизменяемая копия scope запроса.
- *
- * @param scope - Scope, переданный вызывающим
- * @returns Замороженная копия массивов
- */
-function freezeScope(scope: AccountVenueStateScope): AccountVenueStateScope {
-  return Object.freeze({
-    marketIds: Object.freeze([...scope.marketIds]),
-    assets: Object.freeze([...scope.assets]),
-  });
-}
-
-/**
  * Причины отложенных расхождений прохода.
  *
  * @param pass - Проход
@@ -623,36 +615,6 @@ function freezeScope(scope: AccountVenueStateScope): AccountVenueStateScope {
  */
 function deferralReasonsOf(pass: AccountReconciliationPass): readonly AccountCorrectionDeferralReason[] {
   return pass.plan?.deferred.map((deferral) => deferral.reason) ?? [];
-}
-
-/**
- * Объединяет scope запросов, которые обслужит один проход.
- *
- * @param scopes - Scope каждого ожидающего запроса
- * @returns Замороженный scope: каждый рынок и актив ровно один раз, в порядке
- *   первого появления
- *
- * @remarks
- * Ключи — те же, что у matcher-а: `String(marketId)` и `assetIdToString`.
- * Повтор в scope matcher отвергает (`INVALID_SCOPE`), поэтому объединение
- * обязано их убирать.
- */
-function mergeScopes(scopes: readonly AccountVenueStateScope[]): AccountVenueStateScope {
-  const marketIds = new Map<string, AccountVenueStateScope['marketIds'][number]>();
-  const assets = new Map<string, AccountVenueStateScope['assets'][number]>();
-  for (const scope of scopes) {
-    for (const marketId of scope.marketIds) {
-      if (!marketIds.has(String(marketId))) marketIds.set(String(marketId), marketId);
-    }
-    for (const asset of scope.assets) {
-      const key = assetIdToString(asset);
-      if (!assets.has(key)) assets.set(key, asset);
-    }
-  }
-  return Object.freeze({
-    marketIds: Object.freeze([...marketIds.values()]),
-    assets: Object.freeze([...assets.values()]),
-  });
 }
 
 /**

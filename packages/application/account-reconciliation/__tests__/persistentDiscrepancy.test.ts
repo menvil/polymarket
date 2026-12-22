@@ -7,8 +7,10 @@
  * какие проходы не свидетельствуют ни о чём.
  */
 import { describe, expect, it } from '@jest/globals';
+import { asPositionId } from '@polymarket/ids';
 import {
   accumulateEvidence,
+  authoritativeBoundary,
   DEFAULT_PERSISTENT_DISCREPANCY_POLICY as POLICY,
   isDiscrepancyConfirmed,
   NO_DISCREPANCY_EVIDENCE,
@@ -26,16 +28,19 @@ import {
   fill,
   input,
   localOrder,
+  must,
   portfolio,
+  qty,
   record,
   snapshot,
   venue,
   venueFill,
   venueOpenOrder,
   venueOrder,
+  ts,
 } from './helpers/matcherFixtures.js';
 import { walletAccount } from './helpers/fixtures.js';
-import { at, observe, pass } from './helpers/persistence.js';
+import { at, OBSERVED_FROM, observe, pass } from './helpers/persistence.js';
 
 /** 100 pUSD локально, 150 у площадки: депозит, о котором никто не сообщил. */
 const deposit = (version = 7): AccountStateMatchInput =>
@@ -104,6 +109,24 @@ describe('накопление наблюдений', () => {
   });
 });
 
+describe('граница принятой величины', () => {
+  it('середина между первым наблюдением и подтверждающим чтением — запас в обе стороны', () => {
+    expect(authoritativeBoundary(at(1), at(121)).equals(at(61))).toBe(true);
+  });
+
+  it('целые миллисекунды; вырожденное окно — само первое наблюдение', () => {
+    expect(authoritativeBoundary(ts(1_000), ts(1_003)).toNumber()).toBe(1_001);
+    expect(authoritativeBoundary(at(5), at(5)).equals(at(5))).toBe(true);
+    expect(authoritativeBoundary(at(5), at(4)).equals(at(5))).toBe(true);
+  });
+
+  it('отсчёт — от ПЕРВОГО наблюдения, сколько бы их ни засчитали', () => {
+    let evidence = pass(NO_DISCREPANCY_EVIDENCE, deposit(), 0);
+    for (const second of [120, 240]) evidence = pass(evidence, deposit(), second);
+    expect([...evidence.values()][0]?.firstObservedAt.equals(at(1))).toBe(true);
+  });
+});
+
 describe('идентичность разницы', () => {
   const base = input(
     snapshot({ portfolio: portfolio({ available: '100', positions: [{ asset: UP, quantity: '8' }] }) }),
@@ -128,9 +151,20 @@ describe('идентичность разницы', () => {
 
   it('7. другой scope — другие условия', () => {
     const narrow = { ...deposit(), scope: { marketIds: [MARKET_A], assets: [UP] }, venue: venue({ collateral: '150', balances: [[UP, '0']] }) };
-    const markets = { ...deposit(), scope: { marketIds: [MARKET_A, MARKET_B], assets: SCOPE.assets } };
+    const markets = { ...deposit(), scope: { ...SCOPE, marketIds: [MARKET_A, MARKET_B] } };
+    const relinked = { ...deposit(), scope: { ...SCOPE, assetMarkets: SCOPE.assetMarkets!.map(({ asset }) => ({ asset, marketId: MARKET_B })) } };
     expect(identities(narrow)).not.toEqual(identities(deposit()));
     expect(identities(markets)).not.toEqual(identities(deposit()));
+    expect(identities(relinked)).not.toEqual(identities(deposit()));
+
+    // Состав активов — условие сам по себе, а не только через связи с рынками.
+    const wider: AccountStateMatchInput = {
+      ...base,
+      scope: { ...SCOPE, assets: [...SCOPE.assets, OTHER] },
+      venue: venue({ collateral: '100', balances: [[UP, '10'], [DOWN, '0'], [OTHER, '0']] }),
+    };
+    expect(identities(wider)).toHaveLength(1);
+    expect(identities(wider)).not.toEqual(identities(base));
   });
 
   it('новый факт рядом — другие условия: новая заявка и новая сделка', () => {
@@ -189,7 +223,7 @@ describe('идентичность разницы', () => {
     const shuffled: AccountStateMatchInput = {
       ...direct,
       local: { ...direct.local, orders: [...direct.local.orders].reverse(), fills: [...direct.local.fills].reverse() },
-      scope: { marketIds: direct.scope.marketIds, assets: [...direct.scope.assets].reverse() },
+      scope: { ...direct.scope, assets: [...direct.scope.assets].reverse(), assetMarkets: [...direct.scope.assetMarkets!].reverse() },
       venue: {
         ...direct.venue,
         assetBalances: [...direct.venue.assetBalances].reverse(),
@@ -244,6 +278,63 @@ describe('4.4. повторение ничего не доказывает ря�
     // Токены: 10 локально, 0 у площадки — ровно эта сделка. Деньги — что-то ещё.
     const local = snapshot({ portfolio: portfolio({ available: '95', positions: [{ asset: UP, quantity: '10' }] }), fills: [record(known, 'APPLIED')] });
     expectBlocked(input(local, venue({ collateral: '150' })), 'FILL_IN_FLIGHT');
+  });
+
+  describe('13. сделка учтена локально, её рынок вне scope, площадка о ней молчит', () => {
+    const sold = fill({ id: 'sold', side: 'SELL', size: '10', price: '0.9', asset: OTHER, market: MARKET_B });
+    const after = (status: 'APPLIED' | 'CONFIRMED' | 'REVERTED') => snapshot({ portfolio: portfolio({ available: '109' }), fills: [record(sold, status)] });
+
+    it('деньги не подтверждаются: выручка у нас учтена, у площадки — неизвестно', () => {
+      // 100 + 50 (депозит): выручки 9 в числе площадки нет.
+      const source = input(after('APPLIED'), venue({ collateral: '150' }));
+      expectBlocked(source, 'FILL_IN_FLIGHT');
+      expect(observe(source).blocker?.detail).toContain('fill sold is applied locally but the venue did not report it');
+    });
+
+    it('финальная или отменённая сделка не мешает', () => {
+      expect(observe(input(after('CONFIRMED'), venue({ collateral: '150' }))).blocker).toBeUndefined();
+      expect(observe(input(after('REVERTED'), venue({ collateral: '150' }))).blocker).toBeUndefined();
+    });
+
+    it('сделка, количество инструмента которой приняли позже, не мешает: её запись может остаться APPLIED навсегда', () => {
+      const adopted = (seconds: number) =>
+        must(portfolio({ available: '109' }).adoptInstrumentQuantity({ asset: OTHER, quantity: qty('0'), observedAt: at(seconds), positionId: asPositionId('p')! }));
+      const settled = fill({ id: 'sold', side: 'SELL', size: '10', price: '0.9', asset: OTHER, market: MARKET_B, at: OBSERVED_FROM + 10_000 });
+      const world = (boundary: number) =>
+        input(snapshot({ portfolio: adopted(boundary), fills: [record(settled, 'APPLIED')] }), venue({ collateral: '150' }));
+      expect(observe(world(60)).blocker).toBeUndefined();
+      expectBlocked(world(5), 'FILL_IN_FLIGHT');
+    });
+
+    it('количеству другого актива она не помеха, своему — помеха', () => {
+      const tokens = venue({ collateral: '109', balances: [[UP, '3'], [DOWN, '0']] });
+      expect(observe(input(after('APPLIED'), tokens)).blocker).toBeUndefined();
+      const own = snapshot({ portfolio: portfolio({ available: '100', positions: [{ asset: UP, quantity: '10' }] }), fills: [record(known, 'APPLIED')] });
+      expectBlocked(input(own, venue({ collateral: '100', balances: [[UP, '3'], [DOWN, '0']] })), 'FILL_IN_FLIGHT');
+    });
+  });
+
+  describe('сделки рынка не запрошены: разница может быть обычной сделкой', () => {
+    const local = snapshot({ portfolio: portfolio({ available: '100' }) });
+    const upLink = { asset: UP, marketId: MARKET_A };
+    const scoped = (scope: AccountStateMatchInput['scope'], state: Parameters<typeof venue>[0]): AccountStateMatchInput =>
+      input(local, venue(state), { scope });
+    const tokens = { collateral: '100', balances: [[UP, '10'], [DOWN, '0']] as [typeof UP, string][] };
+
+    it.each([
+      ['связь актива с рынком не названа', { marketIds: [MARKET_A], assets: [UP, DOWN] }],
+      ['рынок назван, но не запрошен', { marketIds: [], assets: [UP, DOWN], assetMarkets: [upLink] }],
+      ['запрошен другой рынок', { marketIds: [MARKET_B], assets: [UP, DOWN], assetMarkets: [upLink] }],
+    ])('%s', (_, scope) => {
+      expectBlocked(scoped(scope, tokens), 'ASSET_MARKET_NOT_QUERIED');
+      expect(observe(scoped(scope, tokens)).blocker?.detail).toContain('were not requested');
+    });
+
+    it('чужой незапрошенный рынок мешает деньгам, но не количеству', () => {
+      const partial = { marketIds: [MARKET_A], assets: [UP, DOWN], assetMarkets: [upLink] };
+      expect(observe(scoped(partial, tokens)).blocker).toBeUndefined();
+      expectBlocked(scoped(partial, { collateral: '150' }), 'ASSET_MARKET_NOT_QUERIED');
+    });
   });
 
   it('15. отменённая заявка с несостоявшейся сделкой: расхождения заявки нет, но её состояние площадка не доказала', () => {

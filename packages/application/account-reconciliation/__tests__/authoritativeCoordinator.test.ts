@@ -411,8 +411,10 @@ describe('параллельность и жизненный цикл', () => {
   it('37. запросы, объединённые в один проход, не теряют scope; повтор после конфликта сохраняет scope перенесённых', async () => {
     const runtime = await cashAccount();
     runtime.source.account(ACCOUNT).setState(CLEAN);
-    const narrowB: AccountVenueStateScope = { marketIds: [MARKET_B], assets: [OTHER] };
-    const narrowA: AccountVenueStateScope = { marketIds: [MARKET_A], assets: [UP] };
+    const linkA = { asset: UP, marketId: MARKET_A };
+    const linkB = { asset: OTHER, marketId: MARKET_B };
+    const narrowB: AccountVenueStateScope = { marketIds: [MARKET_B], assets: [OTHER], assetMarkets: [linkB] };
+    const narrowA: AccountVenueStateScope = { marketIds: [MARKET_A], assets: [UP], assetMarkets: [linkA] };
 
     const hold = runtime.source.holdNext('getAccountState');
     const first = runtime.coordinator.request(VENUE, ACCOUNT, 'STARTUP', { marketIds: [], assets: [] });
@@ -425,6 +427,8 @@ describe('параллельность и жизненный цикл', () => {
     const merged = runtime.source.scopes[1];
     expect(merged?.marketIds.map(String).sort()).toEqual([String(MARKET_A), String(MARKET_B)].sort());
     expect(merged?.assets).toEqual([OTHER, UP]);
+    expect(merged?.assetMarkets).toEqual([linkB, linkA]);
+    expect(runtime.source.scopes[0]).not.toHaveProperty('assetMarkets');
 
     // Конфликт: свежий проход того же запроса — с его scope и scope новых запросов.
     const racing = runtime.source.holdNext('getAccountState');
@@ -440,6 +444,25 @@ describe('параллельность и жизненный цикл', () => {
     const retried = runtime.source.scopes.at(-1);
     expect(retried?.marketIds.map(String).sort()).toEqual([String(MARKET_A), String(MARKET_B)].sort());
     expect(retried?.assets).toEqual([UP, OTHER]);
+    expect(retried?.assetMarkets).toEqual([linkA, linkB]);
+  });
+
+  it('37. запросы назвали разные рынки одного актива: противоречие отвергнуто, а не решено молча', async () => {
+    const runtime = await cashAccount();
+    runtime.source.account(ACCOUNT).setState(CLEAN);
+    const linked = (marketId: typeof MARKET_A): AccountVenueStateScope => ({ marketIds: [marketId], assets: [UP], assetMarkets: [{ asset: UP, marketId }] });
+
+    const hold = runtime.source.holdNext('getAccountState');
+    const first = runtime.coordinator.request(VENUE, ACCOUNT, 'STARTUP', linked(MARKET_A));
+    await hold.entered;
+    const second = runtime.coordinator.request(VENUE, ACCOUNT, 'PERIODIC', linked(MARKET_A));
+    const third = runtime.coordinator.request(VENUE, ACCOUNT, 'PERIODIC', linked(MARKET_B));
+    hold.release();
+    expect((await first).ok).toBe(true);
+    const [, rejected] = await Promise.all([second, third]);
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.error.message).toContain('links asset');
+    expect(healthOf(runtime)).toMatchObject({ status: 'UNHEALTHY' });
   });
 
   it('39. проверочные проходы ограничены: предел исчерпан → DEGRADED, а не бесконечный цикл', async () => {

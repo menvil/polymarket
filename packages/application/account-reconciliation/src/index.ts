@@ -96,6 +96,7 @@ export type {
   AuthoritativeOrderState,
   AuthoritativeOrderStatus,
   AuthoritativeOutcomeAssetId,
+  ScopeAssetMarket,
 } from './AuthoritativeAccountState.js';
 export {
   AccountReconciler,
@@ -161,6 +162,7 @@ export {
 } from './planAccountCorrection.js';
 export {
   accumulateEvidence,
+  authoritativeBoundary,
   DEFAULT_PERSISTENT_DISCREPANCY_POLICY,
   isDiscrepancyConfirmed,
   isUnexplained,

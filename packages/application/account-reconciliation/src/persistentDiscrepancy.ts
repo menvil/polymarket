@@ -16,6 +16,7 @@
  * observeDiscrepancies    что этот проход свидетельствует (или почему ничего)
  * accumulateEvidence      прошлые свидетельства + этот проход → новые
  * isDiscrepancyConfirmed  хватает ли их по политике
+ * authoritativeBoundary   к какому моменту относится принятая величина
  * ```
  *
  * Все функции чистые и синхронные: часов и хранилища здесь нет, время и прошлые
@@ -28,10 +29,13 @@
  *
  * ```text
  * сделка в полёте                       баланс ещё изменится
+ * локальная сделка, которой площадка    она учтена у нас, а отражена ли в
+ *   не показала                         балансе площадки — неизвестно
  * конфликт факта или финальности        противоречие не лечится повторением
  * заявка без ответа / спорная заявка    её исполнение могло дать эту разницу
  * резерв не подтверждён                 не видно, помещаются ли обязательства
  * позиция вне scope                     её сделки в этом проходе не видны
+ * рынок актива не запрошен              то же: сделки могли быть, их не спросили
  * ```
  *
  * Любая из этих причин не «откладывает» счётчик, а обнуляет его: проход,
@@ -43,7 +47,9 @@
  * const evidence = accumulateEvidence(previous, observation, window, policy);
  * ```
  */
+import type { Fill } from '@polymarket/fill';
 import { assetIdToInstrumentId, assetIdToString, accountIdToString } from '@polymarket/ids';
+import { fillPrecedesBaseline } from '@polymarket/portfolio';
 import type { Timestamp } from '@polymarket/timestamp';
 import type { AccountCorrectionDeferralReason } from './accountCorrectionPlan.js';
 import type {
@@ -54,6 +60,7 @@ import type {
 } from './accountStateComparison.js';
 import type { AuthoritativeOrderState } from './AuthoritativeAccountState.js';
 import type { AccountStateMatchInput } from './matchAccountState.js';
+import { unqueriedAssets } from './reconciliationScope.js';
 
 /**
  * Сколько независимых наблюдений и через какой интервал подтверждают расхождение.
@@ -90,9 +97,9 @@ export interface PersistentDiscrepancyPolicy {
  * `recentFills` (не засчитывается).
  *
  * Тот же интервал — запас на расхождение часов площадки и рантайма для
- * authoritative-границы: число, принятое по второму наблюдению, уже было таким
- * при первом, поэтому всё, что в него вошло, исполнено минимум на интервал
- * раньше границы.
+ * authoritative-границы: она ставится посередине между первым наблюдением и
+ * подтверждающим, и с обеих сторон остаётся не меньше его половины
+ * ({@link authoritativeBoundary}).
  *
  * Точная длительность окна на площадке не измерена: минута — консервативное
  * начальное значение, а не результат замера. Runtime задаёт своё через
@@ -196,8 +203,8 @@ export interface DiscrepancyPersistence {
   readonly evidence: DiscrepancyEvidence;
   /** Политика подтверждения */
   readonly policy: PersistentDiscrepancyPolicy;
-  /** Конец чтения площадки этого прохода — момент authoritative-границы */
-  readonly observedAt: Timestamp;
+  /** Начало чтения площадки этого прохода — от него отсчитывается граница */
+  readonly startedAt: Timestamp;
 }
 
 /** Свидетельств нет. */
@@ -347,6 +354,44 @@ export function isDiscrepancyConfirmed(
 }
 
 /**
+ * Момент, к которому относится принятая величина.
+ *
+ * @param firstObservedAt - Конец чтения ПЕРВОГО наблюдения этой величины
+ * @param startedAt - Начало подтверждающего чтения
+ * @returns Середина между ними, целое число миллисекунд
+ * @throws Не бросает
+ *
+ * @remarks
+ * Величина не менялась между наблюдениями при неизменных сделках и заявках:
+ *
+ * ```text
+ * первое наблюдение ├──── ≥ половины интервала ────┤ граница ├──── столько же ────┤ подтверждение
+ * всё, что вошло в величину,                                    всё, что исполнится после
+ * исполнено не позже него                                       коррекции, — позже границы
+ * ```
+ *
+ * Время сделки ставит ПЛОЩАДКА и округляет вниз до секунды, а наблюдения
+ * датируют наши часы. Граница на конце подтверждающего чтения была бы впритык к
+ * новым сделкам: исполненная сразу после коррекции получила бы время «раньше
+ * границы» и отвергалась бы как уже учтённая. Граница на первом наблюдении — так
+ * же впритык к старым. Середина терпит расхождение часов в обе стороны.
+ *
+ * Чего она не ловит: сделку второй половины окна, эффект которой УЖЕ в
+ * величине, а сама величина не изменилась, потому что его ровно погасило
+ * встречное неизвестное изменение. Она применится второй раз, разница снова
+ * станет видна, и её примет следующая пара наблюдений.
+ *
+ * @example
+ * ```typescript
+ * authoritativeBoundary(at(1), at(121)); // → at(61)
+ * ```
+ */
+export function authoritativeBoundary(firstObservedAt: Timestamp, startedAt: Timestamp): Timestamp {
+  const elapsed = startedAt.diffMs(firstObservedAt);
+  return elapsed.isPositive() ? firstObservedAt.addMs(elapsed.div(2).floor()) : firstObservedAt;
+}
+
+/**
  * Условия прохода — общая часть идентичности всех его расхождений.
  *
  * @param input - Вход matcher-а
@@ -360,6 +405,7 @@ function passConditions(input: AccountStateMatchInput): readonly string[] {
     String(local.version),
     canonicalSet(scope.marketIds.map(String)),
     canonicalSet(scope.assets.map(assetIdToString)),
+    canonicalSet((scope.assetMarkets ?? []).map(({ asset, marketId }) => canonicalKey([assetIdToString(asset), String(marketId)]))),
     canonicalSet(venue.openOrders.map(orderFacts)),
     canonicalSet((input.resolvedOrders ?? []).map(orderFacts)),
     canonicalSet(venue.recentFills.map(({ fill, metadata }) => canonicalKey([String(fill.id), metadata.tradeStatus]))),
@@ -441,6 +487,14 @@ function findBlocker(
     .sort()[0];
   if (inFlight !== undefined) return { reason: 'FILL_IN_FLIGHT', detail: `fill ${inFlight}: the balance is still settling` };
 
+  const unseen = unseenFill(input, candidates);
+  if (unseen !== undefined) {
+    return {
+      reason: 'FILL_IN_FLIGHT',
+      detail: `fill ${unseen} is applied locally but the venue did not report it: its effect on the balance is unknown`,
+    };
+  }
+
   // Терминальная заявка с несостоявшимся исполнением расхождением не является,
   // но её состояние площадка так и не доказала.
   const unresolved = comparison.ordersToLookUp.map(String).sort()[0];
@@ -454,6 +508,14 @@ function findBlocker(
     if (reason !== undefined) {
       return { reason, detail: `${describeMismatch(mismatch)} is ${mismatch.classification}: repetition does not resolve it` };
     }
+  }
+
+  const unqueried = unqueriedAssets(input.scope).find((key) => concerns(candidates, key));
+  if (unqueried !== undefined) {
+    return {
+      reason: 'ASSET_MARKET_NOT_QUERIED',
+      detail: `trades of the market of ${unqueried} were not requested: one of them could explain the difference`,
+    };
   }
 
   // Сделки актива вне scope в recentFills не попадают: разницу денег могла
@@ -472,6 +534,52 @@ function findBlocker(
     }
   }
   return undefined;
+}
+
+/**
+ * Могла ли сделка этого актива дать какую-то из разниц.
+ *
+ * @param candidates - Необъяснённые расхождения прохода
+ * @param assetKey - Строка актива сделки
+ * @returns `true`: деньги меняет сделка любого актива, количество — только своего
+ */
+function concerns(candidates: readonly DiscrepancyCandidate[], assetKey: string): boolean {
+  return candidates.some(
+    ({ mismatch }) => mismatch.subject === 'COLLATERAL_TOTAL' || assetIdToString(mismatch.asset) === assetKey,
+  );
+}
+
+/**
+ * Локально учтённая нефинальная сделка, о которой площадка в этом проходе молчит.
+ *
+ * @param input - Вход matcher-а
+ * @param candidates - Необъяснённые расхождения прохода
+ * @returns `FillId` первой по строке такой сделки либо `undefined`
+ *
+ * @remarks
+ * Чаще всего её рынок вне scope: `recentFills` ограничен рынками scope, а
+ * деньги у аккаунта общие. Наш эффект уже в локальной величине, отражён ли он у
+ * площадки — неизвестно, и принять её число значило бы стереть выручку, которая
+ * ещё в пути. Финальную (`CONFIRMED`) площадка отразила — она не мешает.
+ *
+ * Не мешает и сделка, после которой количество её инструмента уже приняли у
+ * площадки: принимают его, только когда рядом нет сделок в пути, то есть судьба
+ * её тогда была решена. Запись при этом может остаться `APPLIED` навсегда —
+ * откат `FAILED` за такой границей не применяется, — и иначе она держала бы
+ * деньги аккаунта вечно, стоило рынку выйти из scope.
+ */
+function unseenFill(input: AccountStateMatchInput, candidates: readonly DiscrepancyCandidate[]): string | undefined {
+  const reported = new Set(input.venue.recentFills.map(({ fill }) => String(fill.id)));
+  const { baseline } = input.local.portfolio;
+  const replaced = (fill: Fill): boolean => {
+    const instrumentId = assetIdToInstrumentId(fill.tokenId);
+    return instrumentId !== undefined && fillPrecedesBaseline(baseline, instrumentId, fill.timestamp) === 'INSTRUMENT';
+  };
+  return input.local.fills
+    .filter(({ status, fill }) => status === 'APPLIED' && !reported.has(String(fill.id)) && concerns(candidates, assetIdToString(fill.tokenId)))
+    .filter(({ fill }) => !replaced(fill))
+    .map(({ fill }) => String(fill.id))
+    .sort()[0];
 }
 
 /** Порядок проверки: сделки и заявки — раньше выведенных из них резервов. */

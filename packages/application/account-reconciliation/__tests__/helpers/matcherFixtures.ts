@@ -360,7 +360,18 @@ export function venue(params: {
 }
 
 /** Scope по умолчанию: рынок A и оба его исхода. */
-export const SCOPE: AccountVenueStateScope = { marketIds: [MARKET_A], assets: [UP, DOWN] };
+export const SCOPE: AccountVenueStateScope = {
+  marketIds: [MARKET_A],
+  assets: [UP, DOWN],
+  assetMarkets: [{ asset: UP, marketId: MARKET_A }, { asset: DOWN, marketId: MARKET_A }],
+};
+
+/** Рынок B и его исход. */
+export const OTHER_SCOPE: AccountVenueStateScope = {
+  marketIds: [MARKET_B],
+  assets: [OTHER],
+  assetMarkets: [{ asset: OTHER, marketId: MARKET_B }],
+};
 
 /**
  * Вход matcher-а со scope и точностью pUSD по умолчанию.

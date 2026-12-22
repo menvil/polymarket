@@ -78,8 +78,12 @@ import type { UnexplainedMismatch } from './persistentDiscrepancy.js';
  *                               уже учтён — не применяется, не откатывается и
  *                               обработанным не считается
  * FILL_IN_FLIGHT                необъяснённая разница рядом с нефинальной
- *                               сделкой: баланс ещё изменится, повторение
- *                               ничего не доказывает
+ *                               сделкой (в том числе локальной, которой
+ *                               площадка в проходе не показала): баланс ещё
+ *                               изменится, повторение ничего не доказывает
+ * ASSET_MARKET_NOT_QUERIED      сделки рынка этого актива не запрошены
+ *                               (`AccountVenueStateScope.assetMarkets`): разница
+ *                               может быть обычной сделкой, а не неизвестной
  * FILL_CONFLICT                 необъяснённая разница рядом с противоречием
  *                               фактов или финальности исполнения
  * ```
@@ -106,6 +110,7 @@ export type AccountCorrectionDeferralReason =
   | 'AWAITING_CONFIRMATION'
   | 'FILL_PRECEDES_BASELINE'
   | 'FILL_IN_FLIGHT'
+  | 'ASSET_MARKET_NOT_QUERIED'
   | 'FILL_CONFLICT';
 
 /**

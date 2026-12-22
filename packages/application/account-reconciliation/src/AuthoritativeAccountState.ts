@@ -288,6 +288,10 @@ export interface AuthoritativeOpenOrderState extends AuthoritativeOrderState {
  *   {@link AuthoritativeAccountState.recentFills}. Для Polymarket `MarketId` —
  *   это `conditionId`, canonical-идентичность рынка в маршрутизации.
  *
+ * - `assetMarkets` — на каком рынке торгуется актив. Источнику это не нужно,
+ *   это нужно сверке: сделки приходят по РЫНКАМ, а балансы — по АКТИВАМ, и
+ *   без связи не видно, что сделки какого-то актива вообще не запрошены.
+ *
  * `collateralBalance` и `openOrders` от scope не зависят: это состояние всего
  * аккаунта. Живая SELL-заявка на активе вне `assets` видна, но токенный учёт
  * этого актива по ней не корректируется — см. политику заявок вне scope в
@@ -313,6 +317,10 @@ export interface AuthoritativeOpenOrderState extends AuthoritativeOrderState {
  * const scope: AccountVenueStateScope = {
  *   marketIds: [marketA],
  *   assets: [marketAUp, marketADown],
+ *   assetMarkets: [
+ *     { asset: marketAUp, marketId: marketA },
+ *     { asset: marketADown, marketId: marketA },
+ *   ],
  * };
  * const state = await source.getAccountState(venueId, accountId, scope);
  * ```
@@ -322,6 +330,36 @@ export interface AccountVenueStateScope {
   readonly marketIds: readonly MarketId[];
   /** Outcome-активы, чей текущий баланс нужен в `assetBalances` (без дубликатов) */
   readonly assets: readonly AuthoritativeOutcomeAssetId[];
+  /**
+   * Рынок каждого актива — основание принять необъяснённую разницу.
+   *
+   * @remarks
+   * Разница по активу считается необъяснённой, только если сделки его рынка
+   * запрошены: иначе её могла дать сделка, которой в ответе нет, и принятое
+   * «неизвестное происхождение» стёрло бы настоящую цену. Актив без записи
+   * здесь либо с рынком не из `marketIds` сверяется как обычно, но устойчивая
+   * разница по нему не принимается (`ASSET_MARKET_NOT_QUERIED`).
+   *
+   * Поле необязательно, чтобы актив можно было держать в scope ради одного
+   * баланса (токены старого рынка до redeem). Каждый актив — не более одной
+   * записи, и только из `assets`.
+   */
+  readonly assetMarkets?: readonly ScopeAssetMarket[];
+}
+
+/**
+ * Рынок, на котором торгуется актив scope.
+ *
+ * @example
+ * ```typescript
+ * const link: ScopeAssetMarket = { asset: marketAUp, marketId: marketA };
+ * ```
+ */
+export interface ScopeAssetMarket {
+  /** Актив из `AccountVenueStateScope.assets` */
+  readonly asset: AuthoritativeOutcomeAssetId;
+  /** Его рынок */
+  readonly marketId: MarketId;
 }
 
 /**

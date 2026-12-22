@@ -283,8 +283,8 @@ describe('AuthoritativeAccountState: факты текущего торгово�
 });
 
 describe('AccountVenueStateScope: пределы задаёт вызывающий', () => {
-  it('состоит ровно из marketIds и assets; лимита числа исполнений нет', () => {
-    const keys: Equal<keyof AccountVenueStateScope, 'marketIds' | 'assets'> = true;
+  it('состоит ровно из marketIds, assets и их связи; лимита числа исполнений нет', () => {
+    const keys: Equal<keyof AccountVenueStateScope, 'marketIds' | 'assets' | 'assetMarkets'> = true;
     void keys;
 
     const withLimit: AccountVenueStateScope = {

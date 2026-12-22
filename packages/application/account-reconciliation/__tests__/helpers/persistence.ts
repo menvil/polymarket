@@ -50,14 +50,20 @@ export function pass(
   return accumulateEvidence(previous, observe(input), { startedAt: at(startsAt), completedAt: at(startsAt + 1) }, policy);
 }
 
+/** Конец первого чтения {@link confirmed}, секунды: позже всех сделок и прежних принятий тестов. */
+export const FIRST_SEEN = 101;
+
+/** Граница, которую поставит план по {@link confirmed}, секунды: середина между 101 и 221. */
+export const BOUNDARY = 161;
+
 /**
- * Вход плана, подтверждённый двумя независимыми проходами.
+ * Вход плана, подтверждённый двумя независимыми проходами: чтения 100–101 и
+ * 221–222 секунды.
  *
  * @param input - Вход matcher-а
- * @param observedAt - Момент границы, секунды от {@link OBSERVED_FROM}
  * @returns Вход плана с зрелыми свидетельствами
  */
-export function confirmed(input: AccountStateMatchInput, observedAt = 121): AccountCorrectionPlanInput {
-  const evidence = pass(pass(NO_DISCREPANCY_EVIDENCE, input, 0), input, 120);
-  return { ...input, persistence: { evidence, policy: DEFAULT_PERSISTENT_DISCREPANCY_POLICY, observedAt: at(observedAt) } };
+export function confirmed(input: AccountStateMatchInput): AccountCorrectionPlanInput {
+  const evidence = pass(pass(NO_DISCREPANCY_EVIDENCE, input, 100), input, 221);
+  return { ...input, persistence: { evidence, policy: DEFAULT_PERSISTENT_DISCREPANCY_POLICY, startedAt: at(221) } };
 }

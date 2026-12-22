@@ -111,6 +111,7 @@ import { AccountStateMatchError } from './errors.js';
 import { matchAccountState, type AccountStateMatchInput } from './matchAccountState.js';
 import { orderProgressEvidence, progressExplained, unattributedProgress, type VenueFillState } from './orderProgress.js';
 import {
+  authoritativeBoundary,
   isDiscrepancyConfirmed,
   isUnexplained,
   observeDiscrepancies,
@@ -266,7 +267,10 @@ type Adoption =
   | {
       readonly kind: 'ADMITTED';
       readonly mismatches: readonly UnexplainedMismatch[];
+      /** Момент границы — между первым и подтверждающим наблюдением */
       readonly observedAt: Timestamp;
+      /** Когда площадка впервые показала эти величины: раньше границы */
+      readonly firstObservedAt: Timestamp;
     }
   /** Не принимать; у каждой разницы — своя причина */
   | { readonly kind: 'WITHHELD'; readonly reasons: ReadonlyMap<AccountMismatch, PersistenceBlocker> };
@@ -292,9 +296,12 @@ function adoptionVerdict(input: AccountCorrectionPlanInput, comparison: AccountS
   const mismatches = candidates.map(({ mismatch }) => mismatch);
   if (blocker !== undefined) return withholdAdoption(mismatches, blocker);
 
-  const { evidence, policy, observedAt } = persistence;
-  if (candidates.every(({ identity }) => isDiscrepancyConfirmed(evidence, identity, policy))) {
-    return { kind: 'ADMITTED', mismatches, observedAt };
+  const { evidence, policy, startedAt } = persistence;
+  // Граница одна на все величины плана, поэтому отсчёт — от самой поздней из
+  // них: остальные к этому моменту уже были такими же.
+  const firstObservedAt = latest(candidates.map(({ identity }) => evidence.get(identity)?.firstObservedAt));
+  if (firstObservedAt !== undefined && candidates.every(({ identity }) => isDiscrepancyConfirmed(evidence, identity, policy))) {
+    return { kind: 'ADMITTED', mismatches, observedAt: authoritativeBoundary(firstObservedAt, startedAt), firstObservedAt };
   }
   return {
     kind: 'WITHHELD',
@@ -310,6 +317,19 @@ function adoptionVerdict(input: AccountCorrectionPlanInput, comparison: AccountS
       ]),
     ),
   };
+}
+
+/**
+ * Самый поздний момент.
+ *
+ * @param moments - Моменты; `undefined` пропускаются
+ * @returns Последний из них либо `undefined`, если их нет
+ */
+function latest(moments: readonly (Timestamp | undefined)[]): Timestamp | undefined {
+  return moments.reduce<Timestamp | undefined>(
+    (last, moment) => (moment !== undefined && (last === undefined || moment.isAfter(last)) ? moment : last),
+    undefined,
+  );
 }
 
 /**
@@ -555,7 +575,7 @@ function draftPlan(ctx: PlanContext, mode: DraftMode): Result<Draft, AccountStat
     );
   }
   for (const mismatch of ctx.fillMismatches) {
-    if (mismatch.classification !== 'CONFIRMED' || baselineVerdict(ctx, mismatch) !== 'REFUSED') continue;
+    if (mismatch.classification !== 'CONFIRMED' || baselineVerdict(mismatch) !== 'REFUSED') continue;
     decisions.defer(
       mismatch,
       'FILL_PRECEDES_BASELINE',
@@ -666,49 +686,35 @@ type Economics =
  * @remarks
  * ```text
  * ORDINARY        позже всех границ — обычный путь
- * PROVEN          раньше границы, но разница с площадкой включает его эффект:
- *                 в принятой величине его не было
+ * PROVEN          раньше границы, но доказано, что в принятой величине его нет
  * MONEY_ABSORBED  принят был только collateral, и деньги исполнения уже в нём,
- *                 а токены — нет: их и лот добавляет исполнение, деньги остаются
+ *                 а токены — нет: их и лот меняет исполнение, деньги остаются
  * REFUSED         эффект может быть уже учтён — не трогать
  * ```
  */
 type BaselineVerdict = 'ORDINARY' | 'PROVEN' | 'MONEY_ABSORBED' | 'REFUSED';
 
 /**
- * Решает судьбу исполнения относительно authoritative-границы.
+ * Решение matcher-а об исполнении относительно authoritative-границы.
  *
- * @param ctx - Контекст планирования
  * @param mismatch - Расхождение `DISCOVERED` или `VENUE_FAILED`
  * @returns Решение
  *
  * @remarks
- * Доказательство — только разница величин: matcher уже нашёл набор
- * исполнений, чей суммарный эффект ТОЧНО равен ей. Исполнение, которого в этом
- * наборе нет, считается учтённым: «сделка настоящая» не значит «её ещё не
- * посчитали».
- *
- * Количество обязано объясняться всегда. Деньги — тоже, кроме двух случаев:
- * их разница принимается целиком этим же планом (остаток), либо принят был
- * только collateral — тогда токены сделки в портфель не попадали, и отсутствие
- * разницы в деньгах значит, что деньги уже учтены.
+ * План его только читает: доказательство требует денег, токенов и прогресса
+ * заявок сразу, и всё это уже сопоставил matcher (`baselineEffect`). «Сделка
+ * настоящая» само по себе не значит «её ещё не посчитали».
  *
  * @example
  * ```typescript
  * // локально 8 → принято 10 → дошла покупка 2, у площадки по-прежнему 10
- * baselineVerdict(ctx, mismatch); // 'REFUSED'
+ * baselineVerdict(mismatch); // 'REFUSED'
  * ```
  */
-function baselineVerdict(ctx: PlanContext, mismatch: FillMismatch): BaselineVerdict {
+function baselineVerdict(mismatch: FillMismatch): BaselineVerdict {
   if (mismatch.precedesBaseline === undefined) return 'ORDINARY';
-  const key = String(mismatch.fillId);
-  const fill = ctx.venueFills.get(key) ?? ctx.localFills.get(key)?.fill;
-  const explains = (total: CollateralTotalMismatch | AssetQuantityMismatch | undefined): boolean =>
-    total?.explainedBy?.confirmed.some((fillId) => String(fillId) === key) ?? false;
-  if (fill === undefined || !explains(ctx.assetQuantity.get(assetIdToString(fill.tokenId)))) return 'REFUSED';
-  const total = ctx.collateralTotal;
-  if (explains(total) || (total !== undefined && isUnexplained(total))) return 'PROVEN';
-  return mismatch.kind === 'DISCOVERED' && mismatch.precedesBaseline === 'COLLATERAL' ? 'MONEY_ABSORBED' : 'REFUSED';
+  if (mismatch.baselineEffect === undefined) return 'REFUSED';
+  return mismatch.baselineEffect === 'MISSING' ? 'PROVEN' : 'MONEY_ABSORBED';
 }
 
 /** Импортируемое исполнение пакета. */
@@ -764,7 +770,7 @@ function economicsPackage(ctx: PlanContext): EconomicsPackage {
   const reverts: PackageRevert[] = [];
   for (const mismatch of ctx.fillMismatches) {
     if (mismatch.classification !== 'CONFIRMED') continue;
-    const verdict = baselineVerdict(ctx, mismatch);
+    const verdict = baselineVerdict(mismatch);
     if (verdict === 'REFUSED') continue; // отложено FILL_PRECEDES_BASELINE
     const key = String(mismatch.fillId);
     if (mismatch.kind === 'DISCOVERED') {
@@ -1019,8 +1025,15 @@ function planEconomics(
     if (followed !== undefined) return block('REVERT_NOT_PROVABLE', followed);
   }
   for (const { record, verdict } of reverts) {
-    const reverted = portfolio.revertFill(record.fill, record.positionBefore, beyondBaseline(verdict));
-    if (!reverted.ok) return block('REVERT_NOT_PROVABLE', reverted.error.message);
+    const { fill, positionBefore } = record;
+    const revert = (target: Portfolio, proof: ReturnType<typeof beyondBaseline>): Result<Portfolio, string> => {
+      const result = target.revertFill(fill, positionBefore, proof);
+      return result.ok ? result : Err(result.error.message);
+    };
+    const reverted = verdict === 'MONEY_ABSORBED'
+      ? withMoneyAbsorbed(ctx, portfolio, fill, fill.getNetCashFlow().amount.value().negated(), revert)
+      : revert(portfolio, beyondBaseline(verdict));
+    if (!reverted.ok) return block('REVERT_NOT_PROVABLE', reverted.error);
     portfolio = reverted.value;
   }
 
@@ -1058,7 +1071,9 @@ function planEconomics(
     // эффекта в нём нет по построению, а итог сверит проверка кандидата.
     const proof = beyondBaseline(residual?.movesBaselineFirst === true ? 'PROVEN' : verdict);
     const applied = verdict === 'MONEY_ABSORBED'
-      ? applyAbsorbedFill(ctx, portfolio, fill)
+      ? withMoneyAbsorbed(ctx, portfolio, fill, fill.getNetCashFlow().amount.value(), (target, proven) =>
+          applyImportedFill(ctx, target, fill, proven),
+        )
       : applyImportedFill(ctx, portfolio, fill, proof);
     if (!applied.ok) return block('DOMAIN_REJECTED', applied.error);
     portfolio = applied.value;
@@ -1251,7 +1266,7 @@ class AdoptedResidual {
         });
       }
       // Продажи пакета доказывают, что токены были уже тогда: позиция
-      // открывается не позже первого исполнения, а не в момент наблюдения.
+      // открывается не позже первого исполнения.
       const heldSince = this._imports.find((fill) => assetIdToString(fill.tokenId) === key)?.timestamp;
       const instrumentId = this._ctx.scopeAssets.get(key)?.instrumentId;
       if (instrumentId !== undefined && current.getPosition(instrumentId) === undefined) this._opened.add(key);
@@ -1297,21 +1312,26 @@ class AdoptedResidual {
    * @param portfolio - Портфель кандидата
    * @param mismatch - Разница количества
    * @param quantity - Принимаемое количество
-   * @param heldSince - Когда токены уже доказуемо были на аккаунте (если
-   *   это раньше наблюдения)
+   * @param soldAt - Первая сделка пакета по этому активу, если она доказывает,
+   *   что токены были уже тогда
    * @returns Портфель либо `DOMAIN_REJECTED`
    *
    * @remarks
-   * Идентификатор новой позиции выводится из инструмента и момента
-   * наблюдения: открывшего её факта нет, и подделывать его нельзя.
+   * Идентификатор новой позиции выводится из инструмента и момента границы:
+   * открывшего её факта нет, и подделывать его нельзя.
+   *
+   * Открыта она не границей, а первым наблюдением (или более ранней сделкой):
+   * тогда токены уже были. Датировать её границей значило бы объявить историей
+   * позиции момент, в который ничего не произошло, — и настоящая сделка между
+   * наблюдением и границей не легла бы в неё как «слишком ранняя».
    */
   private _adoptQuantity(
     portfolio: Portfolio,
     mismatch: AssetQuantityMismatch,
     quantity: Quantity,
-    heldSince?: Timestamp,
+    soldAt?: Timestamp,
   ): Result<Portfolio, EconomicsRefusal> {
-    const { observedAt } = this._adoption;
+    const { observedAt, firstObservedAt } = this._adoption;
     const key = assetIdToString(mismatch.asset);
     const positionId = asPositionId(`position:unattributed:${key}@${observedAt.toNumber()}`);
     if (positionId === undefined) return Err({ reason: 'DOMAIN_REJECTED', detail: `cannot derive a position id for ${key}` });
@@ -1320,7 +1340,7 @@ class AdoptedResidual {
       quantity,
       observedAt,
       positionId,
-      ...(heldSince === undefined ? {} : { heldSince }),
+      heldSince: soldAt?.isBefore(firstObservedAt) === true ? soldAt : firstObservedAt,
     });
     return adopted.ok ? adopted : Err({ reason: 'DOMAIN_REJECTED', detail: adopted.error.message });
   }
@@ -1352,12 +1372,16 @@ function beyondBaseline(verdict: BaselineVerdict): { readonly beyondBaseline?: B
 }
 
 /**
- * Применяет исполнение, деньги которого уже внутри принятого collateral.
+ * Применяет или откатывает исполнение, деньги которого уже внутри принятого
+ * collateral.
  *
  * @param ctx - Контекст планирования
  * @param portfolio - Портфель кандидата
- * @param fill - Подтверждённая сделка раньше границы collateral
- * @returns Портфель с лотом и токенами сделки и ПРЕЖНИМ collateral либо текст
+ * @param fill - Сделка раньше границы collateral
+ * @param effect - Как операция меняет деньги: `getNetCashFlow()` у импорта, со
+ *   знаком минус — у отката
+ * @param operation - Доменная операция; второй аргумент — доказательство для неё
+ * @returns Портфель с новыми токенами и лотами и ПРЕЖНИМ collateral либо текст
  *   отказа
  *
  * @remarks
@@ -1365,19 +1389,27 @@ function beyondBaseline(verdict: BaselineVerdict): { readonly beyondBaseline?: B
  * и приняла как необъяснённые, а токены — нет. Теперь сделка известна:
  *
  * ```text
- * токены, лот, цена   появляются из неё — выдумывать «неизвестный инвентарь» незачем
+ * токены, лот, цена   меняет она — выдумывать «неизвестный инвентарь» незачем
  * деньги              уже учтены; полный collateral до и после одинаков
  * граница collateral  не двигается: тот же принятый факт, того же момента
  * ```
  *
- * Покупке деньги возвращаются ДО применения (их на счёте уже нет), выручка
- * продажи убирается после.
+ * С откатом `FAILED` то же: возврат денег уже принят, и точный `revertFill`
+ * сохраняет прежние лоты. Принятое вместо него количество их стёрло бы.
+ *
+ * Операции, которая деньги списывает, они возвращаются ДО неё (на счёте их уже
+ * нет); полученное убирается после.
  */
-function applyAbsorbedFill(ctx: PlanContext, portfolio: Portfolio, fill: Fill): Result<Portfolio, string> {
+function withMoneyAbsorbed(
+  ctx: PlanContext,
+  portfolio: Portfolio,
+  fill: Fill,
+  effect: Amount,
+  operation: (target: Portfolio, proof: { readonly beyondBaseline: BeyondBaselineProof }) => Result<Portfolio, string>,
+): Result<Portfolio, string> {
   const observedAt = portfolio.baseline.collateralObservedAt;
   if (observedAt === undefined) return Err(`fill ${fill.id}: collateral was never adopted`);
   const total = portfolio.balance.total();
-  const effect = fill.getNetCashFlow().amount.value();
   const adoptTotal = (target: Portfolio, amount: Amount): Result<Portfolio, string> => {
     const money = MoneyService.create(amount, ctx.currency);
     if (!money.ok) return Err(`fill ${fill.id}: ${money.error.message}`);
@@ -1387,7 +1419,7 @@ function applyAbsorbedFill(ctx: PlanContext, portfolio: Portfolio, fill: Fill): 
 
   const funded = effect.isNegative() ? adoptTotal(portfolio, total.value().minus(effect)) : Ok(portfolio);
   if (!funded.ok) return funded;
-  const applied = applyImportedFill(ctx, funded.value, fill, { beyondBaseline: 'PROVEN_BY_VENUE' });
+  const applied = operation(funded.value, { beyondBaseline: 'PROVEN_BY_VENUE' });
   return applied.ok ? adoptTotal(applied.value, total.value()) : applied;
 }
 
