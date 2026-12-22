@@ -750,6 +750,7 @@ interface EarlyCandidate {
   readonly key: string;
   readonly assetKey: string;
   readonly boundary: BaselineBoundary;
+  readonly fact: Fill;
 }
 
 /** Разница одной величины и вклады исполнений в неё. */
@@ -789,11 +790,13 @@ interface ValueDifference {
  * ```
  *
  * Участвуют только сделки активов, количество которых иначе не объяснить:
- * сделка по сошедшемуся активу пропущенной быть не может. Если на четвёртом
- * шаге подходят две сделки одного актива, которая из них пропущена, неизвестно —
- * не доказана ни одна. Произвольные подмножества не перебираются: чем больше
- * вариантов, тем вероятнее случайное совпадение. Не доказанная разница остаётся
- * необъяснённой, и её примут повторные проходы, просто без цены.
+ * сделка по сошедшемуся активу пропущенной быть не может. Гипотеза доказана,
+ * только если то же самое нельзя объяснить без какой-то из её сделок
+ * ({@link hasOtherExplanation}); если на четвёртом шаге подходят две сделки
+ * одного актива, не доказана ни одна. Сами гипотезы из произвольных подмножеств
+ * не строятся: чем больше вариантов, тем вероятнее случайное совпадение. Не
+ * доказанная разница остаётся необъяснённой, и её примут повторные проходы,
+ * просто без цены.
  *
  * Сначала ищется гипотеза, которая сводит и деньги; только потом — та, при
  * которой разница денег остаётся необъяснённой ({@link judgeEarly}). Каждый шаг
@@ -812,7 +815,7 @@ function settleEarlyFills(
     const fact = ctx.venueFills.get(key)?.fill ?? ctx.localFills.get(key)?.fill;
     const boundary = fact === undefined ? undefined : baselineOf(ctx, fact);
     if (!early || fact === undefined || boundary === undefined || settled.missing.has(key)) continue;
-    candidates.push({ key, assetKey: assetIdToString(fact.tokenId), boundary });
+    candidates.push({ key, assetKey: assetIdToString(fact.tokenId), boundary, fact });
   }
   if (candidates.length === 0) return Ok(settled);
 
@@ -879,19 +882,96 @@ function proveEarly(
   for (const moneyMayStayUnexplained of [false, true]) {
     for (const group of [open, ...byAsset.values()]) {
       const verdict = judgeEarly(ctx, evidence, group, settled, moneyMayStayUnexplained);
-      if (!verdict.ok || verdict.value !== undefined) return verdict;
+      if (!verdict.ok) return verdict;
+      if (verdict.value !== undefined && !hasOtherExplanation(ctx, open, group)) return verdict;
     }
     for (const group of byAsset.values()) {
       const proven: EarlyFills[] = [];
       for (const candidate of group) {
         const verdict = judgeEarly(ctx, evidence, [candidate], settled, moneyMayStayUnexplained);
         if (!verdict.ok) return verdict;
-        if (verdict.value !== undefined) proven.push(verdict.value);
+        if (verdict.value !== undefined && !hasOtherExplanation(ctx, open, [candidate])) proven.push(verdict.value);
       }
       if (proven.length === 1) return Ok(proven[0]);
     }
   }
   return Ok(undefined);
+}
+
+/**
+ * Сколько разных сумм ранних сделок просматривается в поисках другого объяснения.
+ *
+ * @remarks
+ * Одинаковые суммы сливаются, поэтому предел достижим только на десятке и более
+ * неразобранных ранних сделок разного размера. Тогда ничего не доказано:
+ * неоднозначность не исключена, а разницу примут повторные проходы.
+ */
+const MAX_EARLY_SUMS = 4096;
+
+/**
+ * Есть ли у разницы, объяснённой гипотезой, другое такое же объяснение.
+ *
+ * @param ctx - Контекст сравнения
+ * @param open - Сделки, судьба которых ещё не решена
+ * @param group - Сделки гипотезы: разницу они уже объясняют
+ * @returns `true`, если тот же эффект даёт набор, в котором какой-то сделки
+ *   гипотезы нет, либо если исключить такой набор не удалось
+ *
+ * @remarks
+ * Сходится сумма, а доказать нужно каждую сделку:
+ *
+ * ```text
+ * покупка 2, покупка 1, продажа 1 — все по 0.5; у площадки +2 токена, −1 pUSD
+ *   все три либо только первая   доказана лишь первая: пара гасит сама себя
+ * покупка 2, покупка 1, покупка 1 — все по 0.5; та же разница
+ *   первая либо две другие       не доказана ни одна
+ * ```
+ *
+ * Перебор здесь только ОПРОВЕРГАЕТ: гипотез он не добавляет, и случайное
+ * совпадение доказательством не становится. Наборы сравниваются сразу по
+ * деньгам и по количеству каждого актива scope.
+ *
+ * Сделки с границей `COLLATERAL` не перебираются: количество их актива не
+ * принималось, и токены в портфель заведомо не попадали.
+ */
+function hasOtherExplanation(
+  ctx: MatchContext,
+  open: readonly EarlyCandidate[],
+  group: readonly EarlyCandidate[],
+): boolean {
+  const claimed = new Set(group.map(({ key }) => key));
+  const pool = open.filter(({ boundary }) => boundary === 'INSTRUMENT');
+  if (!pool.some(({ key }) => claimed.has(key))) return false;
+  const assets = [...new Set(pool.map(({ assetKey }) => assetKey))].filter((assetKey) => ctx.scopeAssets.has(assetKey));
+
+  // Сумма — отличие набора от гипотезы: деньги и количества активов. Другое
+  // объяснение — нулевое отличие при пропущенной сделке гипотезы.
+  let sums: readonly EarlySum[] = [{ omitsClaimed: false, values: [] }];
+  for (const { key, assetKey, fact } of pool) {
+    const tokens = fact.getSignedQuantity().amount.value();
+    const effect = [fact.getNetCashFlow().amount.value(), ...assets.map((asset) => (asset === assetKey ? tokens : tokens.minus(tokens)))];
+    const isClaimed = claimed.has(key);
+    const next = new Map<string, EarlySum>();
+    for (const { omitsClaimed, values } of sums) {
+      const base = values.length === 0 ? effect.map((value) => value.minus(value)) : values;
+      const changed: EarlySum = {
+        omitsClaimed: omitsClaimed || isClaimed,
+        values: base.map((value, index) => (isClaimed ? value.minus(effect[index] ?? 0) : value.plus(effect[index] ?? 0))),
+      };
+      for (const sum of [{ omitsClaimed, values: base }, changed]) next.set(`${String(sum.omitsClaimed)}|${sum.values.join('|')}`, sum);
+    }
+    if (next.size > MAX_EARLY_SUMS) return true;
+    sums = [...next.values()];
+  }
+  return sums.some(({ omitsClaimed, values }) => omitsClaimed && values.every((value) => value.isZero()));
+}
+
+/** Отличие набора ранних сделок от гипотезы. */
+interface EarlySum {
+  /** В наборе нет хотя бы одной сделки гипотезы */
+  readonly omitsClaimed: boolean;
+  /** Отличие денег, затем количеств активов scope */
+  readonly values: readonly ReturnType<SignedQuantity['value']>[];
 }
 
 /**

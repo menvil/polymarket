@@ -318,6 +318,11 @@ export class AccountReconciler {
    *                           исхода не записал
    * ```
    *
+   * Проходы одного аккаунта вызывающий обязан выполнять по одному: иначе
+   * отложенный проход вернул бы свидетельства, последовательность которых уже
+   * прервал соседний отказ. Так работает `AccountReconciliationCoordinator`
+   * (single-flight на аккаунт) — единственный вызывающий в системе.
+   *
    * @example
    * ```typescript
    * const pass = await reconciler.reconcile(venueId, accountId, scope);

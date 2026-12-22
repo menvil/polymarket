@@ -227,6 +227,33 @@ describe('Portfolio: принятие факта площадки', () => {
       expect(Portfolio.create({ id, accountId, balance, positions, tokenBalances }).ok).toBe(false);
       expect(Portfolio.create({ id, accountId, balance, positions, tokenBalances, baseline }).ok).toBe(true);
     });
+
+    it('граница раньше самого неизвестного инвентаря — не портфель: сделка между ними учлась бы дважды', () => {
+      const { id, accountId, balance, positions, tokenBalances } = adoptUp(holding(), '10', 5);
+      const withBoundary = (seconds: number) =>
+        Portfolio.create({
+          id, accountId, balance, positions, tokenBalances,
+          baseline: { collateralObservedAt: undefined, instruments: new Map([[UP, { observedAt: at(seconds), realizedPnLComplete: true }]]) },
+        });
+      expect(withBoundary(4).ok).toBe(false);
+      expect(withBoundary(5).ok).toBe(true);
+      expect(withBoundary(6).ok).toBe(true);
+    });
+
+    it('граница принадлежит портфелю: изменить её через переданный объект нельзя', () => {
+      const { id, accountId, balance, positions, tokenBalances } = adoptUp(holding(), '10', 5);
+      const entry = { observedAt: at(5), realizedPnLComplete: false };
+      const restored = must(
+        Portfolio.create({
+          id, accountId, balance, positions, tokenBalances,
+          baseline: { collateralObservedAt: undefined, instruments: new Map([[UP, entry]]) },
+        }),
+      );
+      entry.realizedPnLComplete = true;
+      entry.observedAt = at(1);
+      expect(restored.isRealizedPnLComplete(UP)).toBe(false);
+      expect(restored.baseline.instruments.get(UP)?.observedAt.equals(at(5))).toBe(true);
+    });
   });
 
   describe('сделки после принятия', () => {
@@ -374,6 +401,17 @@ describe('Portfolio: принятие факта площадки', () => {
       expect(findBaselineDifference(empty, adopted, 'REGRESSED')).toBeUndefined();
       expect(findBaselineDifference(adoptUp(holding(), '10', 9).baseline, adopted)?.direction).toBe('REGRESSED');
       expect(findBaselineDifference(adopted, adopted)).toBeUndefined();
+    });
+
+    it('сдвиг одной границы вперёд не прячет регресса другой', () => {
+      const both = (up: number, down: number) => ({
+        collateralObservedAt: at(up),
+        instruments: new Map([
+          [UP, { observedAt: at(up), realizedPnLComplete: true }],
+          [DOWN, { observedAt: at(down), realizedPnLComplete: true }],
+        ]),
+      });
+      expect(findBaselineDifference(both(6, 6), both(9, 3), 'REGRESSED')).toEqual({ subject: String(DOWN), direction: 'REGRESSED' });
     });
 
     it('collateral сравнивается отдельно', () => {

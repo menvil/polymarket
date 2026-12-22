@@ -408,8 +408,33 @@ function passConditions(input: AccountStateMatchInput): readonly string[] {
     canonicalSet((scope.assetMarkets ?? []).map(({ asset, marketId }) => canonicalKey([assetIdToString(asset), String(marketId)]))),
     canonicalSet(venue.openOrders.map(orderFacts)),
     canonicalSet((input.resolvedOrders ?? []).map(orderFacts)),
-    canonicalSet(venue.recentFills.map(({ fill, metadata }) => canonicalKey([String(fill.id), metadata.tradeStatus]))),
+    canonicalSet(venue.recentFills.map(({ fill, metadata }) => fillFacts(fill, metadata.tradeStatus))),
   ];
+}
+
+/**
+ * Факты сделки площадки одной строкой.
+ *
+ * @param fill - Исполнение
+ * @param tradeStatus - Статус сделки
+ * @returns Канонический ключ: изменился любой факт — изменились условия прохода
+ *
+ * @remarks
+ * Факты одного `FillId` меняться не должны, но локальной записи, с которой их
+ * сверил бы matcher, у неразобранной сделки нет. Ответы, которые о ней
+ * расходятся, — не два наблюдения одного и того же.
+ */
+function fillFacts(fill: Fill, tradeStatus: string): string {
+  return canonicalKey([
+    String(fill.id),
+    tradeStatus,
+    assetIdToString(fill.tokenId),
+    fill.side,
+    fill.price.value().toString(),
+    fill.size.value().toString(),
+    fill.getNetCashFlow().amount.value().toString(),
+    fill.timestamp.toNumber().toString(),
+  ]);
 }
 
 /**

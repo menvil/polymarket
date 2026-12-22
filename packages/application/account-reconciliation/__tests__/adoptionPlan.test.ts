@@ -350,6 +350,15 @@ describe('9.1. известные сделки имеют приоритет', (
     expect(position?.realizedPnLComplete).toBe(false);
   });
 
+  it('пропущенная продажа и приход: принятый до неё остаток не делает её «слишком ранней»', () => {
+    const f = trade('f', 'SELL', '3', '0.9', 10);
+    const source = input(snapshot({ portfolio: holding('10') }), ups('8', '102.7', { fills: [venueFill(f, 'CONFIRMED')] }));
+    const built = correction(source);
+    expect(built.correction.fills.map(({ id }) => String(id))).toEqual(['f']);
+    expect(built.correction.portfolio.getPosition(instrumentOf(UP))?.quantity.value().toString()).toBe('8');
+    expect(cashOf(built.correction.portfolio)).toBe('102.7/102.7/0');
+  });
+
   it('старт на кошельке со старыми токенами: покупки в хвосте нет, продажа есть — сама продажа доказывает, что токены были', () => {
     const f = trade('f', 'SELL', '4', '0.9', 10);
     const source = input(snapshot({ portfolio: cash('100') }), ups('10', '103.6', { fills: [venueFill(f, 'CONFIRMED')] }));

@@ -184,6 +184,20 @@ describe('идентичность разницы', () => {
     expect(identities(traded)).not.toEqual(identities(quiet));
   });
 
+  it('площадка называет ту же сделку с другими фактами — другие условия', () => {
+    const world = (facts: Partial<Parameters<typeof fill>[0]>): AccountStateMatchInput => {
+      const local = must(base.local.portfolio.adoptInstrumentQuantity({ asset: UP, quantity: qty('10'), observedAt: at(60), positionId: asPositionId('p')! }));
+      const early = fill({ id: 'f', size: '1', price: '0.5', at: OBSERVED_FROM, ...facts });
+      return input(snapshot({ portfolio: local }), venue({ collateral: '150', balances: [[UP, '10'], [DOWN, '0']], fills: [venueFill(early, 'CONFIRMED')] }));
+    };
+    const same = identities(world({}));
+    expect(same).toHaveLength(1);
+    expect(identities(world({}))).toEqual(same);
+    for (const facts of [{ price: '0.6' }, { size: '2' }, { fee: '0.01' }, { side: 'SELL' as const }, { asset: DOWN }, { at: OBSERVED_FROM + 1 }]) {
+      expect(identities(world(facts))).not.toEqual(same);
+    }
+  });
+
   it('внешняя заявка площадки и другой ответ getOrderState — другие условия', () => {
     const quiet = deposit();
     const external: AccountStateMatchInput = {

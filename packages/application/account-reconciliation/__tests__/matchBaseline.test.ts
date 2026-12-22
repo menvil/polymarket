@@ -262,6 +262,50 @@ describe('ранних сделок несколько: судьба каждо�
     expect(mismatches(source).tokens?.explainedBy).toBeUndefined();
   });
 
+  describe('покупка и продажа, которые гасят друг друга', () => {
+    const one = buy('one', '1', 25);
+    const back = fill({ id: 'back', side: 'SELL', size: '1', price: '0.5', at: OBSERVED_FROM + 40_000 });
+
+    it('доказана только сделка, без которой не сходится: пара могла быть уже учтена', () => {
+      expect(effects(world('99', '12', [two, one, back]))).toEqual({ two: 'MISSING', one: undefined, back: undefined });
+    });
+
+    it('другого объяснения нет — доказаны обе, хоть стороны и разные', () => {
+      expect(effects(world('99', '12', [three, back]))).toEqual({ three: 'MISSING', back: 'MISSING' });
+    });
+
+    it('одна покупка неотличима от двух других — не доказана ни одна', () => {
+      const again = buy('again', '1', 35);
+      expect(effects(world('99', '12', [two, one, again]))).toEqual({ two: undefined, one: undefined, again: undefined });
+      // Другая цена пары — другие деньги: неоднозначности нет.
+      const dear = fill({ id: 'again', size: '1', price: '0.6', at: OBSERVED_FROM + 35_000 });
+      expect(effects(world('99', '12', [two, one, dear]))).toEqual({ two: 'MISSING', one: undefined, again: undefined });
+    });
+
+    it('те же деньги за другое количество — не то же объяснение', () => {
+      const cheap = fill({ id: 'cheap', size: '4', price: '0.25', at: OBSERVED_FROM + 35_000 });
+      expect(effects(world('99', '12', [two, cheap]))).toEqual({ two: 'MISSING', cheap: undefined });
+    });
+
+    it('слишком много разных сумм — неоднозначность не исключена, ничего не доказано', () => {
+      const many = Array.from({ length: 13 }, (_unused, index) => buy(`m${index}`, String(2 ** index), 25));
+      // 2 ** 13 − 1 токенов по 0.5: сходится ровно на всех.
+      const source = input(
+        snapshot({ portfolio: adoptedUp(holding('8', '10000'), '10') }),
+        venue({ collateral: '5904.5', balances: [[UP, '8201'], [DOWN, '0']], fills: many.map((item) => venueFill(item, 'CONFIRMED')) }),
+      );
+      expect(new Set(Object.values(effects(source)))).toEqual(new Set([undefined]));
+    });
+
+    it('количество не принималось: токены всех сделок в портфель не попадали', () => {
+      const source = input(
+        snapshot({ portfolio: adoptedMoney(holding('8'), '200') }),
+        venue({ collateral: '199', balances: [[UP, '10'], [DOWN, '0']], fills: [two, one, back].map((item) => venueFill(item, 'CONFIRMED')) }),
+      );
+      expect(effects(source)).toEqual({ two: 'MISSING', one: 'MISSING', back: 'MISSING' });
+    });
+  });
+
   it('приняты только деньги: купленное и проданное раньше не мешает новой сделке', () => {
     const roundTrip = [buy('b', '10', 10), fill({ id: 's', side: 'SELL', size: '10', price: '0.5', at: OBSERVED_FROM + 20_000 })];
     const next = buy('next', '2', 90);

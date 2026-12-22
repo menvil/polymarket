@@ -769,6 +769,9 @@ export class Position {
    * столько же → та же позиция
    * ```
    *
+   * Наблюдение старше последней сделки или прошлого принятия — отказ: нынешнюю
+   * позицию оно не описывает.
+   *
    * ### Почему при уменьшении нельзя снять лоты по FIFO
    *
    * FIFO описывает наши ПРОДАЖИ. Здесь продажи нет: токены могли уйти
@@ -802,6 +805,19 @@ export class Position {
             field: 'observedAt',
             observedAt: observedAt.toNumber(),
             updatedAt: this.updatedAt.toNumber(),
+            positionId: this.id,
+          },
+        })
+      );
+    }
+
+    if (this.unattributed !== undefined && observedAt.isBefore(this.unattributed.observedAt)) {
+      return Err(
+        new ValidationError('observedAt must be >= unattributed.observedAt: a newer observation is already adopted', {
+          context: {
+            field: 'observedAt',
+            observedAt: observedAt.toNumber(),
+            adoptedAt: this.unattributed.observedAt.toNumber(),
             positionId: this.id,
           },
         })

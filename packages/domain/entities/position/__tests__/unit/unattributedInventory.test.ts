@@ -159,6 +159,10 @@ describe('Position: инвентарь неизвестного происхож
     it('наблюдение раньше последней сделки её состояния не описывает', () => {
       const traded = sell(position(), 3, 0.6, 7).position;
       expect(traded.adoptQuantity(qty(9), at(5)).ok).toBe(false);
+      // Старше прошлого принятия — тоже: updatedAt его не помнит.
+      const adopted = must(position().adoptQuantity(qty(12), at(30)));
+      expect(adopted.adoptQuantity(qty(11), at(20)).ok).toBe(false);
+      expect(adopted.adoptQuantity(qty(11), at(30)).ok).toBe(true);
     });
   });
 

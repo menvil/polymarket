@@ -339,7 +339,7 @@ export class AccountReconciliationHealthState implements AccountReconciliationHe
       lastSuccessAt: at,
       verifiedAccountVersion: verification.accountVersion,
       ...(verification.scope === undefined ? {} : { verifiedScope: verification.scope }),
-      ...(verification.unresolvedFills === undefined ? {} : { unresolvedFills: verification.unresolvedFills }),
+      ...(verification.unresolvedFills === undefined ? {} : { unresolvedFills: Object.freeze([...verification.unresolvedFills]) }),
     });
   }
 

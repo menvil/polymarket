@@ -310,10 +310,10 @@ describe('outcome-активы scope', () => {
 
   it.each([
     ['актив связан с рынком дважды', [{ asset: UP, marketId: MARKET_A }, { asset: UP, marketId: MARKET_B }]],
-    ['связан актив, которого в scope нет', [{ asset: OTHER, marketId: MARKET_B }]],
+    ['связан актив, которого в scope нет', [{ asset: OTHER, marketId: MARKET_A }]],
   ])('%s → отказ', (_label, assetMarkets) => {
     const state = input(snapshot({ portfolio: portfolio({ available: '100' }) }), venue({ collateral: '100' }), {
-      scope: { marketIds: SCOPE.marketIds, assets: SCOPE.assets, assetMarkets },
+      scope: { marketIds: [MARKET_A, MARKET_B], assets: SCOPE.assets, assetMarkets },
     });
     expect(rejection(state)).toBe('INVALID_SCOPE');
   });

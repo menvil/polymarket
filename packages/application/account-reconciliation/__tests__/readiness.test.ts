@@ -28,6 +28,7 @@ import {
   type AccountReconciliationCoordinatorOptions,
   type AccountReconciliationRequestResult,
 } from '../src/index.js';
+import { AccountReconciliationHealthState } from '../src/health.js';
 import {
   ACCOUNT,
   DOWN,
@@ -37,12 +38,14 @@ import {
   SCOPE,
   UP,
   VENUE,
+  fill,
   instrumentOf,
   localOrder,
   portfolio,
   venue,
   venueOpenOrder,
 } from './helpers/matcherFixtures.js';
+import { ts } from './helpers/fixtures.js';
 import { cash, reserved } from './helpers/planFixtures.js';
 import { buildVenueRuntime, type VenueReconciliationRuntime } from './helpers/venueRuntime.js';
 
@@ -344,5 +347,15 @@ describe('R6. отказ цепочки после записанной корр
 
     expect(result.ok).toBe(false);
     expect(!result.ok && result.appliedCorrections).toEqual([]);
+  });
+});
+
+describe('health хранит собственную копию подтверждения', () => {
+  it('изменённый вызывающим список неразобранных сделок записанное не меняет', () => {
+    const health = new AccountReconciliationHealthState();
+    const unresolvedFills = [fill({ id: 'late', size: '1' }).id];
+    health.recordSuccess(VENUE, ACCOUNT, { accountVersion: 7, unresolvedFills }, ts(1_000));
+    unresolvedFills.push(fill({ id: 'other', size: '1' }).id);
+    expect(health.get(VENUE, ACCOUNT).unresolvedFills?.map(String)).toEqual(['late']);
   });
 });

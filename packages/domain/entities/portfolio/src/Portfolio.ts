@@ -327,7 +327,12 @@ export class Portfolio {
       ? EMPTY_PORTFOLIO_BASELINE
       : Object.freeze({
           collateralObservedAt: params.baseline.collateralObservedAt,
-          instruments: new Map(params.baseline.instruments),
+          instruments: new Map(
+            [...params.baseline.instruments].map(([instrumentId, { observedAt, realizedPnLComplete }]) => [
+              instrumentId,
+              Object.freeze({ observedAt, realizedPnLComplete }),
+            ]),
+          ),
         });
   }
 
@@ -342,6 +347,7 @@ export class Portfolio {
    * - id не пустой
    * - accountId задан
    * - balance задан
+   * - у неизвестного инвентаря есть граница, и она не раньше него самого
    *
    * @example
    * ```typescript
@@ -1223,6 +1229,11 @@ export class Portfolio {
    * `observedAt` — и тогда, когда сумма уже совпадает: площадка подтвердила её
    * заново.
    *
+   * Сумма обязана включать все сделки, уже применённые к портфелю: времени
+   * последней из них для денег портфель не хранит и устаревший снимок отличить
+   * не может. Сверка это обеспечивает: любая сделка меняет версию аккаунта, а с
+   * ней наблюдения начинаются заново.
+   *
    * @example
    * ```typescript
    * // 100 = 70 + 30 под заявкой; площадка устойчиво сообщает 150
@@ -1751,6 +1762,19 @@ export class Portfolio {
           context: {
             instrumentId: String(instrumentId),
             unattributedQuantity: position.unattributedQuantity.value().toString(),
+          },
+        };
+      }
+      // Граница раньше самого неизвестного инвентаря пропустила бы исполнения
+      // между ними, хотя они уже внутри принятого количества.
+      const boundary = baseline.instruments.get(instrumentId)?.observedAt;
+      if (position.unattributed !== undefined && boundary?.isBefore(position.unattributed.observedAt) === true) {
+        return {
+          message: `Position ${String(instrumentId)} has unattributed inventory observed after the portfolio baseline for it`,
+          context: {
+            instrumentId: String(instrumentId),
+            baselineObservedAt: boundary.toISO(),
+            unattributedObservedAt: position.unattributed.observedAt.toISO(),
           },
         };
       }
