@@ -8,6 +8,7 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import { asPositionId } from '@polymarket/ids';
+import type { Portfolio } from '@polymarket/portfolio';
 import {
   accumulateEvidence,
   authoritativeBoundary,
@@ -28,6 +29,7 @@ import {
   fill,
   input,
   localOrder,
+  money,
   must,
   portfolio,
   qty,
@@ -300,10 +302,11 @@ describe('4.4. повторение ничего не доказывает ря�
       const adopted = (seconds: number) =>
         must(portfolio({ available: '109' }).adoptInstrumentQuantity({ asset: OTHER, quantity: qty('0'), observedAt: at(seconds), positionId: asPositionId('p')! }));
       const settled = fill({ id: 'sold', side: 'SELL', size: '10', price: '0.9', asset: OTHER, market: MARKET_B, at: OBSERVED_FROM + 10_000 });
-      const world = (boundary: number) =>
-        input(snapshot({ portfolio: adopted(boundary), fills: [record(settled, 'APPLIED')] }), venue({ collateral: '150' }));
-      expect(observe(world(60)).blocker).toBeUndefined();
-      expectBlocked(world(5), 'FILL_IN_FLIGHT');
+      const world = (local: Portfolio) => input(snapshot({ portfolio: local, fills: [record(settled, 'APPLIED')] }), venue({ collateral: '150' }));
+      expect(observe(world(adopted(60))).blocker).toBeUndefined();
+      expectBlocked(world(adopted(5)), 'FILL_IN_FLIGHT');
+      // Принятые деньги о токенах не говорят: такая сделка ещё может быть в пути.
+      expectBlocked(world(must(portfolio({ available: '100' }).adoptCollateralTotal(money('109'), at(60)))), 'FILL_IN_FLIGHT');
     });
 
     it('количеству другого актива она не помеха, своему — помеха', () => {
