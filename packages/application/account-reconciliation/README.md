@@ -336,6 +336,7 @@ RECOVERY / PROVENANCE     recent fills
 export interface AccountVenueStateScope {
   readonly marketIds: readonly MarketId[];
   readonly assets: readonly AuthoritativeOutcomeAssetId[];
+  readonly assetMarkets?: readonly ScopeAssetMarket[]; // { asset, marketId }
 }
 
 export interface IAccountVenueStateSource {
@@ -379,6 +380,12 @@ canonical-идентичность рынка в маршрутизации. П�
 marketIds   A, B, C, D
 assets      A.UP, A.DOWN, B.UP, B.DOWN, C.UP, C.DOWN, D.UP, D.DOWN
 ```
+
+`assetMarkets` называет рынок каждого актива. Из `AssetId` он не выводится, а
+без него «сделок нет» не отличить от «сделки не запрошены». Поле необязательно:
+без связи сверка работает, но необъяснённую разницу не подтверждает
+(`ASSET_MARKET_NOT_QUERIED`). Связь актива не из scope и две связи одного актива
+— `INVALID_SCOPE`.
 
 Источник обязан вернуть баланс **каждого** актива scope — даже нулевой:
 
@@ -1195,7 +1202,7 @@ RiskGuard, который сравнит текущую версию аккау�
 | событие | status | поля |
 | --- | --- | --- |
 | начат проход | не меняется | `lastAttemptAt`, `lastTrigger` |
-| verified `NO_OP`, версия всё ещё текущая | `READY` | `lastSuccessAt`, `verifiedAccountVersion`, `verifiedScope`; поля отказа и неполноты сняты |
+| verified `NO_OP`, версия всё ещё текущая | `READY` | `lastSuccessAt`, `verifiedAccountVersion`, `verifiedScope`, `unresolvedFills` (если есть; прежний список снят); поля отказа и неполноты сняты |
 | verified `NO_OP`, версия уже ушла | **не меняется** | как конфликт версий — свежий проход |
 | `DEFERRED` | `DEGRADED` | `lastIncompleteAt`, `incompleteReason: DEFERRED`, `deferralReasons`; `lastSuccessAt` не меняется |
 | `NO_OP`, локальные позиции вне scope | `DEGRADED` | `incompleteReason: INCOMPLETE_SCOPE` |
@@ -1239,6 +1246,10 @@ const coordinator = AccountReconciliationCoordinator.create({
 const result = await coordinator.request(venueId, accountId, 'STARTUP', {
   marketIds: [marketId],
   assets: [upAsset, downAsset],
+  assetMarkets: [
+    { asset: upAsset, marketId },
+    { asset: downAsset, marketId },
+  ],
 });
 if (result.ok && result.value.verified) {
   // состояние подтверждено площадкой на result.value.accountVersion
@@ -1255,8 +1266,8 @@ coordinator.health().get(venueId, accountId).status; // 'READY' | 'DEGRADED' | '
   резервом повторение ничего не доказывает, и разница остаётся `DEFERRED`
   сколько угодно проходов.
 - **Опоздавшая сделка, эффект которой мог уже войти в принятую величину, не
-  применяется** и держит `DEGRADED` (`FILL_PRECEDES_BASELINE`), пока видна в
-  `recentFills`.
+  применяется.** Если всё остальное совпало с площадкой, аккаунт `READY`, а
+  сделка видна в `health.unresolvedFills`.
 - **ACC-05 (старый `OPEN` после `CANCELED`)** — на этапе подключения
   источника приватных событий.
 - **Защитная проверка `unresolvedOrders` в `verified`.** План при
