@@ -123,7 +123,13 @@ import {
   OPEN_ORDER_STATUSES,
   type Order,
 } from '@polymarket/order';
-import { samePortfolioState, type Portfolio } from '@polymarket/portfolio';
+import {
+  fillPrecedesBaseline,
+  findBaselineDifference,
+  samePortfolioState,
+  type Portfolio,
+  type PortfolioBaselineDifference,
+} from '@polymarket/portfolio';
 import type { Position } from '@polymarket/position';
 import { Err, Ok, type Result } from '@polymarket/result';
 import type { Timestamp } from '@polymarket/timestamp';
@@ -132,6 +138,7 @@ import {
   AccountFillIdentityConflictError,
   AccountFillNotFoundError,
   AccountFillOrderLinkError,
+  AccountFillPrecedesBaselineError,
   AccountFillTransitionError,
   AccountIdentityMismatchError,
   AccountInstrumentResolutionError,
@@ -139,6 +146,7 @@ import {
   AccountOrderAccountMissingError,
   AccountOrderIdentityConflictError,
   AccountFillTerminalVenueStatusConflictError,
+  AccountPortfolioBaselineMismatchError,
   AccountPortfolioIdentityMismatchError,
   AccountReconciliationDuplicateEntryError,
   AccountReconciliationVersionConflictError,
@@ -544,6 +552,11 @@ export class AccountHotState implements AccountHotStateView {
       if (sameOrderState(stored.order, order)) return Ok(undefined);
     }
 
+    // После различения дубликата: устаревший портфель повтора не применяется и
+    // проверки не требует.
+    const baseline = validateBaseline(account, portfolio);
+    if (baseline !== undefined) return Err(baseline);
+
     account.commit({ portfolio, orders: [order] }, at);
     this._version += 1;
     return Ok(undefined);
@@ -573,6 +586,13 @@ export class AccountHotState implements AccountHotStateView {
    * производит эта мутация: по ней сверка откатывает несколько исполнений
    * в обратном порядке применения.
    *
+   * ### Исполнение не позже authoritative-границы
+   *
+   * Отвергается ({@link AccountFillPrecedesBaselineError}) и НЕ записывается:
+   * сверка уже приняла величину площадки, и эффект этого исполнения может быть
+   * внутри неё. Известный `FillId` проверяется раньше — повтор доставки
+   * учтённого исполнения остаётся no-op.
+   *
    * @example
    * ```typescript
    * state.applyFill(fill, portfolioAfter, orderAfter, createdAt);
@@ -592,6 +612,14 @@ export class AccountHotState implements AccountHotStateView {
     // дубликат доставки: портфель и заявка в нём УСТАРЕВШИЕ, применять их
     // нельзя, иначе повторный старый event откатил бы состояние назад.
     if (account.getFill(fill.id) !== undefined) return Ok(undefined);
+
+    // Новое исполнение не позже authoritative-границы: его эффект может быть
+    // уже внутри принятой величины. Портфель события здесь не спасает — его
+    // посчитал producer, у которого доказательства обратного нет.
+    const early = validateFillBeyondBaseline(account, fill, 'APPLY');
+    if (early !== undefined) return Err(early);
+    const baseline = validateBaseline(account, portfolio);
+    if (baseline !== undefined) return Err(baseline);
 
     // FIFO-провенанс: позиция ДО исполнения — собственное состояние аккаунта,
     // а не расчёт. Без неё откат SELL не восстановит закрытые лоты.
@@ -810,6 +838,13 @@ export class AccountHotState implements AccountHotStateView {
         break;
     }
 
+    // Откат исполнения, после которого сверка приняла величину площадки,
+    // вернул бы состояние, которого больше нет.
+    const early = validateFillBeyondBaseline(account, fill, 'REVERT');
+    if (early !== undefined) return Err(early);
+    const baseline = validateBaseline(account, portfolio);
+    if (baseline !== undefined) return Err(baseline);
+
     account.commit(
       {
         portfolio,
@@ -835,7 +870,8 @@ export class AccountHotState implements AccountHotStateView {
    * ```text
    * 1. аккаунт существует
    * 2. CAS: account.version === expectedAccountVersion
-   * 3. портфель принадлежит этому аккаунту на этой площадке
+   * 3. портфель принадлежит этому аккаунту на этой площадке и не теряет
+   *    authoritative-границу (`Portfolio.baseline`)
    * 4. каждая заявка — владелец, инструмент, неизменяемая идентичность
    * 5. каждое исполнение — владелец, площадка, инструмент, факт, переход
    *    (подтверждённые → CONFIRMED, откатываемые → REVERTED)
@@ -923,6 +959,10 @@ export class AccountHotState implements AccountHotStateView {
     // смена collateral аккаунта, а не коррекция, и молча она не проходит.
     const portfolioCurrency = validatePortfolioCurrency(venueId, accountId, account.portfolio, portfolio);
     if (portfolioCurrency !== undefined) return Err(portfolioCurrency);
+
+    // Сверка вправе сдвинуть authoritative-границу вперёд, но не потерять её.
+    const baseline = validateBaseline(account, portfolio, 'REGRESSED');
+    if (baseline !== undefined) return Err(baseline);
 
     const orders = prepareReconciledOrders(account, correction.orders);
     if (!orders.ok) return orders;
@@ -1447,6 +1487,69 @@ function validatePortfolioCurrency(
   const actual = next.balance.currency();
   if (actual === expected) return undefined;
   return new AccountPortfolioIdentityMismatchError('balanceCurrency', venueId, accountId, expected, actual);
+}
+
+/**
+ * Живое исполнение обязано быть позже authoritative-границы аккаунта.
+ *
+ * @param account - Аккаунт
+ * @param fill - Исполнение
+ * @param action - Что с ним делают
+ * @returns Ошибка либо `undefined`, если исполнение позже всех границ
+ *
+ * @remarks
+ * Граница берётся из ТЕКУЩЕГО портфеля аккаунта, а не из портфеля события:
+ * producer мог посчитать его ещё до коррекции.
+ *
+ * @example
+ * ```typescript
+ * const early = validateFillBeyondBaseline(account, fill, 'APPLY');
+ * if (early !== undefined) return Err(early);
+ * ```
+ */
+function validateFillBeyondBaseline(
+  account: AccountRuntimeState,
+  fill: Fill,
+  action: Extract<AccountFillAction, 'APPLY' | 'REVERT'>,
+): AccountFillPrecedesBaselineError | undefined {
+  const instrumentId = assetIdToInstrumentId(fill.tokenId);
+  if (instrumentId === undefined) return undefined; // уже отвергнуто _prepareFillEconomicEvent
+  const boundary = fillPrecedesBaseline(account.portfolio.baseline, instrumentId, fill.timestamp);
+  if (boundary === undefined) return undefined;
+  return new AccountFillPrecedesBaselineError(account.venueId, account.accountId, fill.id, action, boundary);
+}
+
+/**
+ * Портфель, который предлагают записать, знает authoritative-границу аккаунта.
+ *
+ * @param account - Аккаунт
+ * @param next - Предложенный портфель
+ * @param forbidden - Какое отличие недопустимо; по умолчанию любое (живое событие)
+ * @returns Ошибка либо `undefined`
+ *
+ * @remarks
+ * Живое событие CAS не несёт, поэтому портфель, посчитанный до коррекции,
+ * иначе молча её отменил бы. Границу двигает только сверка.
+ *
+ * @example
+ * ```typescript
+ * const mismatch = validateBaseline(account, portfolio);
+ * if (mismatch !== undefined) return Err(mismatch);
+ * ```
+ */
+function validateBaseline(
+  account: AccountRuntimeState,
+  next: Portfolio,
+  forbidden?: PortfolioBaselineDifference['direction'],
+): AccountPortfolioBaselineMismatchError | undefined {
+  const difference = findBaselineDifference(account.portfolio.baseline, next.baseline, forbidden);
+  if (difference === undefined) return undefined;
+  return new AccountPortfolioBaselineMismatchError(
+    account.venueId,
+    account.accountId,
+    difference.subject,
+    difference.direction,
+  );
 }
 
 /**

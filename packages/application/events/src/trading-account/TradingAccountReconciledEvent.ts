@@ -64,8 +64,9 @@
  * `planAccountCorrection` (`@polymarket/account-reconciliation`) строит
  * payload из локального снимка, фактов площадки и результата
  * `matchAccountState`: портфель — это локальный портфель, к которому
- * доменными операциями применены подтверждённые изменения. Переходный
- * `AccountReconciler` того же пакета пока публикует снимок старого источника
+ * доменными операциями применены подтверждённые изменения; публикует его
+ * `AccountReconciler`. Переходный `TransitionalAccountReconciler` того же
+ * пакета пока публикует снимок старого источника
  * (`IAccountReconciliationSource`) и будет удалён миграцией на новый путь.
  *
  * @example
@@ -108,6 +109,12 @@ export type TradingAccountReconciledEvent = MessageEnvelope<
      * `revertFill`, резервации) до публикации. Все инварианты `Portfolio`
      * (владение, `Position.quantity == available + reserved` токенов) уже
      * выполнены его конструктором.
+     *
+     * Величина, принятая у площадки без исполнений (`adoptCollateralTotal`,
+     * `adoptInstrumentQuantity`), отдельного поля в событии не имеет: в
+     * портфеле видно и инвентарь неизвестного происхождения, и момент, на
+     * который величина известна (`Portfolio.baseline`). В `fills` такого
+     * изменения нет — исполнения не было.
      */
     readonly portfolio: Portfolio;
     /**
