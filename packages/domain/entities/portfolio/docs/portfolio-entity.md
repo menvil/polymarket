@@ -46,7 +46,9 @@ public readonly balance: Balance;
 
 Позиция появляется, растёт и закрывается исполнением —
 `applyFill(fill, { positionId, reservedNotional })` — и возвращается назад
-только его точным откатом — `revertFill(fill, positionBefore)`. Нормализация
+только его точным откатом — `revertFill(fill, positionBefore)`. Единственное
+исключение — принятие величины площадки (см. [Принятие
+величин](#принятие-величин-площадки)), и оно меняет позицию вместе с токенами. Нормализация
 сохранена: закрытая позиция удаляется из карты, а не остаётся с нулём.
 
 **Откат — не встречная сделка.** Откат SELL встречной покупкой создал бы
@@ -184,6 +186,7 @@ readonly positions: ReadonlyMap<InstrumentId, Position>;
 packages/domain/entities/portfolio/
 └── src/
     ├── Portfolio.ts                    # Aggregate root
+    ├── portfolioBaseline.ts            # Моменты, на которые величины приняты у площадки
     ├── value-objects/
     │   ├── PortfolioId.ts              # Branded type
     │   └── index.ts
@@ -304,6 +307,9 @@ reservedTokens(id)      →  хранимая часть
 | `releaseTokens(id, qty)` | Отмена SELL — освободить токены |
 | `applyFill(fill, params)` | Исполнение — деньги, позиция и токены разом |
 | `revertFill(fill, positionBefore)` | Точный откат исполнения, доказанный повтором его шага |
+| `adoptInstrumentQuantity(params)` | Подтверждённое площадкой количество, которое исполнениями не объяснить |
+| `adoptCollateralTotal(total, observedAt)` | То же для полного collateral |
+| `isRealizedPnLComplete(id)` | Известен ли итог инструмента целиком, в том числе после закрытия |
 | `availableTokens(id)` / `reservedTokens(id)` | Чтение хранимых частей |
 
 **Жизненный цикл SELL ордера (симметрия с BUY):**
@@ -453,7 +459,67 @@ const getPrice = (id: InstrumentId): OutcomePrice | undefined => prices.get(id);
 // пропускают позиции без котировки
 const totalValue = getTotalValue(portfolio.getPositions(), getPrice, 'USDC');
 const totalPnL   = getTotalUnrealizedPnL(portfolio.getPositions(), getPrice);
+// totalPnL === undefined, если у котируемой позиции неизвестна себестоимость;
+// getTotalAttributedUnrealizedPnL — сумма только по известным лотам
 ```
+
+Рыночная стоимость от себестоимости не зависит и известна всегда.
+
+---
+
+## Принятие величин площадки
+
+### Проблема
+
+Депозит, перевод, redeem или merge меняют аккаунт без исполнения. `applyFill`
+для них нечем вызвать, а выдуманное исполнение дало бы ложные лоты, цену и
+прибыль.
+
+### Решение
+
+```text
+adoptCollateralTotal(total, observedAt)
+  available = total − reserved; резерв не меняется
+  резерв больше total → Err, а не урезанный резерв
+adoptInstrumentQuantity({ asset, quantity, observedAt, positionId })
+  Position.adoptQuantity + токены: available = quantity − reserved
+  ноль → позиция и токенный баланс удалены, без продажи и PnL
+```
+
+Обе операции записывают момент наблюдения в `portfolio.baseline`.
+
+### Граница: `baseline`
+
+Принятая величина уже содержит всё, что случилось до `observedAt`. Поэтому
+`applyFill` и `revertFill` отвергают исполнение не позже границы
+(`context.reason = 'FILL_PRECEDES_BASELINE'`):
+
+```text
+лоты 8 → принято 10 → опоздала покупка 2, исполненная до границы
+без границы: 12       с границей: Err, остаётся 10
+```
+
+Вызывающий может снять запрет параметром `beyondBaseline: 'PROVEN_BY_VENUE'` —
+только если разница с площадкой доказала, что эффекта в принятой величине нет.
+Откат исполнения раньше границы КОЛИЧЕСТВА запрещён и с доказательством:
+прежних лотов больше нет.
+
+`isRealizedPnLComplete(id)` читает ту же границу: неизвестный результат
+закрытой позиции помечается в ней и не забывается.
+
+```typescript
+const adopted = portfolio.adoptInstrumentQuantity({ asset, quantity: ten, observedAt, positionId });
+if (adopted.ok) {
+  adopted.value.getPosition(instrumentId)?.costBasisStatus; // 'PARTIAL'
+}
+```
+
+### Почему это сделано так?
+
+Граница живёт в портфеле, а не в пакете сверки: защищать от двойного учёта
+обязан тот, кто применяет исполнение, каким бы путём оно ни пришло. Кто и когда
+вправе принять величину, решает сверка —
+[`docs/guides/account-persistent-discrepancies.md`](../../../../../docs/guides/account-persistent-discrepancies.md).
 
 ---
 

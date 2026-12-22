@@ -33,7 +33,7 @@
 import type { FieldDifference } from '@polymarket/errors';
 import type { AccountFillStatus } from '@polymarket/account-state';
 import type { FillFactDifference, TradeStatus } from '@polymarket/fill';
-import type { AccountId, FillId, OrderId, VenueId } from '@polymarket/ids';
+import type { AccountId, AssetId, FillId, OrderId, VenueId } from '@polymarket/ids';
 import type { Order } from '@polymarket/order';
 import type { Money, Quantity } from '@polymarket/value-objects';
 import type { AuthoritativeOrderState, AuthoritativeOutcomeAssetId } from './AuthoritativeAccountState.js';
@@ -310,6 +310,8 @@ export type AccountFillMismatchKind =
 export interface FillMismatch {
   readonly subject: 'FILL';
   readonly fillId: FillId;
+  /** Outcome-актив сделки (по факту площадки) */
+  readonly asset: AssetId;
   readonly kind: AccountFillMismatchKind;
   readonly classification: AccountMismatchClass;
   /** Статус сделки на площадке */
@@ -318,6 +320,31 @@ export interface FillMismatch {
   readonly localStatus?: AccountFillStatus;
   /** Первое расхождение факта (только для `FACT_CONFLICT`) */
   readonly difference?: FillFactDifference;
+  /**
+   * Исполнение не позже authoritative-границы (`Portfolio.baseline`) — только
+   * для `DISCOVERED` и `VENUE_FAILED`.
+   *
+   * @remarks
+   * Факт подтверждён, но его эффект может быть уже внутри величины, которую
+   * сверка приняла у площадки. Применить или откатить его план вправе, только
+   * если matcher доказал обратное — см. `baselineEffect`. Совпадение разницы с
+   * его эффектом доказательством не является.
+   */
+  readonly precedesBaseline?: 'INSTRUMENT' | 'COLLATERAL';
+  /**
+   * Чего из эффекта такого исполнения в принятой величине НЕТ. Нет поля — не
+   * доказано ничего: не применять, не откатывать и обработанным не считать.
+   *
+   * @remarks
+   * ```text
+   * MISSING         ни денег, ни токенов: обычный импорт или откат
+   * MONEY_ABSORBED  деньги уже внутри принятого collateral, токенов нет:
+   *                 меняются только токены и лоты
+   * ```
+   *
+   * Решение одно на обе величины и принимается один раз — в matcher-е.
+   */
+  readonly baselineEffect?: 'MISSING' | 'MONEY_ABSORBED';
 }
 
 /** Одно расхождение — размеченное объединение по `subject`. */

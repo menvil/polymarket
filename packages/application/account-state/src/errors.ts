@@ -802,6 +802,84 @@ export class AccountReconciliationDuplicateEntryError extends TradingError {
   }
 }
 
+/**
+ * Живое исполнение не позже authoritative-границы аккаунта.
+ *
+ * @remarks
+ * Сверка приняла количество или деньги площадки, не найдя им объяснения.
+ * Исполнение, которое произошло до того наблюдения, могло быть его причиной:
+ * применить его — рискнуть учесть дважды, откатить — вернуть позицию, которую
+ * принятое количество отменило. Доказательства у живого события нет, поэтому
+ * оно отвергается ЦЕЛИКОМ: исполнение не записывается и обработанным не
+ * считается. Разобрать его может только сверка — по фактам площадки.
+ */
+export class AccountFillPrecedesBaselineError extends TradingError {
+  public readonly severity = 'critical' as const;
+
+  /**
+   * @param venueId - Площадка аккаунта
+   * @param accountId - Аккаунт
+   * @param fillId - Отвергнутое исполнение
+   * @param action - Что пытались сделать
+   * @param boundary - Чья граница: количества инструмента или денег
+   *
+   * @example
+   * ```typescript
+   * new AccountFillPrecedesBaselineError(venueId, accountId, fill.id, 'APPLY', 'INSTRUMENT');
+   * ```
+   */
+  constructor(
+    public readonly venueId: VenueId,
+    public readonly accountId: AccountId,
+    public readonly fillId: FillId,
+    public readonly action: AccountFillAction,
+    public readonly boundary: 'INSTRUMENT' | 'COLLATERAL',
+  ) {
+    super(
+      `Fill ${fillId} is not later than the authoritative ${boundary} baseline of trading account ` +
+        `${describeAccount(venueId, accountId)}; ${action} rejected — its effect may already be counted, ` +
+        'reconciliation has to resolve it',
+      { context: { ...accountContext(venueId, accountId), fillId, action, boundary } },
+    );
+  }
+}
+
+/**
+ * Портфель события расходится с authoritative-границей аккаунта.
+ *
+ * @remarks
+ * `REGRESSED` — портфель посчитан от состояния до коррекции: записать его
+ * значило бы отменить и коррекцию, и защиту от повторного учёта. `ADVANCED` в
+ * живом событии — границу двигает не сверка, то есть в обход CAS.
+ */
+export class AccountPortfolioBaselineMismatchError extends TradingError {
+  public readonly severity = 'critical' as const;
+
+  /**
+   * @param venueId - Площадка аккаунта
+   * @param accountId - Аккаунт
+   * @param subject - `COLLATERAL` либо инструмент
+   * @param direction - Куда сдвинута граница
+   *
+   * @example
+   * ```typescript
+   * new AccountPortfolioBaselineMismatchError(venueId, accountId, 'COLLATERAL', 'REGRESSED');
+   * ```
+   */
+  constructor(
+    public readonly venueId: VenueId,
+    public readonly accountId: AccountId,
+    public readonly subject: string,
+    public readonly direction: 'REGRESSED' | 'ADVANCED',
+  ) {
+    super(
+      `Portfolio of trading account ${describeAccount(venueId, accountId)} has a ${direction} authoritative ` +
+        `baseline of ${subject}: it was not computed from the current account state`,
+      { context: { ...accountContext(venueId, accountId), subject, direction } },
+    );
+  }
+}
+
 /** Любой отказ приватного состояния аккаунта. */
 export type AccountStateError =
   | AccountAlreadyInitializedError
@@ -816,5 +894,7 @@ export type AccountStateError =
   | AccountFillNotFoundError
   | AccountFillTransitionError
   | AccountFillTerminalVenueStatusConflictError
+  | AccountFillPrecedesBaselineError
+  | AccountPortfolioBaselineMismatchError
   | AccountReconciliationVersionConflictError
   | AccountReconciliationDuplicateEntryError;

@@ -41,6 +41,7 @@ import {
   type OrderId,
   type SupportedCurrency,
 } from '@polymarket/ids';
+import { fillPrecedesBaseline } from '@polymarket/portfolio';
 import { Err, Ok, type Result } from '@polymarket/result';
 import {
   MoneyService,
@@ -74,7 +75,7 @@ import type {
   ReserveEvidence,
 } from './accountStateComparison.js';
 import { AccountStateMatchError, type AccountStateMatchErrorReason } from './errors.js';
-import { orderProgressEvidence, progressExplained, type OrderProgressEvidence } from './orderProgress.js';
+import { orderProgressEvidence, progressExplained, type OrderProgressEvidence, type VenueFillState } from './orderProgress.js';
 
 /**
  * Вход matcher-а: один согласованный локальный снимок и один проход площадки.
@@ -145,7 +146,10 @@ export type AccountStateMatchResult = Result<AccountStateComparison, AccountStat
  *    `Σ (size − filledSize)` по живым SELL против `TokenBalance.reserved`.
  *    SELL вне scope токенный учёт не трогает — актив попадает в
  *    `unverifiedAssets`.
- * 7. Расхождения сортируются канонически — результат не зависит от порядка
+ * 7. Исполнение раньше authoritative-границы объясняет разницы, только если
+ *    независимый от них факт доказывает, что в принятую величину оно не вошло
+ *    (см. `settleEarlyFills`).
+ * 8. Расхождения сортируются канонически — результат не зависит от порядка
  *    входных массивов.
  *
  * @example
@@ -163,13 +167,15 @@ export function matchAccountState(input: AccountStateMatchInput): AccountStateMa
   const ctx = context.value;
 
   const orderMismatches = compareOrders(ctx);
-  const fillMismatches = compareFills(ctx);
+  const early = settleEarlyFills(ctx, orderMismatches);
+  if (!early.ok) return early;
+  const fillMismatches = compareFills(ctx, early.value);
 
   const reserved = compareCollateralReserved(ctx, orderMismatches);
   if (!reserved.ok) return reserved;
-  const total = compareCollateralTotal(ctx);
+  const total = compareCollateralTotal(ctx, early.value);
   if (!total.ok) return total;
-  const assets = compareAssets(ctx, orderMismatches);
+  const assets = compareAssets(ctx, orderMismatches, early.value);
   if (!assets.ok) return assets;
 
   const mismatches: AccountMismatch[] = [
@@ -225,7 +231,7 @@ interface MatchContext {
   /** Локальные исполнения по строке `FillId` */
   readonly localFills: ReadonlyMap<string, AccountFillRecord>;
   /** Исполнения площадки по строке `FillId` */
-  readonly venueFills: ReadonlyMap<string, VenueFill>;
+  readonly venueFills: ReadonlyMap<string, VenueFillState>;
 }
 
 /** Актив scope с его инструментом и балансом площадки. */
@@ -233,12 +239,6 @@ interface ScopeAsset {
   readonly asset: AuthoritativeOutcomeAssetId;
   readonly instrumentId: InstrumentId;
   readonly venueQuantity: Quantity;
-}
-
-/** Исполнение площадки с его статусом. */
-interface VenueFill {
-  readonly fill: Fill;
-  readonly tradeStatus: TradeStatus;
 }
 
 /**
@@ -288,6 +288,13 @@ function prepareContext(input: AccountStateMatchInput): Result<MatchContext, Acc
     if (venueQuantity === undefined) return fail('ASSET_BALANCE_MISSING', `venue returned no balance for scope asset ${key}`);
     scopeAssets.set(key, { asset, instrumentId, venueQuantity });
   }
+  const linkedAssets = new Set<string>();
+  for (const { asset, marketId } of scope.assetMarkets ?? []) {
+    const key = assetIdToString(asset);
+    if (!scopeAssets.has(key)) return fail('INVALID_SCOPE', `scope links asset ${key} to market ${marketId}, but does not list the asset`);
+    if (linkedAssets.has(key)) return fail('INVALID_SCOPE', `scope links asset ${key} to a market twice`);
+    linkedAssets.add(key);
+  }
   for (const key of balances.keys()) {
     if (!scopeAssets.has(key)) return fail('ASSET_BALANCE_OUTSIDE_SCOPE', `venue returned a balance for asset ${key} outside scope`);
   }
@@ -309,7 +316,7 @@ function prepareContext(input: AccountStateMatchInput): Result<MatchContext, Acc
     localFills.set(String(record.fill.id), record);
   }
 
-  const venueFills = new Map<string, VenueFill>();
+  const venueFills = new Map<string, VenueFillState>();
   for (const { fill, metadata } of venue.recentFills) {
     const key = String(fill.id);
     if (venueFills.has(key)) return fail('DUPLICATE_VENUE_FILL', `venue listed fill ${key} twice`);
@@ -591,14 +598,20 @@ function findOrderFactDifference(
  * Сравнивает исполнения `recentFills` с локальными записями по `FillId`.
  *
  * @param ctx - Контекст сравнения
+ * @param early - Решение об исполнениях раньше authoritative-границы
  * @returns Расхождения исполнений в порядке строки `FillId`
  */
-function compareFills(ctx: MatchContext): FillMismatch[] {
+function compareFills(ctx: MatchContext, early: EarlyFills): FillMismatch[] {
   const mismatches: FillMismatch[] = [];
   for (const key of [...ctx.venueFills.keys()].sort()) {
     const venue = ctx.venueFills.get(key);
     if (venue === undefined) continue;
-    const mismatch = compareFill(ctx.localFills.get(key), venue);
+    const boundary = baselineOf(ctx, venue.fill);
+    const effect = early.missing.has(key) ? 'MISSING' : early.moneyAbsorbed.has(key) ? 'MONEY_ABSORBED' : undefined;
+    const mismatch = compareFill(ctx.localFills.get(key), venue, {
+      ...(boundary === undefined ? {} : { precedesBaseline: boundary }),
+      ...(boundary === undefined || effect === undefined ? {} : { baselineEffect: effect }),
+    });
     if (mismatch !== undefined) mismatches.push(mismatch);
   }
   return mismatches;
@@ -609,6 +622,8 @@ function compareFills(ctx: MatchContext): FillMismatch[] {
  *
  * @param local - Локальная запись (если есть)
  * @param venue - Исполнение площадки со статусом сделки
+ * @param early - Отметка об authoritative-границе; пусто, если исполнение позже
+ *   неё. Граница меняет не класс факта, а то, можно ли применить его эффект
  * @returns Расхождение либо `undefined`
  *
  * @remarks
@@ -630,13 +645,17 @@ function compareFills(ctx: MatchContext): FillMismatch[] {
  *                   любой другой              FINALITY_CONFLICT  CONFLICT
  * ```
  */
-function compareFill(local: AccountFillRecord | undefined, venue: VenueFill): FillMismatch | undefined {
+function compareFill(
+  local: AccountFillRecord | undefined,
+  venue: VenueFillState,
+  early: Pick<FillMismatch, 'precedesBaseline' | 'baselineEffect'>,
+): FillMismatch | undefined {
   const { fill, tradeStatus } = venue;
-  const base = { subject: 'FILL' as const, fillId: fill.id, tradeStatus };
+  const base = { subject: 'FILL' as const, fillId: fill.id, asset: fill.tokenId, tradeStatus };
 
   if (local === undefined) {
     if (tradeStatus === 'FAILED') return undefined;
-    return { ...base, kind: 'DISCOVERED', classification: tradeStatus === 'CONFIRMED' ? 'CONFIRMED' : 'IN_FLIGHT' };
+    return { ...base, ...early, kind: 'DISCOVERED', classification: tradeStatus === 'CONFIRMED' ? 'CONFIRMED' : 'IN_FLIGHT' };
   }
 
   const withLocal = { ...base, localStatus: local.status };
@@ -649,8 +668,50 @@ function compareFill(local: AccountFillRecord | undefined, venue: VenueFill): Fi
   }
   if (local.status !== 'APPLIED') return undefined;
   if (tradeStatus === 'CONFIRMED') return { ...withLocal, kind: 'VENUE_CONFIRMED', classification: 'CONFIRMED' };
-  if (tradeStatus === 'FAILED') return { ...withLocal, kind: 'VENUE_FAILED', classification: 'CONFIRMED' };
+  if (tradeStatus === 'FAILED') return { ...withLocal, ...early, kind: 'VENUE_FAILED', classification: 'CONFIRMED' };
   return undefined;
+}
+
+/**
+ * Согласован ли локальный учёт с исполнением площадки.
+ *
+ * @param local - Локальная запись исполнения; `undefined` — записи нет
+ * @param venue - Факт исполнения и статус сделки
+ * @returns `true`, если разбирать больше нечего: `compareFill` расхождения не
+ *   находит либо площадка лишь подтвердила уже учтённое
+ * @throws Не бросает
+ *
+ * @example
+ * ```typescript
+ * isFillSettled(undefined, { fill, tradeStatus: 'CONFIRMED' }); // false — не применено
+ * isFillSettled(undefined, { fill, tradeStatus: 'FAILED' });    // true — и не нужно
+ * ```
+ */
+export function isFillSettled(local: AccountFillRecord | undefined, venue: VenueFillState): boolean {
+  const mismatch = compareFill(local, venue, {});
+  return mismatch === undefined || mismatch.kind === 'VENUE_CONFIRMED';
+}
+
+/** Чья authoritative-граница не раньше исполнения. */
+type BaselineBoundary = NonNullable<ReturnType<typeof fillPrecedesBaseline>>;
+
+/**
+ * Authoritative-граница, не раньше которой лежит исполнение.
+ *
+ * @param ctx - Контекст сравнения
+ * @param fill - Исполнение
+ * @returns Граница локального портфеля либо `undefined`, если исполнение позже
+ *
+ * @example
+ * ```typescript
+ * baselineOf(ctx, venue.fill); // 'INSTRUMENT' — количество принято позже этой сделки
+ * ```
+ */
+function baselineOf(ctx: MatchContext, fill: Fill): BaselineBoundary | undefined {
+  const instrumentId = assetIdToInstrumentId(fill.tokenId);
+  return instrumentId === undefined
+    ? undefined
+    : fillPrecedesBaseline(ctx.local.portfolio.baseline, instrumentId, fill.timestamp);
 }
 
 /**
@@ -679,6 +740,328 @@ function compareFill(local: AccountFillRecord | undefined, venue: VenueFill): Fi
  */
 function isFinalityConflict(localStatus: AccountFillStatus, tradeStatus: TradeStatus): boolean {
   return (localStatus === 'CONFIRMED' && tradeStatus !== 'CONFIRMED') || (localStatus === 'REVERTED' && tradeStatus !== 'FAILED');
+}
+
+// ────────────────────────────────────────────────────────────
+// Исполнения раньше authoritative-границы
+// ────────────────────────────────────────────────────────────
+
+/**
+ * Что доказано об исполнениях раньше authoritative-границы.
+ *
+ * @remarks
+ * Исполнение, которого нет ни в одном наборе, не доказано: его эффект мог уже
+ * войти в принятую величину, и разницу им не объясняют.
+ */
+interface EarlyFills {
+  /** Эффекта нет ни в деньгах, ни в токенах */
+  readonly missing: ReadonlySet<string>;
+  /** Деньги уже внутри принятого collateral, токенов нет */
+  readonly moneyAbsorbed: ReadonlySet<string>;
+}
+
+/** Исполнение раньше границы денег: количество его актива не принимали, судьба денег неизвестна. */
+interface EarlyCandidate {
+  readonly key: string;
+  readonly assetKey: string;
+}
+
+/** Разница одной величины и вклады исполнений в неё. */
+interface ValueDifference {
+  readonly difference: SignedQuantity;
+  readonly terms: readonly EffectTerm[];
+}
+
+/**
+ * Решает судьбу исполнений раньше authoritative-границы — один раз и сразу по
+ * деньгам и токенам.
+ *
+ * @param ctx - Контекст сравнения
+ * @param orderMismatches - Уже найденные расхождения заявок
+ * @returns Решение либо отказ арифметики
+ *
+ * @remarks
+ * ### Совпадение разницы — не доказательство
+ *
+ * Вошёл ли эффект такой сделки в принятую величину, из неё самой не видно, и
+ * разница с площадкой этого тоже не говорит:
+ *
+ * ```text
+ * принято 10 токенов и 100; опоздала покупка 2 @ 0.5; у площадки 12 и 99
+ *   сделки в принятом не было, она дошла только сейчас
+ *   сделка уже внутри 10 и 100, а потом пришли 2 токена и ушла 1
+ * ```
+ *
+ * Итог одинаков, а себестоимость двух токенов — нет: во втором случае 0.5 к ним
+ * не относится. Поэтому нужен факт, который от этой разницы не зависит. Он
+ * зависит от того, ЧТО у площадки принимали:
+ *
+ * ```text
+ * граница INSTRUMENT   количество актива принято: доказывает только прогресс
+ *                      заявки этой сделки ({@link fillsAheadOfOrders})
+ * граница COLLATERAL   приняты деньги, а количество актива — нет: оно и сейчас
+ *                      сумма известных операций, поэтому учтены ли в нём токены
+ *                      сделки, говорит локальная запись. Неизвестно лишь, внутри
+ *                      ли её деньги, а от этого ни количество, ни лот не зависят
+ * ```
+ *
+ * Не доказанная сделка разницу не объясняет. Разница остаётся необъяснённой, и
+ * её примут повторные проходы — верным количеством, но без цены.
+ *
+ * ### Граница COLLATERAL
+ *
+ * Локальное количество разошлось с площадкой на КАЖДУЮ такую сделку актива,
+ * поэтому сделки актива проверяются только вместе: «одна из двух» совпала бы
+ * лишь случайно. Активы независимы и разбираются по одному; участвуют те,
+ * количество которых без сделок не сходится.
+ *
+ * Сначала ищется актив, сделки которого сводят и деньги; только потом — тот, при
+ * котором разница денег остаётся необъяснённой ({@link judgeEarly}): её могут
+ * объяснить сделки следующего актива. Каждый шаг цикла решает судьбу хотя бы
+ * одной сделки, поэтому он конечен.
+ */
+function settleEarlyFills(
+  ctx: MatchContext,
+  orderMismatches: readonly OrderMismatch[],
+): Result<EarlyFills, AccountStateMatchError> {
+  let settled: EarlyFills = { missing: fillsAheadOfOrders(ctx, orderMismatches), moneyAbsorbed: new Set() };
+  const money = moneyDifference(ctx);
+  if (!money.ok) return money;
+  // Деньги меняет любая сделка, поэтому среди вкладов денег — все ранние.
+  const candidates: EarlyCandidate[] = [];
+  for (const { key } of money.value.terms) {
+    const fact = ctx.venueFills.get(key)?.fill ?? ctx.localFills.get(key)?.fill;
+    if (fact === undefined || baselineOf(ctx, fact) !== 'COLLATERAL' || settled.missing.has(key)) continue;
+    candidates.push({ key, assetKey: assetIdToString(fact.tokenId) });
+  }
+  if (candidates.length === 0) return Ok(settled);
+
+  const quantities = new Map<string, ValueDifference>();
+  for (const assetKey of ctx.scopeAssets.keys()) {
+    const quantity = quantityDifference(ctx, assetKey);
+    if (!quantity.ok) return quantity;
+    quantities.set(assetKey, quantity.value);
+  }
+
+  for (;;) {
+    const moneySettled = isSettled(ctx, money.value, settled, 'COLLATERAL');
+    if (!moneySettled.ok) return moneySettled;
+    const pending = new Set<string>();
+    for (const [assetKey, quantity] of quantities) {
+      const tokensSettled = isSettled(ctx, quantity, settled, 'QUANTITY');
+      if (!tokensSettled.ok) return tokensSettled;
+      if (!tokensSettled.value) pending.add(assetKey);
+    }
+    const open = candidates.filter(
+      ({ key, assetKey }) =>
+        !settled.missing.has(key) &&
+        !settled.moneyAbsorbed.has(key) &&
+        (ctx.scopeAssets.has(assetKey) ? pending.has(assetKey) : !moneySettled.value),
+    );
+    const next = proveEarly(ctx, { money: money.value, quantities, moneySettled: moneySettled.value }, open, settled);
+    if (!next.ok) return next;
+    if (next.value === undefined) return Ok(settled);
+    settled = next.value;
+  }
+}
+
+/** Разницы прохода, по которым судят ранние сделки. */
+interface EarlyEvidence {
+  readonly money: ValueDifference;
+  readonly quantities: ReadonlyMap<string, ValueDifference>;
+  /** Разницы денег нет либо она объяснена без ещё не решённых сделок */
+  readonly moneySettled: boolean;
+}
+
+/**
+ * Первый актив, все ранние сделки которого сходятся с площадкой.
+ *
+ * @param ctx - Контекст сравнения
+ * @param evidence - Разницы прохода
+ * @param open - Сделки, судьба которых ещё не решена
+ * @param settled - Уже решённое
+ * @returns Дополненное решение, `undefined` (не сошёлся ни один) либо отказ
+ *   арифметики
+ */
+function proveEarly(
+  ctx: MatchContext,
+  evidence: EarlyEvidence,
+  open: readonly EarlyCandidate[],
+  settled: EarlyFills,
+): Result<EarlyFills | undefined, AccountStateMatchError> {
+  const assets = new Set(open.map(({ assetKey }) => assetKey));
+  for (const moneyMayStayUnexplained of [false, true]) {
+    for (const asset of assets) {
+      const fills = open.filter(({ assetKey }) => assetKey === asset).map(({ key }) => key);
+      const verdict = judgeEarly(ctx, evidence, asset, fills, settled, moneyMayStayUnexplained);
+      if (!verdict.ok || verdict.value !== undefined) return verdict;
+    }
+  }
+  return Ok(undefined);
+}
+
+/**
+ * Сходятся ли ранние сделки актива с площадкой и где их деньги.
+ *
+ * @param ctx - Контекст сравнения
+ * @param evidence - Разницы прохода
+ * @param assetKey - Актив, количество которого у площадки не принимали
+ * @param fills - Все его ранние сделки, судьба которых не решена
+ * @param settled - Уже решённое
+ * @param moneyMayStayUnexplained - Допустимо ли, чтобы разница денег осталась
+ *   необъяснённой
+ * @returns Дополненное решение, `undefined` (не сошлись) либо отказ арифметики
+ *
+ * @remarks
+ * Количество актива обязано сойтись. Дальше решают деньги:
+ *
+ * ```text
+ * сошлись вместе со сделками   missing
+ * сошлись и без них            moneyAbsorbed: деньги уже внутри принятого
+ * не сошлись никак             missing: разницу денег план примет целиком
+ * ```
+ *
+ * Ошибка здесь безвредна: полный collateral после плана в любом случае равен
+ * площадке, а лот и цену даёт сама сделка. Количество актива вне scope не
+ * запрошено, поэтому о такой сделке судят по одним деньгам.
+ */
+function judgeEarly(
+  ctx: MatchContext,
+  evidence: EarlyEvidence,
+  assetKey: string,
+  fills: readonly string[],
+  settled: EarlyFills,
+  moneyMayStayUnexplained: boolean,
+): Result<EarlyFills | undefined, AccountStateMatchError> {
+  const missing: EarlyFills = { ...settled, missing: new Set([...settled.missing, ...fills]) };
+  const quantity = evidence.quantities.get(assetKey);
+  if (quantity !== undefined) {
+    const tokens = explainDifference(ctx, quantity.difference, selectTerms(quantity.terms, missing, 'QUANTITY'));
+    if (!tokens.ok) return tokens;
+    if (tokens.value === undefined) return Ok(undefined);
+  }
+
+  const money = explainDifference(ctx, evidence.money.difference, selectTerms(evidence.money.terms, missing, 'COLLATERAL'));
+  if (!money.ok) return money;
+  if (money.value !== undefined) return Ok(missing);
+  if (quantity === undefined) return Ok(undefined);
+  if (evidence.moneySettled) return Ok({ ...settled, moneyAbsorbed: new Set([...settled.moneyAbsorbed, ...fills]) });
+  return Ok(moneyMayStayUnexplained ? missing : undefined);
+}
+
+/**
+ * Ранние сделки, о которых говорит прогресс их собственной заявки.
+ *
+ * @param ctx - Контекст сравнения
+ * @param orderMismatches - Уже найденные расхождения заявок
+ * @returns `FillId` сделок, эффекта которых в принятой величине заведомо нет;
+ *   сделка позже границы среди них ничего не меняет — она и так обычная
+ *
+ * @remarks
+ * Величину у площадки принимают, только когда прогресс каждой заявки совпал
+ * (иначе — `ORDER_PROGRESS_UNEXPLAINED`), а растёт он в момент матчинга, раньше
+ * баланса. Поэтому, если площадка сейчас впереди локальной заявки РОВНО на
+ * размер её неучтённых сделок, при принятии их ещё не было:
+ *
+ * ```text
+ * заявка o: локально 0, у площадки 2; неучтённая сделка o — покупка 2
+ * → сделка пропущена, что бы ни показывали деньги рядом (депозит, перевод)
+ * ```
+ *
+ * Без этого правила сделку пришлось бы отложить, а с ней и прогресс заявки —
+ * и он не дал бы принять ни одну величину аккаунта.
+ *
+ * Прогресс растёт и от сделки в полёте, поэтому в сумму входят все, кроме
+ * `FAILED`. Неравенство размеров — не доказательство: чья-то сделка не видна. Не
+ * доказательство и прогресс заявки, терминальной локально: её состояние при
+ * принятии величины площадку не спрашивали.
+ */
+function fillsAheadOfOrders(ctx: MatchContext, orderMismatches: readonly OrderMismatch[]): ReadonlySet<string> {
+  const ahead = new Set<string>();
+  for (const { kind, classification, local, venue } of orderMismatches) {
+    if (kind !== 'STATE_DIFFERS' || classification !== 'CONFIRMED' || local === undefined || venue === undefined) continue;
+    if (!OPEN_ORDER_STATUSES.has(local.status) || !venue.filledSize.isGreaterThan(local.filledSize)) continue;
+    const uncounted = [...ctx.venueFills.entries()].filter(
+      ([key, { fill, tradeStatus }]) => fill.orderId === local.id && !ctx.localFills.has(key) && tradeStatus !== 'FAILED',
+    );
+    const size = uncounted.reduce((sum, [, { fill }]) => sum.plus(fill.size.value()), local.filledSize.value());
+    if (!size.equals(venue.filledSize.value())) continue;
+    for (const [key] of uncounted) ahead.add(key);
+  }
+  return ahead;
+}
+
+/**
+ * Разница полного collateral и вклады исполнений в неё.
+ *
+ * @param ctx - Контекст сравнения
+ * @returns Разница «площадка − локально» либо отказ арифметики
+ */
+function moneyDifference(ctx: MatchContext): Result<ValueDifference, AccountStateMatchError> {
+  const difference = signedDifference(ctx, ctx.venue.collateralBalance, ctx.local.portfolio.balance.total());
+  return difference.ok
+    ? Ok({ difference: difference.value, terms: effectTerms(ctx, (fill) => fill.getNetCashFlow().amount) })
+    : difference;
+}
+
+/**
+ * Разница количества актива scope и вклады исполнений в неё.
+ *
+ * @param ctx - Контекст сравнения
+ * @param assetKey - Строка актива scope
+ * @returns Разница «площадка − локально» либо отказ арифметики
+ */
+function quantityDifference(ctx: MatchContext, assetKey: string): Result<ValueDifference, AccountStateMatchError> {
+  const scoped = ctx.scopeAssets.get(assetKey);
+  const observed = scoped === undefined ? undefined : ctx.local.portfolio.getPosition(scoped.instrumentId)?.quantity;
+  const difference = signedDifference(ctx, scoped?.venueQuantity ?? Quantity.ZERO, observed ?? Quantity.ZERO);
+  return difference.ok
+    ? Ok({
+        difference: difference.value,
+        terms: effectTerms(ctx, (fill) => (assetIdToString(fill.tokenId) === assetKey ? fill.getSignedQuantity().amount : undefined)),
+      })
+    : difference;
+}
+
+/**
+ * Нет ли у величины необъяснённой разницы.
+ *
+ * @param ctx - Контекст сравнения
+ * @param value - Разница и вклады
+ * @param early - Решение о ранних сделках
+ * @param dimension - Какая это величина
+ * @returns `true`, если разницы нет либо её объясняют исполнения; отказ
+ *   арифметики
+ */
+function isSettled(
+  ctx: MatchContext,
+  value: ValueDifference,
+  early: EarlyFills,
+  dimension: ExplainedDimension,
+): Result<boolean, AccountStateMatchError> {
+  if (value.difference.isZero()) return Ok(true);
+  const explanation = explainDifference(ctx, value.difference, selectTerms(value.terms, early, dimension));
+  return explanation.ok ? Ok(explanation.value !== undefined) : explanation;
+}
+
+/**
+ * Вклады, которые участвуют в объяснении при данном решении о ранних сделках.
+ *
+ * @param terms - Все вклады величины
+ * @param early - Решение о ранних сделках
+ * @param dimension - Какая это величина
+ * @returns Обычные вклады и вклады пропущенных ранних сделок; у сделки с уже
+ *   учтёнными деньгами — только токены
+ */
+function selectTerms(
+  terms: readonly EffectTerm[],
+  early: EarlyFills,
+  dimension: ExplainedDimension,
+): readonly EffectTerm[] {
+  return terms.filter(
+    ({ key, early: isEarly }) =>
+      !isEarly || early.missing.has(key) || (dimension === 'QUANTITY' && early.moneyAbsorbed.has(key)),
+  );
 }
 
 // ────────────────────────────────────────────────────────────
@@ -816,6 +1199,7 @@ interface TotalComparison {
  * Полный collateral площадки против `Balance.total()`.
  *
  * @param ctx - Контекст сравнения
+ * @param early - Решение об исполнениях раньше authoritative-границы
  * @returns Расхождение (если есть) либо отказ арифметики
  *
  * @remarks
@@ -824,14 +1208,14 @@ interface TotalComparison {
  * исполнений (`Fill.getNetCashFlow()` — номинал и комиссия тейкера) — см.
  * {@link explainDifference}.
  */
-function compareCollateralTotal(ctx: MatchContext): Result<TotalComparison, AccountStateMatchError> {
+function compareCollateralTotal(ctx: MatchContext, early: EarlyFills): Result<TotalComparison, AccountStateMatchError> {
   const expected = ctx.venue.collateralBalance;
   const observed = ctx.local.portfolio.balance.total();
   if (sameMoney(expected, observed)) return Ok({});
 
-  const difference = signedDifference(ctx, expected, observed);
-  if (!difference.ok) return difference;
-  const explanation = explainDifference(ctx, difference.value, (fill) => fill.getNetCashFlow().amount);
+  const money = moneyDifference(ctx);
+  if (!money.ok) return money;
+  const explanation = explainDifference(ctx, money.value.difference, selectTerms(money.value.terms, early, 'COLLATERAL'));
   if (!explanation.ok) return explanation;
 
   return Ok({
@@ -873,6 +1257,7 @@ interface AssetsComparison {
  *
  * @param ctx - Контекст сравнения
  * @param orderMismatches - Уже найденные расхождения заявок
+ * @param early - Решение об исполнениях раньше authoritative-границы
  * @returns Ожидаемые разделения и расхождения в порядке строки актива
  *
  * @remarks
@@ -898,6 +1283,7 @@ interface AssetsComparison {
 function compareAssets(
   ctx: MatchContext,
   orderMismatches: readonly OrderMismatch[],
+  early: EarlyFills,
 ): Result<AssetsComparison, AccountStateMatchError> {
   const sellsByAsset = new Map<string, Quantity[]>();
   for (const order of ctx.liveOrders) {
@@ -930,11 +1316,9 @@ function compareAssets(
     });
 
     if (!venueQuantity.equals(observedQuantity)) {
-      const difference = signedDifference(ctx, venueQuantity, observedQuantity);
-      if (!difference.ok) return difference;
-      const explanation = explainDifference(ctx, difference.value, (fill) =>
-        assetIdToString(fill.tokenId) === key ? fill.getSignedQuantity().amount : undefined,
-      );
+      const quantity = quantityDifference(ctx, key);
+      if (!quantity.ok) return quantity;
+      const explanation = explainDifference(ctx, quantity.value.difference, selectTerms(quantity.value.terms, early, 'QUANTITY'));
       if (!explanation.ok) return explanation;
       mismatches.push({
         subject: 'ASSET_QUANTITY',
@@ -1013,6 +1397,9 @@ type UnknownReflection = 'MATCHED' | 'MINED' | 'RETRYING' | 'UNSEEN';
 /** Порядок групп при переборе гипотез. */
 const UNKNOWN_GROUPS: readonly UnknownReflection[] = ['MATCHED', 'MINED', 'RETRYING', 'UNSEEN'];
 
+/** Величина, разницу которой объясняют исполнения. */
+type ExplainedDimension = 'COLLATERAL' | 'QUANTITY';
+
 /** Куда попадает ненулевой вклад исполнения в объяснении. */
 type ExplanationCategory = 'inFlight' | 'confirmed' | 'conflicting';
 
@@ -1026,6 +1413,8 @@ interface EffectTerm {
   readonly venue: SignedQuantity;
   readonly reflection: VenueReflection;
   readonly category: ExplanationCategory;
+  /** Исполнение не позже authoritative-границы: участвует, только если доказано */
+  readonly early: boolean;
 }
 
 /**
@@ -1033,7 +1422,7 @@ interface EffectTerm {
  *
  * @param ctx - Контекст сравнения
  * @param difference - Наблюдаемая разница `venue − local`
- * @param effectOf - Эффект исполнения на сравниваемую величину; `undefined` — не влияет
+ * @param terms - Вклады исполнений ({@link effectTerms}, {@link selectTerms})
  * @returns Объяснение, `undefined` (не найдено) либо отказ арифметики
  *
  * @remarks
@@ -1054,13 +1443,15 @@ interface EffectTerm {
  * гипотеза, чья сумма вкладов РАВНА наблюдаемой разнице, — объяснение. Любая
  * разница на этот перебор не списывается: нет точного совпадения — нет
  * объяснения, и решать будет свежий проход.
+ *
+ * Исполнения раньше authoritative-границы сюда попадают, только если их эффекта
+ * в принятой величине нет — это решает {@link settleEarlyFills}.
  */
 function explainDifference(
   ctx: MatchContext,
   difference: SignedQuantity,
-  effectOf: (fill: Fill) => SignedQuantity | undefined,
+  terms: readonly EffectTerm[],
 ): Result<AccountFillExplanation | undefined, AccountStateMatchError> {
-  const terms = effectTerms(ctx, effectOf);
   const groups = UNKNOWN_GROUPS.filter((group) => terms.some((term) => term.reflection === group));
 
   for (let mask = 0; mask < 2 ** groups.length; mask += 1) {
@@ -1086,8 +1477,13 @@ function explainDifference(
  * Вклады исполнений в сравниваемую величину, в порядке строки `FillId`.
  *
  * @param ctx - Контекст сравнения
- * @param effectOf - Эффект исполнения на величину
- * @returns Вклады исполнений, влияющих на величину хотя бы на одной стороне
+ * @param effectOf - Эффект исполнения на величину; `undefined` — не влияет
+ * @returns Вклады исполнений, которые хоть при какой-то гипотезе не равны нулю
+ *
+ * @remarks
+ * Исполнение, учтённое локально ДО принятия количества инструмента, вклада не
+ * даёт вовсе: принятая величина заменила его эффект. Исполнение, одинаково
+ * учтённое обеими сторонами, — тоже: таких в долгой истории рынка большинство.
  */
 function effectTerms(ctx: MatchContext, effectOf: (fill: Fill) => SignedQuantity | undefined): EffectTerm[] {
   const keys = new Set<string>([...ctx.localFills.keys(), ...ctx.venueFills.keys()]);
@@ -1102,16 +1498,23 @@ function effectTerms(ctx: MatchContext, effectOf: (fill: Fill) => SignedQuantity
 
     const reflection = reflectionOf(local, venue);
     const conflicting = local !== undefined && venue !== undefined && findFillFactDifference(local.fill, venue.fill) !== undefined;
-    const fillId = (venue?.fill ?? local?.fill)?.id;
-    if (fillId === undefined) continue;
+    const fact = venue?.fill ?? local?.fill;
+    if (fact === undefined) continue;
+    const boundary = baselineOf(ctx, fact);
+    // Количество принято после этого исполнения: что бы с ним ни стало, его
+    // прежний эффект в локальной величине больше не лежит.
+    if (counted && boundary === 'INSTRUMENT') continue;
+    if (reflection === 'REFLECTED' && venueEffect !== undefined && localEffect?.equals(venueEffect) === true) continue;
+    if (reflection === 'NOT_REFLECTED' && localEffect === undefined) continue;
 
     terms.push({
       key,
-      fillId,
+      fillId: fact.id,
       ...(localEffect === undefined ? {} : { local: localEffect }),
       venue: venueEffect ?? SignedQuantity.ZERO,
       reflection,
       category: categoryOf(local, venue, reflection, conflicting),
+      early: boundary !== undefined,
     });
   }
   return terms;
@@ -1124,7 +1527,7 @@ function effectTerms(ctx: MatchContext, effectOf: (fill: Fill) => SignedQuantity
  * @param venue - Исполнение площадки
  * @returns Известное отражение либо группа гипотезы
  */
-function reflectionOf(local: AccountFillRecord | undefined, venue: VenueFill | undefined): VenueReflection {
+function reflectionOf(local: AccountFillRecord | undefined, venue: VenueFillState | undefined): VenueReflection {
   if (venue !== undefined) {
     if (venue.tradeStatus === 'CONFIRMED') return 'REFLECTED';
     if (venue.tradeStatus === 'FAILED') return 'NOT_REFLECTED';
@@ -1160,7 +1563,7 @@ function reflectionOf(local: AccountFillRecord | undefined, venue: VenueFill | u
  */
 function categoryOf(
   local: AccountFillRecord | undefined,
-  venue: VenueFill | undefined,
+  venue: VenueFillState | undefined,
   reflection: VenueReflection,
   conflicting: boolean,
 ): ExplanationCategory {

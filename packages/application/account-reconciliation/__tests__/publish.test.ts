@@ -223,6 +223,7 @@ async function setupTarget(
     corrections: options.corrections ?? runtime.projector,
     metadata: options.metadata ?? runtime.metadata,
     collateralDecimals: 6,
+    clock: runtime.clock,
   });
   const coordinator = AccountReconciliationCoordinator.create({ reconciler, accountState: runtime.view, clock: runtime.clock });
   return { runtime, reconciler, coordinator };

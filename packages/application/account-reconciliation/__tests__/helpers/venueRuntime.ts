@@ -17,7 +17,11 @@ import type { MessageMetadataGenerator } from '@polymarket/messages';
 import type { Order } from '@polymarket/order';
 import type { Portfolio } from '@polymarket/portfolio';
 import type { PaperClock } from '@polymarket/time';
-import { AccountReconciler, AccountReconciliationCoordinator } from '../../src/index.js';
+import {
+  AccountReconciler,
+  AccountReconciliationCoordinator,
+  type PersistentDiscrepancyPolicy,
+} from '../../src/index.js';
 import { FakeAccountVenueStateSource } from './FakeAccountVenueStateSource.js';
 import { buildRuntimeScaffold } from './runtimeScaffold.js';
 
@@ -52,11 +56,16 @@ export interface VenueReconciliationRuntime {
 /**
  * Собирает рантайм целевой сверки.
  *
- * @param options - Пределы координатора
+ * @param options - Пределы координатора и политика подтверждения
+ *   необъяснённых разниц (по умолчанию — политика пакета)
  * @returns Рантайм с пустым приватным состоянием и пустой площадкой
  */
 export function buildVenueRuntime(
-  options: { maxConsecutiveVersionConflicts?: number; maxVerificationPasses?: number } = {},
+  { persistence, ...options }: {
+    maxConsecutiveVersionConflicts?: number;
+    maxVerificationPasses?: number;
+    persistence?: PersistentDiscrepancyPolicy;
+  } = {},
 ): VenueReconciliationRuntime {
   const scaffold = buildRuntimeScaffold();
   const source = new FakeAccountVenueStateSource();
@@ -67,6 +76,8 @@ export function buildVenueRuntime(
     corrections: scaffold.projector,
     metadata: scaffold.metadata,
     collateralDecimals: 6,
+    clock: scaffold.clock,
+    ...(persistence === undefined ? {} : { persistence }),
   });
   const coordinator = AccountReconciliationCoordinator.create({
     reconciler,

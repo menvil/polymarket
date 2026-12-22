@@ -27,7 +27,9 @@ import {
   AccountReconciliationSourceError,
   type AccountReconciliationCoordinatorOptions,
   type AccountReconciliationRequestResult,
+  type UnresolvedFill,
 } from '../src/index.js';
+import { AccountReconciliationHealthState } from '../src/health.js';
 import {
   ACCOUNT,
   DOWN,
@@ -37,12 +39,14 @@ import {
   SCOPE,
   UP,
   VENUE,
+  fill,
   instrumentOf,
   localOrder,
   portfolio,
   venue,
   venueOpenOrder,
 } from './helpers/matcherFixtures.js';
+import { ts } from './helpers/fixtures.js';
 import { cash, reserved } from './helpers/planFixtures.js';
 import { buildVenueRuntime, type VenueReconciliationRuntime } from './helpers/venueRuntime.js';
 
@@ -242,7 +246,7 @@ describe('R4. ограниченный scope — не проверка всег�
     // Необъяснённая разница количества: инвентарь известен, лоты — нет.
     expect(summary(wide)).toEqual({ outcome: 'DEFERRED', verified: false, applied: 0 });
     expect(wide.ok && wide.value.plan?.deferred.map((item) => [item.mismatch.subject, item.reason])).toEqual([
-      ['ASSET_QUANTITY', 'NOT_CONFIRMED'],
+      ['ASSET_QUANTITY', 'AWAITING_CONFIRMATION'],
     ]);
     expect(runtime.coordinator.health().get(VENUE, ACCOUNT)).toMatchObject({ status: 'DEGRADED', incompleteReason: 'DEFERRED' });
   });
@@ -272,10 +276,12 @@ describe('R5. scope запроса копируется при постанов�
 
     const marketIds = [MARKET_A, MARKET_B];
     const assets = [UP, DOWN, OTHER];
-    const second = runtime.coordinator.request(VENUE, ACCOUNT, 'MANUAL', { marketIds, assets });
+    const assetMarkets = [{ asset: OTHER, marketId: MARKET_B }];
+    const second = runtime.coordinator.request(VENUE, ACCOUNT, 'MANUAL', { marketIds, assets, assetMarkets });
     // Запрос ещё в очереди: вызывающий переиспользует свои массивы.
     marketIds.pop();
     assets.splice(0, assets.length);
+    assetMarkets[0]!.marketId = MARKET_A;
     hold.release();
 
     expect(summary(await first)).toEqual({ outcome: 'NO_OP', verified: true, applied: 0 });
@@ -283,6 +289,7 @@ describe('R5. scope запроса копируется при постанов�
     const queued = runtime.source.scopes[1];
     expect(queued?.marketIds.map(String)).toEqual([String(MARKET_A), String(MARKET_B)]);
     expect(queued?.assets).toEqual([UP, DOWN, OTHER]);
+    expect(queued?.assetMarkets).toEqual([{ asset: OTHER, marketId: MARKET_B }]);
   });
 });
 
@@ -341,5 +348,28 @@ describe('R6. отказ цепочки после записанной корр
 
     expect(result.ok).toBe(false);
     expect(!result.ok && result.appliedCorrections).toEqual([]);
+  });
+});
+
+describe('health хранит собственную копию списка неразобранных сделок', () => {
+  const late: UnresolvedFill = { fill: fill({ id: 'late', size: '1' }), tradeStatus: 'CONFIRMED', reportedByLastPass: true };
+
+  it('изменённый вызывающим список записанное не меняет', () => {
+    const health = new AccountReconciliationHealthState();
+    const fills = [late];
+    health.recordUnresolvedFills(VENUE, ACCOUNT, fills);
+    fills.push({ ...late, fill: fill({ id: 'other', size: '1' }) });
+    expect(health.get(VENUE, ACCOUNT).unresolvedFills?.map((item) => String(item.fill.id))).toEqual(['late']);
+  });
+
+  it('список от статуса не зависит: ни успех, ни отказ его не трогают, пустой — убирает', () => {
+    const health = new AccountReconciliationHealthState();
+    health.recordUnresolvedFills(VENUE, ACCOUNT, [late]);
+    expect(health.get(VENUE, ACCOUNT).status).toBe('INITIALIZING');
+    health.recordSuccess(VENUE, ACCOUNT, { accountVersion: 7 }, ts(1_000));
+    expect(health.get(VENUE, ACCOUNT)).toMatchObject({ status: 'READY', unresolvedFills: [late] });
+    health.recordUnresolvedFills(VENUE, ACCOUNT, []);
+    expect(health.get(VENUE, ACCOUNT)).toMatchObject({ status: 'READY', verifiedAccountVersion: 7 });
+    expect(health.get(VENUE, ACCOUNT)).not.toHaveProperty('unresolvedFills');
   });
 });

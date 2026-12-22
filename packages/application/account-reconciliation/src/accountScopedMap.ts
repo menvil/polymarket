@@ -59,6 +59,24 @@ export class AccountScopedMap<T> {
   }
 
   /**
+   * Забирает значение пары: возвращает и удаляет.
+   *
+   * @param venueId - Площадка
+   * @param accountId - Аккаунт
+   * @returns Сохранённое значение либо `undefined`
+   *
+   * @example
+   * ```typescript
+   * const previous = evidence.take(venueId, accountId); // теперь пары нет
+   * ```
+   */
+  public take(venueId: VenueId, accountId: AccountId): T | undefined {
+    const value = this.get(venueId, accountId);
+    this._byVenue.get(venueId)?.delete(accountKey(accountId));
+    return value;
+  }
+
+  /**
    * Значение для пары; при отсутствии — создаёт и сохраняет.
    *
    * @param venueId - Площадка

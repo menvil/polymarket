@@ -631,6 +631,7 @@ sequenceDiagram
 2. CAS: version === expectedAccountVersion иначе AccountReconciliationVersionConflictError
 3. портфель — этого аккаунта на этой площадке и в валюте аккаунта
 4. каждая заявка:   владелец, инструмент, неизменяемая идентичность, без повторов
+   и не теряет authoritative-границу текущего (AccountPortfolioBaselineMismatchError)
 5. каждое исполнение: владелец, площадка, инструмент, валюта расчёта = валюта портфеля,
                       факт, переход, без повторов (подтверждённые → CONFIRMED,
                       revertedFills → REVERTED; один FillId — в одном списке)
@@ -685,6 +686,26 @@ Revert     APPLIED      → REVERTED, revertedAt = event time, revertReason из
 Коррекция работает только с осью рантайма (`AccountFillStatus`). Venue-ось
 (`venueStatus`, `venueStatusAt`) переносится как есть: `TRADING_ACCOUNT_*`
 по-прежнему меняют её только наблюдением площадки.
+
+### Граница принятых величин
+
+Коррекция может принять у площадки величину, которую исполнениями не объяснить
+(`Portfolio.baseline`: моменты, на которые приняты collateral и количество
+инструментов). С этого момента живой контур защищён от двойного учёта:
+
+| событие | правило | отказ |
+| --- | --- | --- |
+| `FILL_APPLIED` | исполнение позже границы своего инструмента и денег | `AccountFillPrecedesBaselineError` (`APPLY`) |
+| `FILL_REVERTED` | то же | `AccountFillPrecedesBaselineError` (`REVERT`) |
+| `ORDER_COMMITTED`, `FILL_*` | граница портфеля события та же, что у текущего | `AccountPortfolioBaselineMismatchError` |
+| `RECONCILED` | границу можно двигать вперёд, но не назад и не терять | `AccountPortfolioBaselineMismatchError` |
+
+Дубликат уже записанного исполнения остаётся no-op: он проверяется раньше.
+Отвергнутое исполнение не записывается и обработанным не считается — его судьбу
+решает следующая сверка.
+
+Проверка здесь не повторяет портфель: producer мог посчитать новый портфель от
+снимка, сделанного ДО коррекции, и сам портфель об этом не узнал бы.
 
 ### Почему не `JSON.stringify`
 
@@ -822,6 +843,7 @@ canonical `InstrumentId`, и состояние уже адресует им п�
    position         account.getPosition(instrumentId)
    availableTokens  account.portfolio.availableTokens(instrumentId)
    reservedTokens   account.portfolio.reservedTokens(instrumentId)
+   realizedPnLComplete  account.portfolio.isRealizedPnLComplete(instrumentId)
    orders           account.ordersForInstrument(instrumentId)
    openOrders       orders ∩ OPEN_ORDER_STATUSES
    fills            account.fillsForInstrument(instrumentId)
@@ -861,6 +883,13 @@ Collateral общий: `balance.available` уже уменьшен резерв�
 (`recentFills` из `@polymarket/account-reconciliation` — другое понятие).
 `AccountFillRecord` несёт обе оси — `AccountFillStatus` и `venueStatus`, — и
 `REVERTED`/`FAILED` тоже факты, которые потребителю нужно видеть.
+
+### Полнота истории — рядом с позицией
+
+`position.costBasisStatus` говорит, известна ли себестоимость текущего
+количества, `realizedPnLComplete` исхода — известен ли его итог целиком.
+Второе не выводится из позиции: закрытой позиции уже нет, а неизвестный
+результат остался.
 
 ### Снимок и версия
 
@@ -970,6 +999,7 @@ objects, и структурная заглушка проверяла бы не
 | `fillLifecycle.test.ts` | apply с заявкой и без, связь заявки и исполнения, дубликаты, конфликты факта (table-driven), `CONFIRMED`, `REVERTED`, запрещённые переходы |
 | `navigation.test.ts` | навигационные API, `getPosition` из портфеля, семантика и полнота `openOrders`, идемпотентность канонических коллекций |
 | `marketView.test.ts` | `buildMarketAccountView`: пустой аккаунт, раскладка по исходам строго через `instrumentId`, терминальные заявки только в `orders`, заявки другого рынка — только в `accountOpenOrders`, полная `AccountFillRecord` (обе оси), `MARKET_VENUE`, метаданные и порядок исходов, только чтение (отпечаток состояния + прокси обращений) |
+| `authoritativeBaseline.test.ts` | граница принятых величин: опоздавшие исполнения и откаты, дубликаты, портфель с потерянной или сдвинутой назад границей |
 | `versionsAndTime.test.ts` | глобальная и локальная версии, `metadata.createdAt` как единственный источник времени |
 | `atomicity.test.ts` | полный отпечаток состояния до и после 13 невалидных событий, `Err` из `publish()`, `stop()`/повторный `start()` |
 | `replayDeterminism.test.ts` | одна лента на двух свежих рантаймах даёт эквивалентное состояние |

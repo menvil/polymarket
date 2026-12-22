@@ -345,6 +345,7 @@ export class PolymarketAccountVenueStateSource implements IAccountVenueStateSour
     const balances = await this._readBalances(ownScope);
     if (!balances.ok) return fail(balances.error);
 
+    // Строго после балансов: порядок — часть контракта порта, а не случайность.
     const openOrders = await this._readOpenOrders();
     if (!openOrders.ok) return fail(openOrders.error);
 

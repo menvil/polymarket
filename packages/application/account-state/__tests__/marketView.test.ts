@@ -11,7 +11,7 @@
  * исходов совпадают с инструментами CTF-токенов фикстур.
  */
 import { describe, expect, it } from '@jest/globals';
-import { asInstrumentId, type AccountId, type InstrumentId, type VenueId } from '@polymarket/ids';
+import { asInstrumentId, asPositionId, type AccountId, type InstrumentId, type VenueId } from '@polymarket/ids';
 import { Market, MarketState } from '@polymarket/market';
 import type { Order } from '@polymarket/order';
 import { Portfolio, asPortfolioId } from '@polymarket/portfolio';
@@ -473,8 +473,34 @@ describe('H. только чтение', () => {
       'fillsForInstrument',
       'getPosition',
     ]);
-    const readPortfolioApi = new Set(['balance', 'availableTokens', 'reservedTokens']);
+    const readPortfolioApi = new Set(['balance', 'availableTokens', 'reservedTokens', 'isRealizedPnLComplete']);
     expect([...touchedAccount].filter((name) => !readAccountApi.has(name))).toEqual([]);
     expect([...touchedPortfolio].filter((name) => !readPortfolioApi.has(name))).toEqual([]);
+  });
+});
+
+describe('I. неизвестная история видна потребителю рынка', () => {
+  it('открытая позиция — своим costBasisStatus, исчезнувшая — признаком неполного PnL', async () => {
+    const held = await seed((accountId) => {
+      const known = portfolioWith(
+        accountId,
+        new Map([
+          [UP_INSTRUMENT, { quantity: 40, reserved: 0 }],
+          [DOWN_INSTRUMENT, { quantity: 25, reserved: 0 }],
+        ]),
+      );
+      const observedAt = ts(1_700_000_200_000);
+      const positionId = asPositionId('position-1')!;
+      const grown = must(known.adoptInstrumentQuantity({ asset: UP_TOKEN, quantity: qty(50), observedAt, positionId }));
+      return must(grown.adoptInstrumentQuantity({ asset: DOWN_TOKEN, quantity: qty(0), observedAt, positionId }));
+    });
+
+    const [up, down] = viewOf(accountOf(held.view, held.accountId), binaryMarket()).outcomes;
+    expect(up?.position?.costBasisStatus).toBe('PARTIAL');
+    expect(up?.availableTokens.value().toString()).toBe('50');
+    expect(up?.realizedPnLComplete).toBe(true);
+    // Позиции нет — но «всё известно» из этого не следует.
+    expect(down?.position).toBeUndefined();
+    expect(down?.realizedPnLComplete).toBe(false);
   });
 });

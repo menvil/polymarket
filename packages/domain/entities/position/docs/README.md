@@ -9,18 +9,21 @@
 - [Использование](#использование)
 - [API Reference](#api-reference)
 - [FIFO/LIFO Алгоритмы](#fifolifo-алгоритмы)
+- [Инвентарь неизвестного происхождения](#инвентарь-неизвестного-происхождения)
 - [PnL Расчеты](#pnl-расчеты)
 
 ## Обзор
 
 Position представляет торговую позицию по конкретному инструменту.
-Реализует DDD-принципы: `lots[]` — единственный источник истины,
-`quantity` и `averageEntryPrice` — производные геттеры.
+Реализует DDD-принципы: `lots[]` и инвентарь неизвестного происхождения —
+единственный источник истины, `quantity` и `averageEntryPrice` — производные
+геттеры.
 
 ### Ключевые особенности
 
 - ✅ **Immutable Entity** — все изменения возвращают новый экземпляр
-- ✅ **lots = единственный источник истины** — `quantity`/`averageEntryPrice` derived
+- ✅ **lots + unattributed = единственный источник истины** — `quantity`/`averageEntryPrice` derived
+- ✅ **Неизвестная себестоимость — `undefined`**, а не ноль — см. [Инвентарь неизвестного происхождения](#инвентарь-неизвестного-происхождения)
 - ✅ **Entity контролирует мутацию** — `position.close()` → `applyClose()` → новый экземпляр
 - ✅ **Нет циклических зависимостей** — `lot-closing.ts` не импортирует Position
 - ✅ **FIFO/LIFO** — `position.close(qty, price, 'FIFO'|'LIFO', closedAt)`
@@ -46,7 +49,8 @@ fifo-lifo.ts    → Position.ts                       (thin wrappers)
 src/
 ├── Position.ts                # Главная entity + CloseResult
 ├── core/
-│   └── PositionLot.ts         # Value Object для лота
+│   ├── PositionLot.ts         # Value Object для лота
+│   └── UnattributedInventory.ts # Количество без лотов и цены
 └── algorithms/
     ├── lot-closing.ts         # Pure computation (нет Position)
     ├── fifo-lifo.ts           # Thin wrappers: closeFIFO, closeLIFO
@@ -165,9 +169,10 @@ if (result.ok) {
 const currentPrice = OutcomePrice.of(new Decimal(0.75));
 const unrealizedPnL = position.getUnrealizedPnL(currentPrice);
 // LONG: (0.75 - 0.65) * 100 = 10.0
+// undefined, если себестоимость части количества неизвестна
 
 // Total P&L (realized + unrealized)
-const totalPnL = position.getTotalPnL(currentPrice);
+const totalPnL = position.getTotalPnL(currentPrice); // тоже SignedQuantity | undefined
 ```
 
 ## API Reference
@@ -189,16 +194,31 @@ const totalPnL = position.getTotalPnL(currentPrice);
 | `lots` | `PositionLot[]` | ✅ | Лоты (может быть `[]`) |
 | `openedQuantity` | `Quantity` | ❌ | Исходный размер (defaults to sum(lots)) |
 | `realizedPnL` | `SignedQuantity` | ❌ | Накопленный P&L |
+| `unattributed` | `UnattributedInventory` | ❌ | Количество неизвестного происхождения |
+| `realizedPnLComplete` | `boolean` | ❌ | Известен ли P&L всех закрытий (defaults to `true`) |
 
 ### `Position` — Instance Methods
 
 #### `get quantity(): Quantity`
 
-Вычисляет сумму quantity всех лотов. Возвращает `Quantity.ZERO` при `lots = []`.
+`attributedQuantity + unattributedQuantity`: сумма лотов и количество
+неизвестного происхождения. Возвращает `Quantity.ZERO` у закрытой позиции.
 
-#### `get averageEntryPrice(): OutcomePrice`
+#### `get averageEntryPrice(): OutcomePrice | undefined`
 
-Вычисляет средневзвешенную цену входа. Возвращает `OutcomePrice.MIN` при `lots = []`.
+Средневзвешенная цена входа ВСЕГО количества. `undefined`, если часть
+количества неизвестного происхождения. Цена известной части —
+`attributedAverageEntryPrice`.
+
+#### `get costBasisStatus(): PositionCostBasisStatus`
+
+`'COMPLETE'` — только лоты, `'PARTIAL'` — лоты и неизвестное, `'UNKNOWN'` —
+только неизвестное.
+
+#### `adoptQuantity(quantity, observedAt): Result<Position, ValidationError>`
+
+Приводит количество к подтверждённому площадкой. Рост сохраняет лоты,
+уменьшение переводит весь остаток в неизвестный. `realizedPnL` не меняется.
 
 #### `getStatus(): PositionStatus`
 
@@ -234,8 +254,10 @@ const totalPnL = position.getTotalPnL(currentPrice);
 - `newLots.length > 0`
 - Нет лотов с `quantity = 0`
 
-#### `getUnrealizedPnL(currentPrice): SignedQuantity`
+#### `getUnrealizedPnL(currentPrice): SignedQuantity | undefined`
 
+- `undefined`, если `costBasisStatus !== 'COMPLETE'`; известная часть —
+  `getAttributedUnrealizedPnL(currentPrice)`
 - **LONG**: `(currentPrice - averageEntryPrice) * quantity`
 - **SHORT**: `-(currentPrice - averageEntryPrice) * quantity`
 - Возвращает ZERO для закрытой позиции.
@@ -250,7 +272,7 @@ Decimal-поля (`quantity`, `openedQuantity`, `averageEntryPrice`, `realizedPn
 ```typescript
 interface CloseResult {
   readonly position: Position;          // новая позиция после закрытия
-  readonly realizedPnL: SignedQuantity; // P&L от данного закрытия (не накопленный)
+  readonly realizedPnL: SignedQuantity | undefined; // P&L от данного закрытия; undefined — не доказан
   readonly closedLots: readonly ClosedLotInfo[];
 }
 ```
@@ -321,6 +343,48 @@ computeClose(orderedLots, side, closeQuantity, closePrice)
 LotCloseComputation { remainingLots, totalRealizedPnL, closedLots }
 ```
 
+## Инвентарь неизвестного происхождения
+
+### Проблема
+
+Площадка сообщает 10 токенов, а лоты объясняют 8. Оставить 8 — соврать о
+количестве. Добавить лот на 2 — выдумать цену и время покупки.
+
+### Решение
+
+`UnattributedInventory { quantity, observedAt }` — количество без цены и
+момент, к которому эти токены уже были на аккаунте.
+
+```typescript
+const adopted = position.adoptQuantity(ten, observedAt); // лоты объясняли 8
+if (adopted.ok) {
+  adopted.value.attributedQuantity;   // 8
+  adopted.value.unattributedQuantity; // 2
+  adopted.value.averageEntryPrice;    // undefined
+}
+```
+
+### Продажа (`computeMixedClose`)
+
+1. Лоты позже `observedAt` заведомо новее неизвестных токенов. Лоты до него и
+   неизвестное — общий пул с неизвестным порядком.
+2. FIFO берёт сначала пул, потом новые лоты; LIFO — наоборот.
+3. Пул закрыт частично → весь его остаток неизвестен, PnL операции неизвестен.
+4. Пул закрыт целиком → PnL его лотов доказан и накоплен, но операция всё
+   равно неполна.
+5. До пула не дошло (LIFO) или неизвестного нет → обычный учёт по лотам.
+
+После первой неполной операции `realizedPnLComplete` остаётся `false`.
+
+### Почему это сделано так?
+
+Списать проданное с головы очереди значило бы утверждать, что неизвестные
+токены новее известных лотов. Этого никто не наблюдал. Ошибка попала бы и в
+PnL этой продажи, и в себестоимость остатка.
+
+Полная картина — от подтверждения разницы до защиты от опоздавших сделок —
+[`docs/guides/account-persistent-discrepancies.md`](../../../../../docs/guides/account-persistent-discrepancies.md).
+
 ## PnL Расчеты
 
 ### Формулы
@@ -339,6 +403,8 @@ LotCloseComputation { remainingLots, totalRealizedPnL, closedLots }
 // applyClose() внутри Position:
 const newRealizedPnL = this.realizedPnL.value().plus(computation.totalRealizedPnL);
 ```
+
+Накапливаются только доказанные суммы. Полон ли итог — `realizedPnLComplete`.
 
 ## Почему fees убраны из Position? (и зачем PositionLot.fee?: Fee)
 

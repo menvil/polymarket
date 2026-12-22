@@ -95,6 +95,17 @@
  * Резервация — перекладывание, а не расход: количество позиции при ней не
  * меняется, и инвариант сохраняется.
  *
+ * ### Принятие факта площадки
+ * ```
+ * adoptCollateralTotal(total, observedAt)   →  available = total − reserved
+ * adoptInstrumentQuantity({...})            →  позиция и токены = количество площадки
+ * ```
+ *
+ * Это не исполнения: ни лота, ни цены, ни PnL они не создают. Обе двигают
+ * {@link Portfolio.baseline} — границу, до которой эффект любого исполнения
+ * может быть уже учтён. Исполнение не позже границы `applyFill` и `revertFill`
+ * отвергают, пока вызывающий не докажет обратное фактом площадки.
+ *
  * @example
  * ```typescript
  * import { Portfolio } from './Portfolio';
@@ -135,16 +146,24 @@ import { InvalidBalanceError } from '@polymarket/errors';
 import { Balance, BalanceService, ValidateCurrencyMatch } from '@polymarket/value-objects/balance';
 import type { Fill } from '@polymarket/fill';
 import { Position, PositionLot, samePositionState } from '@polymarket/position';
+import type { Timestamp } from '@polymarket/timestamp';
 import {
   accountIdEquals,
   accountIdToString,
   assetIdToInstrumentId,
   assetIdToString,
+  type AssetId,
   type PositionId,
 } from '@polymarket/ids';
 import { TokenBalance } from '@polymarket/value-objects/token-balance';
 import { Money } from '@polymarket/value-objects/money';
 import type { PortfolioId } from './value-objects/index.js';
+import {
+  EMPTY_PORTFOLIO_BASELINE,
+  fillPrecedesBaseline,
+  type InstrumentBaseline,
+  type PortfolioBaseline,
+} from './portfolioBaseline.js';
 import { PortfolioValidationError, PortfolioOperationError } from '@polymarket/errors/portfolio';
 
 /**
@@ -161,7 +180,29 @@ export interface PortfolioParams {
   readonly positions?: ReadonlyMap<InstrumentId, Position>;
   /** Резервации outcome-токенов для открытых SELL ордеров (опционально) */
   readonly tokenBalances?: ReadonlyMap<InstrumentId, TokenBalance>;
+  /** Authoritative-граница (опционально; по умолчанию ничего не принималось) */
+  readonly baseline?: PortfolioBaseline;
 }
+
+/**
+ * Доказательство, что исполнение не входит в принятую у площадки величину.
+ *
+ * @remarks
+ * `PROVEN_BY_VENUE` — у вызывающего есть факт площадки, который говорит об этом
+ * сам, а не через итоговые числа: например, прогресс заявки исполнения, который
+ * при принятии величины ещё не вырос.
+ *
+ * ```text
+ * исполнение настоящее                    не основание: учтённое дважды — тоже
+ *                                         настоящее
+ * разница с площадкой равна его эффекту   не основание: ту же разницу даёт
+ *                                         перевод, а исполнение уже внутри
+ * ```
+ *
+ * Совпадение итога с площадкой остаётся обязательной ПРОВЕРКОЙ результата, но не
+ * доказательством.
+ */
+export type BeyondBaselineProof = 'PROVEN_BY_VENUE';
 
 /**
  * Portfolio — immutable aggregate root
@@ -200,6 +241,54 @@ export interface ApplyFillParams {
    * неисполненным объёмом заявки.
    */
   readonly reservedNotional?: Money;
+  /**
+   * Нужно только исполнению не позже {@link Portfolio.baseline}.
+   *
+   * @remarks
+   * Живой producer этого доказательства не имеет и не передаёт: у него нет
+   * наблюдения площадки. Его исполнение отвергается и ждёт сверки.
+   */
+  readonly beyondBaseline?: BeyondBaselineProof;
+}
+
+/** Параметры отката исполнения. */
+export interface RevertFillParams {
+  /**
+   * Нужно только исполнению не позже границы collateral.
+   *
+   * @remarks
+   * Границу ИНСТРУМЕНТА не снимает и оно: после принятия количества позиция до
+   * исполнения больше ничего не описывает.
+   */
+  readonly beyondBaseline?: BeyondBaselineProof;
+}
+
+/** Параметры принятия количества инструмента. */
+export interface AdoptInstrumentQuantityParams {
+  /** Outcome-токен */
+  readonly asset: AssetId;
+  /** Полное количество у площадки, включая стоящее под SELL */
+  readonly quantity: Quantity;
+  /**
+   * Authoritative-граница: исполненное не позже неё могло войти в `quantity`.
+   *
+   * @remarks
+   * Не раньше конца чтения площадки: более ранняя граница пропустила бы сделку,
+   * которая в количестве уже есть, и та посчиталась бы второй раз.
+   */
+  readonly observedAt: Timestamp;
+  /** Идентификатор позиции — используется, если её ещё нет */
+  readonly positionId: PositionId;
+  /**
+   * Момент, в который токены уже ДОКАЗУЕМО были на аккаунте; по умолчанию —
+   * `observedAt`. Используется, только если позиции ещё нет.
+   *
+   * @remarks
+   * Наблюдение говорит «сейчас их столько», а подтверждённая продажа раньше
+   * него — что тогда они уже были. Без этого факта позиция «открылась» бы
+   * позже собственной продажи, и та легла бы в историю задним числом.
+   */
+  readonly heldSince?: Timestamp;
 }
 
 export class Portfolio {
@@ -230,6 +319,12 @@ export class Portfolio {
   public readonly tokenBalances: ReadonlyMap<InstrumentId, TokenBalance>;
 
   /**
+   * Authoritative-граница: до какого момента эффект исполнений мог войти в
+   * принятые у площадки величины. Переживает закрытие позиции.
+   */
+  public readonly baseline: PortfolioBaseline;
+
+  /**
    * Приватный конструктор — используйте Portfolio.create()
    */
   private constructor(params: PortfolioParams) {
@@ -242,6 +337,17 @@ export class Portfolio {
     this.tokenBalances = params.tokenBalances
       ? new Map(params.tokenBalances)
       : new Map<InstrumentId, TokenBalance>();
+    this.baseline = params.baseline === undefined
+      ? EMPTY_PORTFOLIO_BASELINE
+      : Object.freeze({
+          collateralObservedAt: params.baseline.collateralObservedAt,
+          instruments: new Map(
+            [...params.baseline.instruments].map(([instrumentId, { observedAt, realizedPnLComplete }]) => [
+              instrumentId,
+              Object.freeze({ observedAt, realizedPnLComplete }),
+            ]),
+          ),
+        });
   }
 
   /**
@@ -255,6 +361,7 @@ export class Portfolio {
    * - id не пустой
    * - accountId задан
    * - balance задан
+   * - у неизвестного инвентаря есть граница, и она не раньше него самого
    *
    * @example
    * ```typescript
@@ -302,6 +409,7 @@ export class Portfolio {
       params.balance,
       params.positions ?? new Map(),
       params.tokenBalances ?? new Map(),
+      params.baseline ?? EMPTY_PORTFOLIO_BASELINE,
     );
     if (violation !== undefined) {
       return Err(
@@ -824,6 +932,17 @@ export class Portfolio {
    * Расчёт вида `feeInTokens = feeUSDC / price`, живущий в старом
    * `PortfolioService`, описывает механизм, которого не существует, и сюда
    * переноситься не должен.
+   *
+   * ### Исполнение не позже authoritative-границы
+   *
+   * Отвергается ({@link baseline}): его эффект может быть уже внутри принятой
+   * величины, и применить его значило бы учесть дважды. Снимает запрет только
+   * `beyondBaseline: 'PROVEN_BY_VENUE'`.
+   *
+   * ### Продажа, задевшая инвентарь неизвестного происхождения
+   *
+   * Деньги и токены меняются точно, а PnL операции неизвестен (`Position.close`).
+   * Если такая продажа закрыла позицию, неполноту запоминает {@link baseline}.
    */
   public applyFill(
     fill: Fill,
@@ -832,6 +951,9 @@ export class Portfolio {
     const resolved = this._fillInstrument(fill, 'applyFill');
     if (!resolved.ok) return resolved;
     const instrumentId = resolved.value;
+
+    const early = this._precedesBaseline(fill, instrumentId, 'applyFill', params.beyondBaseline);
+    if (early !== undefined) return Err(early);
 
     const existing = this.positions.get(instrumentId);
 
@@ -941,6 +1063,7 @@ export class Portfolio {
       money.value,
       this._upsertPosition(closed.value),
       this._withTokenBalance(instrumentId, nextTokens),
+      this._baselineAfterChange(closed.value),
     );
   }
 
@@ -951,6 +1074,7 @@ export class Portfolio {
    * @param fill - Тот же canonical факт, что был применён через {@link applyFill}
    * @param positionBefore - Позиция инструмента непосредственно перед
    *   применением; `undefined` — позиции не было (её открыло это исполнение)
+   * @param params - Доказательство для исполнения не позже границы collateral
    * @returns Новый согласованный портфель либо отказ, если откат нельзя
    *   доказать
    * @throws Не бросает: любой отказ — `PortfolioOperationError` в `Err`,
@@ -993,6 +1117,20 @@ export class Portfolio {
    * вызывающий отдельной операцией. Валюта, владелец, площадка и инструмент
    * проверяются так же, как в {@link applyFill}.
    *
+   * ### Authoritative-граница
+   *
+   * ```text
+   * исполнение не позже границы ИНСТРУМЕНТА   → Err всегда
+   * исполнение не позже границы collateral    → Err без beyondBaseline
+   * ```
+   *
+   * Повтор этого не заменяет: закрытая позиция в портфеле не хранится, и
+   * «позиции нет» после принятого нуля неотличимо от «позиции нет» после
+   * продажи — повтор вернул бы лоты, которых у площадки давно нет.
+   *
+   * Признак неполного realized PnL закрытых позиций откат не снимает: продажа,
+   * которая его поставила, шла из неизвестного инвентаря, и он на месте.
+   *
    * @example
    * ```typescript
    * const applied = portfolio.applyFill(sell, { positionId });
@@ -1004,11 +1142,15 @@ export class Portfolio {
   public revertFill(
     fill: Fill,
     positionBefore: Position | undefined,
+    params: RevertFillParams = {},
   ): Result<Portfolio, PortfolioOperationError> {
     const resolved = this._fillInstrument(fill, 'revertFill');
     if (!resolved.ok) return resolved;
     const instrumentId = resolved.value;
     const context = { fillId: String(fill.id), instrumentId: String(instrumentId) };
+
+    const early = this._precedesBaseline(fill, instrumentId, 'revertFill', params.beyondBaseline);
+    if (early !== undefined) return Err(early);
 
     if (positionBefore !== undefined && positionBefore.instrumentId !== instrumentId) {
       return Err(new PortfolioOperationError(
@@ -1078,8 +1220,270 @@ export class Portfolio {
   }
 
   // ────────────────────────────────────────────────────────────
+  // Принятие факта площадки
+  // ────────────────────────────────────────────────────────────
+
+  /**
+   * Принимает полный collateral площадки, изменение которого не объяснено.
+   *
+   * @param total - Полный collateral у площадки (свободный и под BUY)
+   * @param observedAt - Authoritative-граница: исполненное не позже неё могло
+   *   войти в `total`; не раньше конца чтения площадки
+   * @returns Портфель с этим collateral либо отказ
+   * @throws Не бросает — отказы в `Err`, исходный портфель не меняется
+   *
+   * @remarks
+   * ```text
+   * total     → как у площадки
+   * reserved  → не меняется: обязательства под живые заявки остаются
+   * available → total − reserved; отрицательное → Err
+   * ```
+   *
+   * Не исполнение, не доход и не вымышленный депозит: позиции, их PnL и
+   * история исполнений не меняются. Граница collateral сдвигается на
+   * `observedAt` — и тогда, когда сумма уже совпадает: площадка подтвердила её
+   * заново.
+   *
+   * Сумма обязана включать все сделки, уже применённые к портфелю: времени
+   * последней из них для денег портфель не хранит и устаревший снимок отличить
+   * не может. Сверка это обеспечивает: любая сделка меняет версию аккаунта, а с
+   * ней наблюдения начинаются заново.
+   *
+   * @example
+   * ```typescript
+   * // 100 = 70 + 30 под заявкой; площадка устойчиво сообщает 150
+   * const adopted = portfolio.adoptCollateralTotal(pusd('150'), observedAt);
+   * // available 120, reserved 30
+   * ```
+   */
+  public adoptCollateralTotal(total: Money, observedAt: Timestamp): Result<Portfolio, PortfolioOperationError> {
+    const currency = ValidateCurrencyMatch.check(total, this.balance.currency());
+    if (!currency.ok) {
+      return Err(new PortfolioOperationError(`adoptCollateralTotal: ${currency.error.message}`));
+    }
+    const previous = this.baseline.collateralObservedAt;
+    if (previous !== undefined && observedAt.isBefore(previous)) {
+      return Err(Portfolio._staleObservation('adoptCollateralTotal', 'collateral', observedAt, previous));
+    }
+
+    const reserved = this.balance.reserved().value();
+    const available = total.value().minus(reserved);
+    if (available.isNegative()) {
+      return Err(new PortfolioOperationError(
+        `adoptCollateralTotal: reserved ${reserved.toString()} exceeds the venue total ${total.value().toString()}`,
+        { context: { total: total.value().toString(), reserved: reserved.toString() } },
+      ));
+    }
+    const balance = BalanceService.updateAvailable(this.balance, Money.of(available, this.balance.currency()));
+    if (!balance.ok) {
+      return Err(new PortfolioOperationError(`adoptCollateralTotal: ${balance.error.message}`));
+    }
+
+    return this._rebalanced(balance.value, this.positions, this.tokenBalances, {
+      ...this.baseline,
+      collateralObservedAt: observedAt,
+    });
+  }
+
+  /**
+   * Принимает количество outcome-токена, изменение которого не объяснено.
+   *
+   * @param params - Токен, количество площадки, момент наблюдения и id позиции
+   * @returns Портфель с этим количеством либо отказ
+   * @throws Не бросает — отказы в `Err`, исходный портфель не меняется
+   *
+   * @remarks
+   * ```text
+   * позиция     Position.adoptQuantity; её нет — новая из одного неизвестного
+   *             инвентаря, openedAt = heldSince, а без него observedAt
+   *             (раньше её никто не видел)
+   * токены      reserved не меняется, available = количество − reserved;
+   *             отрицательное → Err
+   * деньги      не меняются: цена этого изменения неизвестна
+   * граница     инструмента → observedAt; переживает закрытие позиции
+   * ```
+   *
+   * Количество, равное текущему, позицию не меняет — только сдвигает границу.
+   *
+   * @example
+   * ```typescript
+   * const adopted = portfolio.adoptInstrumentQuantity({ asset, quantity: ten, observedAt, positionId });
+   * adopted.value.getPosition(instrumentId)?.unattributedQuantity; // разница с лотами
+   * ```
+   */
+  public adoptInstrumentQuantity(params: AdoptInstrumentQuantityParams): Result<Portfolio, PortfolioOperationError> {
+    const { asset, quantity, observedAt, positionId, heldSince = observedAt } = params;
+    const instrumentId = assetIdToInstrumentId(asset);
+    if (instrumentId === undefined) {
+      return Err(new PortfolioOperationError(
+        `adoptInstrumentQuantity: token ${assetIdToString(asset)} does not resolve to an instrument`,
+      ));
+    }
+    const context = { instrumentId: String(instrumentId), quantity: quantity.value().toString() };
+    const previous = this.baseline.instruments.get(instrumentId);
+    if (previous !== undefined && observedAt.isBefore(previous.observedAt)) {
+      return Err(Portfolio._staleObservation(
+        'adoptInstrumentQuantity', String(instrumentId), observedAt, previous.observedAt));
+    }
+
+    const reserved = this.reservedTokens(instrumentId).value();
+    const available = quantity.value().minus(reserved);
+    if (available.isNegative()) {
+      return Err(new PortfolioOperationError(
+        `adoptInstrumentQuantity: reserved tokens ${reserved.toString()} exceed the venue quantity ` +
+          `${quantity.value().toString()} of ${String(instrumentId)}`,
+        { context },
+      ));
+    }
+
+    const existing = this.positions.get(instrumentId);
+    const baseline: PortfolioBaseline = {
+      ...this.baseline,
+      instruments: new Map(this.baseline.instruments).set(instrumentId, {
+        observedAt,
+        realizedPnLComplete: previous?.realizedPnLComplete ?? true,
+      }),
+    };
+    if (existing === undefined && quantity.isZero()) {
+      return this._rebalanced(this.balance, this.positions, this.tokenBalances, baseline);
+    }
+
+    const adopted = existing === undefined
+      ? Position.create({
+          id: positionId,
+          accountId: this.accountId,
+          instrumentId,
+          asset,
+          side: 'LONG',
+          openedAt: heldSince,
+          lots: [],
+          unattributed: { quantity, observedAt },
+        })
+      : existing.adoptQuantity(quantity, observedAt);
+    if (!adopted.ok) {
+      return Err(new PortfolioOperationError(`adoptInstrumentQuantity: ${adopted.error.message}`, { context }));
+    }
+
+    return this._rebalanced(
+      this.balance,
+      this._upsertPosition(adopted.value),
+      this._withTokenBalance(
+        instrumentId,
+        TokenBalance.of(
+          instrumentId, Quantity.of(available), Quantity.of(reserved), this.accountId, this.balance.venueId()),
+      ),
+      this._baselineAfterChange(adopted.value, baseline),
+    );
+  }
+
+  /**
+   * Полон ли realized PnL инструмента — открытой и уже закрытых позиций.
+   *
+   * @param instrumentId - Инструмент
+   * @returns `false`, если PnL какого-то закрытия неизвестен
+   *
+   * @remarks
+   * Позиция, закрывшаяся с неизвестным PnL, из портфеля удаляется, и спросить
+   * её саму уже нельзя. Без этого метода «позиции нет» читалось бы как «всё
+   * известно».
+   *
+   * @example
+   * ```typescript
+   * // 10 лотов → площадка подтвердила 0 → позиция удалена
+   * corrected.isRealizedPnLComplete(instrumentId); // false
+   * ```
+   */
+  public isRealizedPnLComplete(instrumentId: InstrumentId): boolean {
+    return (
+      (this.positions.get(instrumentId)?.realizedPnLComplete ?? true) &&
+      (this.baseline.instruments.get(instrumentId)?.realizedPnLComplete ?? true)
+    );
+  }
+
+  // ────────────────────────────────────────────────────────────
   // Внутреннее: шаг исполнения и проверки, общие для applyFill и revertFill
   // ────────────────────────────────────────────────────────────
+
+  /**
+   * Отказ исполнению, эффект которого может быть уже в принятой величине.
+   *
+   * @param fill - Исполнение
+   * @param instrumentId - Его инструмент
+   * @param operation - Операция
+   * @param proof - Доказательство вызывающего
+   * @returns Ошибка либо `undefined`, если операцию можно выполнять
+   *
+   * @remarks
+   * Доказательство снимает любую границу для применения, но для отката — только
+   * границу collateral: деньги откат считает по факту исполнения, и площадка
+   * может их подтвердить, а позицию он берёт из прошлого, которое принятое
+   * количество отменило.
+   */
+  private _precedesBaseline(
+    fill: Fill,
+    instrumentId: InstrumentId,
+    operation: 'applyFill' | 'revertFill',
+    proof: BeyondBaselineProof | undefined,
+  ): PortfolioOperationError | undefined {
+    const boundary = fillPrecedesBaseline(this.baseline, instrumentId, fill.timestamp);
+    if (boundary === undefined) return undefined;
+    if (proof === 'PROVEN_BY_VENUE' && (operation === 'applyFill' || boundary === 'COLLATERAL')) return undefined;
+    return new PortfolioOperationError(
+      `${operation}: fill ${String(fill.id)} at ${fill.timestamp.toISO()} is not later than the authoritative ` +
+        `${boundary === 'INSTRUMENT' ? `quantity of ${String(instrumentId)}` : 'collateral'} adopted from the venue; ` +
+        'its effect may already be counted',
+      {
+        context: {
+          reason: 'FILL_PRECEDES_BASELINE',
+          boundary,
+          fillId: String(fill.id),
+          instrumentId: String(instrumentId),
+        },
+      },
+    );
+  }
+
+  /**
+   * Граница после изменения позиции: закрывшаяся с неизвестным PnL оставляет след.
+   *
+   * @param position - Позиция после операции
+   * @param baseline - Граница, которую дополнить (по умолчанию текущая)
+   * @returns Та же граница либо граница с `realizedPnLComplete: false`
+   *
+   * @remarks
+   * Инвариант `_findInvariantViolation` гарантирует, что у позиции с неполным
+   * PnL граница инструмента есть.
+   */
+  private _baselineAfterChange(position: Position, baseline: PortfolioBaseline = this.baseline): PortfolioBaseline {
+    if (!position.isClosed() || position.realizedPnLComplete) return baseline;
+    const known: InstrumentBaseline | undefined = baseline.instruments.get(position.instrumentId);
+    if (known === undefined || !known.realizedPnLComplete) return baseline;
+    return {
+      ...baseline,
+      instruments: new Map(baseline.instruments).set(position.instrumentId, { ...known, realizedPnLComplete: false }),
+    };
+  }
+
+  /**
+   * Отказ наблюдению старше уже принятого.
+   *
+   * @param operation - Операция
+   * @param subject - Что принимается
+   * @param observedAt - Предложенный момент
+   * @param previous - Момент действующей границы
+   * @returns Ошибка операции
+   */
+  private static _staleObservation(
+    operation: string,
+    subject: string,
+    observedAt: Timestamp,
+    previous: Timestamp,
+  ): PortfolioOperationError {
+    return new PortfolioOperationError(
+      `${operation}: observation of ${subject} at ${observedAt.toISO()} is older than the adopted one at ${previous.toISO()}`,
+      { context: { subject, observedAt: observedAt.toISO(), previous: previous.toISO() } },
+    );
+  }
 
   /**
    * Проверяет, что исполнение может относиться к этому портфелю.
@@ -1212,6 +1616,7 @@ export class Portfolio {
    * @param balance - Новые деньги
    * @param positions - Новые позиции
    * @param tokenBalances - Новые токенные балансы
+   * @param baseline - Новая authoritative-граница (по умолчанию текущая)
    * @returns Согласованный портфель либо отказ с указанием инструмента
    *
    * @remarks
@@ -1235,14 +1640,15 @@ export class Portfolio {
     balance: Balance,
     positions: ReadonlyMap<InstrumentId, Position>,
     tokenBalances: ReadonlyMap<InstrumentId, TokenBalance>,
+    baseline: PortfolioBaseline = this.baseline,
   ): Result<Portfolio, PortfolioOperationError> {
     const violation = Portfolio._findInvariantViolation(
-      this.accountId, balance, positions, tokenBalances);
+      this.accountId, balance, positions, tokenBalances, baseline);
     if (violation !== undefined) {
       return Err(new PortfolioOperationError(violation.message, { context: violation.context }));
     }
 
-    return Ok(new Portfolio({ id: this.id, accountId: this.accountId, balance, positions, tokenBalances }));
+    return Ok(new Portfolio({ id: this.id, accountId: this.accountId, balance, positions, tokenBalances, baseline }));
   }
 
   /**
@@ -1250,6 +1656,7 @@ export class Portfolio {
    *
    * @param positions - Позиции по инструментам
    * @param tokenBalances - Токенные балансы по тем же инструментам
+   * @param baseline - Authoritative-граница
    * @returns Описание нарушения либо `undefined`, если набор согласован
    *
    * @remarks
@@ -1272,6 +1679,7 @@ export class Portfolio {
     balance: Balance,
     positions: ReadonlyMap<InstrumentId, Position>,
     tokenBalances: ReadonlyMap<InstrumentId, TokenBalance>,
+    baseline: PortfolioBaseline,
   ): { message: string; context: Record<string, string> } | undefined {
     // Владелец денег — тот же, что владелец агрегата.
     if (!accountIdEquals(balance.accountId(), accountId)) {
@@ -1353,6 +1761,35 @@ export class Portfolio {
             instrumentId: String(instrumentId),
             portfolioVenueId: venueId,
             tokenVenueId: tokens.venueId(),
+          },
+        };
+      }
+
+      // Неизвестный инвентарь появляется только принятием факта площадки, и
+      // граница обязана быть при нём: без неё опоздавшее исполнение учлось бы
+      // второй раз, и ничто бы этого не заметило.
+      if (
+        (position.unattributed !== undefined || !position.realizedPnLComplete) &&
+        !baseline.instruments.has(instrumentId)
+      ) {
+        return {
+          message: `Position ${String(instrumentId)} has unattributed history but the portfolio has no baseline for it`,
+          context: {
+            instrumentId: String(instrumentId),
+            unattributedQuantity: position.unattributedQuantity.value().toString(),
+          },
+        };
+      }
+      // Граница раньше самого неизвестного инвентаря пропустила бы исполнения
+      // между ними, хотя они уже внутри принятого количества.
+      const boundary = baseline.instruments.get(instrumentId)?.observedAt;
+      if (position.unattributed !== undefined && boundary?.isBefore(position.unattributed.observedAt) === true) {
+        return {
+          message: `Position ${String(instrumentId)} has unattributed inventory observed after the portfolio baseline for it`,
+          context: {
+            instrumentId: String(instrumentId),
+            baselineObservedAt: boundary.toISO(),
+            unattributedObservedAt: position.unattributed.observedAt.toISO(),
           },
         };
       }
@@ -1505,6 +1942,7 @@ export class Portfolio {
       balance,
       positions: this.positions,
       tokenBalances: this.tokenBalances,
+      baseline: this.baseline,
     });
   }
 }

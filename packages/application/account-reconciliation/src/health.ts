@@ -41,6 +41,17 @@
  * нет. `DEGRADED` — не отказ: `lastSuccessAt` он не обновляет, а причину
  * хранит в `incompleteReason` и `deferralReasons`.
  *
+ * `READY` — про ТЕКУЩИЕ величины, а не про историю: принятое у площадки
+ * количество неизвестного происхождения его не отменяет. Полноту
+ * себестоимости и PnL потребитель читает из позиции и портфеля
+ * (`Position.costBasisStatus`, `Portfolio.isRealizedPnLComplete`).
+ *
+ * По той же причине `READY` не снимают сделки, которые старше принятой величины
+ * и могли в неё войти: применить их нельзя, назвать учтёнными — тоже, а деньги и
+ * токены уже совпали. Они перечислены в `unresolvedFills` — это диагностика
+ * прошлого, а не сомнение в настоящем. Список копится по всем проходам: молчание
+ * площадки о сделке её не разбирает.
+ *
  * ### Какую версию подтвердили
  *
  * `READY` привязан к версии: `verifiedAccountVersion` и `verifiedScope`
@@ -68,6 +79,7 @@ import { AccountScopedMap } from './accountScopedMap.js';
 import type { AccountVenueStateScope } from './AuthoritativeAccountState.js';
 import type { AccountReconciliationFailureCode } from './errors.js';
 import type { AccountReconciliationTrigger } from './trigger.js';
+import type { UnresolvedFill } from './unresolvedFills.js';
 
 /** Состояние сверки одного аккаунта. */
 export type AccountReconciliationHealthStatus = 'INITIALIZING' | 'READY' | 'DEGRADED' | 'UNHEALTHY';
@@ -117,6 +129,9 @@ export type AccountReconciliationIncompleteReason =
  * ПОСЛЕДНЮЮ подтверждающую сверку и обновляются только вместе: когда, какая
  * версия, с каким покрытием. Вне `READY` они — история.
  *
+ * `unresolvedFills` от статуса не зависит: его обновляет каждый успешный проход,
+ * чем бы он ни закончился, а отказ оставляет прежний список.
+ *
  * @example
  * ```typescript
  * const health = coordinator.health().get(venueId, accountId);
@@ -151,6 +166,17 @@ export interface AccountReconciliationHealth {
    * Нет у transitional-снимка старого источника: тот полный по построению.
    */
   readonly verifiedScope?: AccountVenueStateScope;
+  /**
+   * Исполнения, о которых площадка сообщила, а локальный учёт с ними не
+   * согласован; нет поля — таких нет.
+   *
+   * @remarks
+   * Их цена и PnL в учёте отсутствуют. Сделка остаётся в списке, пока её не
+   * разобрали: применили, откатили либо площадка назвала её `FAILED`. Была ли она
+   * в последнем ответе — отдельный признак (`reportedByLastPass`): рынок мог
+   * просто выйти из scope. Перезапуск рантайма список не переживает.
+   */
+  readonly unresolvedFills?: readonly UnresolvedFill[];
   /** Когда последний раз сверка завершилась без подтверждения (`DEGRADED`) */
   readonly lastIncompleteAt?: Timestamp;
   /** Почему согласованность не подтверждена — только в `DEGRADED` */
@@ -313,6 +339,30 @@ export class AccountReconciliationHealthState implements AccountReconciliationHe
       lastSuccessAt: at,
       verifiedAccountVersion: verification.accountVersion,
       ...(verification.scope === undefined ? {} : { verifiedScope: verification.scope }),
+    });
+  }
+
+  /**
+   * Запоминает исполнения, с которыми локальный учёт не согласован.
+   *
+   * @param venueId - Площадка аккаунта
+   * @param accountId - Аккаунт
+   * @param fills - Полный список после прохода; `undefined` — таких нет
+   *
+   * @remarks
+   * Статус не меняется: неразобранное прошлое текущих величин не касается. Список
+   * заменяется целиком — накапливает его проход, а не health.
+   *
+   * @example
+   * ```typescript
+   * health.recordUnresolvedFills(venueId, accountId, pass.unresolvedFills);
+   * ```
+   */
+  public recordUnresolvedFills(venueId: VenueId, accountId: AccountId, fills: readonly UnresolvedFill[] | undefined): void {
+    const { unresolvedFills: _previous, ...rest } = this.get(venueId, accountId);
+    this._records.set(venueId, accountId, {
+      ...rest,
+      ...(fills === undefined || fills.length === 0 ? {} : { unresolvedFills: Object.freeze([...fills]) }),
     });
   }
 

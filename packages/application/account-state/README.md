@@ -172,7 +172,8 @@ CONFIRMED ↔ FAILED               два исхода одной сделки  
 
 Портфель коррекции — локальный портфель, к которому план применил
 подтверждённые изменения доменными операциями (`Portfolio.applyFill`,
-`Portfolio.revertFill`, резервы); публикует его `AccountReconciler`.
+`Portfolio.revertFill`, принятие величин, резервы); публикует его
+`AccountReconciler`.
 Переходный `TransitionalAccountReconciler` публикует то же событие со
 снимком старого источника.
 
@@ -196,6 +197,13 @@ batch      весь снимок валидируется целиком → О�
 Коррекция, ничего не изменившая, — не мутация: версии и `lastMutationAt` не
 трогаются. Venue-ось исполнения (`venueStatus`, `venueStatusAt`) коррекция не
 стирает и не придумывает.
+
+**Принятая величина и опоздавшие исполнения.** Величина, принятая у площадки
+без исполнений, уже содержит всё, что было до момента наблюдения. Живое
+исполнение или откат не позже этого момента состояние отвергает
+(`AccountFillPrecedesBaselineError`), а портфель, потерявший границу, —
+`AccountPortfolioBaselineMismatchError`. Подробности —
+[`docs/account-state.md`](./docs/account-state.md#граница-принятых-величин).
 
 ### Исход коррекции — по `messageId`, от самого проектора
 
@@ -289,6 +297,7 @@ MarketAccountView is NOT stored state.
 | --- | --- |
 | `position` | `account.getPosition(instrumentId)` |
 | `availableTokens` / `reservedTokens` | `account.portfolio.availableTokens/reservedTokens(instrumentId)` — ноль, если токенного баланса нет |
+| `realizedPnLComplete` | `account.portfolio.isRealizedPnLComplete(instrumentId)` — `false`, если результат части инвентаря неизвестен, в том числе после закрытия |
 | `orders` | `account.ordersForInstrument(instrumentId)` — вся история, включая терминальные |
 | `openOrders` | `orders`, отфильтрованные по canonical `OPEN_ORDER_STATUSES` (`PENDING`, `OPEN`, `PARTIALLY_FILLED`) |
 | `fills` | `account.fillsForInstrument(instrumentId)` — `AccountFillRecord` с обеими осями статуса, ничего не отфильтровано |

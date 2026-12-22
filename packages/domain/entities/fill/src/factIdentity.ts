@@ -61,6 +61,63 @@ export type FillFactField =
  */
 export type FillFactDifference = FieldDifference<FillFactField>;
 
+/** Как сравнивается и записывается одно поле факта. */
+interface FillFactRule {
+  /** Canonical-равенство поля */
+  readonly same: (left: Fill, right: Fill) => boolean;
+  /** Точная каноническая строка поля: равна у равных значений и только у них */
+  readonly key: (fill: Fill) => string;
+  /** Как показать поле человеку; по умолчанию — `key` */
+  readonly shown?: (fill: Fill) => string;
+}
+
+/**
+ * Правила всех полей факта — единственный их перечень.
+ *
+ * @remarks
+ * По нему работают и сравнение двух исполнений, и канонический ключ одного:
+ * второй список полей рядом рано или поздно разошёлся бы с первым. Полноту
+ * проверяет компилятор — тип требует правило для каждого `FillFactField`.
+ *
+ * Порядок — от самых дешёвых сравнений (строковые идентификаторы) к более
+ * дорогим (`Decimal` внутри value objects): подавляющее большинство расхождений
+ * ловится первыми же.
+ */
+const FILL_FACT_RULES: { readonly [Field in FillFactField]: FillFactRule } = {
+  id: { same: (left, right) => left.id === right.id, key: (fill) => fill.id },
+  orderId: { same: (left, right) => left.orderId === right.orderId, key: (fill) => fill.orderId },
+  // accountId — объект, а не строка: сравнивается canonical-равенством.
+  accountId: {
+    same: (left, right) => accountIdEquals(left.accountId, right.accountId),
+    key: (fill) => accountIdToString(fill.accountId),
+  },
+  venueId: { same: (left, right) => left.venueId === right.venueId, key: (fill) => fill.venueId },
+  marketId: { same: (left, right) => left.marketId === right.marketId, key: (fill) => fill.marketId },
+  tokenId: {
+    same: (left, right) => AssetIdHelpers.equals(left.tokenId, right.tokenId),
+    key: (fill) => assetIdToString(fill.tokenId),
+  },
+  settlementAssetId: {
+    same: (left, right) => AssetIdHelpers.equals(left.settlementAssetId, right.settlementAssetId),
+    key: (fill) => assetIdToString(fill.settlementAssetId),
+  },
+  side: { same: (left, right) => SideService.equals(left.side, right.side), key: (fill) => fill.side },
+  price: { same: (left, right) => left.price.equals(right.price), key: (fill) => fill.price.value().toString() },
+  size: { same: (left, right) => left.size.equals(right.size), key: (fill) => fill.size.value().toString() },
+  // Timestamp — целые миллисекунды, поэтому ISO записывает его без потерь.
+  timestamp: { same: (left, right) => left.timestamp.equals(right.timestamp), key: (fill) => fill.timestamp.toISO() },
+  // Fee.equals сравнивает и актив комиссии, и её величину — комиссия «та же
+  // сумма, но в другом активе» фактом того же исполнения не является.
+  fee: {
+    same: (left, right) => left.fee.equals(right.fee),
+    key: (fill) => `${fill.fee.quantity.amount().value().toString()} ${assetIdToString(fill.fee.asset)}`,
+    shown: (fill) => fill.fee.toString(),
+  },
+};
+
+/** Поля факта в порядке проверки. */
+const FILL_FACT_FIELDS = Object.keys(FILL_FACT_RULES) as readonly FillFactField[];
+
 /**
  * Ищет расхождение неизменяемого факта двух исполнений.
  *
@@ -69,9 +126,7 @@ export type FillFactDifference = FieldDifference<FillFactField>;
  * @returns Первое расхождение либо `undefined`, если факты идентичны
  *
  * @remarks
- * Порядок проверок — от самых дешёвых (строковые идентификаторы) к более
- * дорогим (`Decimal`-сравнения внутри value objects): подавляющее
- * большинство расхождений ловится первыми же сравнениями.
+ * Поля, их порядок и равенства — в {@link FILL_FACT_RULES}.
  *
  * @example
  * ```typescript
@@ -85,82 +140,41 @@ export function findFillFactDifference(
   left: Fill,
   right: Fill,
 ): FillFactDifference | undefined {
-  if (left.id !== right.id) {
-    return { field: 'id', left: left.id, right: right.id };
+  for (const field of FILL_FACT_FIELDS) {
+    const rule = FILL_FACT_RULES[field];
+    if (rule.same(left, right)) continue;
+    const shown = rule.shown ?? rule.key;
+    return { field, left: shown(left), right: shown(right) };
   }
-
-  if (left.orderId !== right.orderId) {
-    return { field: 'orderId', left: left.orderId, right: right.orderId };
-  }
-
-  // accountId — объект, а не строка: сравнивается canonical-равенством.
-  if (!accountIdEquals(left.accountId, right.accountId)) {
-    return {
-      field: 'accountId',
-      left: accountIdToString(left.accountId),
-      right: accountIdToString(right.accountId),
-    };
-  }
-
-  if (left.venueId !== right.venueId) {
-    return { field: 'venueId', left: left.venueId, right: right.venueId };
-  }
-
-  if (left.marketId !== right.marketId) {
-    return { field: 'marketId', left: left.marketId, right: right.marketId };
-  }
-
-  if (!AssetIdHelpers.equals(left.tokenId, right.tokenId)) {
-    return {
-      field: 'tokenId',
-      left: assetIdToString(left.tokenId),
-      right: assetIdToString(right.tokenId),
-    };
-  }
-
-  if (!AssetIdHelpers.equals(left.settlementAssetId, right.settlementAssetId)) {
-    return {
-      field: 'settlementAssetId',
-      left: assetIdToString(left.settlementAssetId),
-      right: assetIdToString(right.settlementAssetId),
-    };
-  }
-
-  if (!SideService.equals(left.side, right.side)) {
-    return { field: 'side', left: left.side, right: right.side };
-  }
-
-  if (!left.price.equals(right.price)) {
-    return {
-      field: 'price',
-      left: left.price.value().toString(),
-      right: right.price.value().toString(),
-    };
-  }
-
-  if (!left.size.equals(right.size)) {
-    return {
-      field: 'size',
-      left: left.size.value().toString(),
-      right: right.size.value().toString(),
-    };
-  }
-
-  if (!left.timestamp.equals(right.timestamp)) {
-    return {
-      field: 'timestamp',
-      left: left.timestamp.toISO(),
-      right: right.timestamp.toISO(),
-    };
-  }
-
-  // Fee.equals сравнивает и актив комиссии, и её величину — комиссия «та же
-  // сумма, но в другом активе» фактом того же исполнения не является.
-  if (!left.fee.equals(right.fee)) {
-    return { field: 'fee', left: left.fee.toString(), right: right.fee.toString() };
-  }
-
   return undefined;
+}
+
+/**
+ * Канонический ключ факта исполнения.
+ *
+ * @param fill - Исполнение
+ * @returns Строка, равная у исполнений с одним фактом и разная, если
+ *   `findFillFactDifference` находит расхождение
+ *
+ * @remarks
+ * Для тех, кто хранит факт не ради самого исполнения, а чтобы узнать «это всё
+ * ещё он же»: например, сверка сравнивает ответы площадки между проходами.
+ * Собственный перечень полей ей не нужен — и забыть в нём `orderId` или актив
+ * комиссии негде.
+ *
+ * Перед каждой частью стоит её длина: идентификаторы площадки — произвольные
+ * строки, и разделитель внутри одного из них склеил бы два разных факта в один.
+ *
+ * @example
+ * ```typescript
+ * fillFactKey(first) === fillFactKey(second); // то же, что sameFillFact(first, second)
+ * ```
+ */
+export function fillFactKey(fill: Fill): string {
+  return FILL_FACT_FIELDS.map((field) => {
+    const part = FILL_FACT_RULES[field].key(fill);
+    return `${part.length}:${part}`;
+  }).join('');
 }
 
 /**

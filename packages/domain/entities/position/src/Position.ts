@@ -6,14 +6,18 @@
  * Position является неизменяемой доменной сущностью (immutable entity).
  *
  * ### Архитектура (DDD):
- * - **Единственный источник истины**: `lots[]` — все остальные поля вычислены
- * - **quantity** = sum(lot.quantity) — derived getter
- * - **averageEntryPrice** = weighted average по лотам — derived getter
+ * - **Источник истины**: `lots[]` (известное происхождение) и `unattributed`
+ *   (количество без происхождения) — остальные поля вычислены
+ * - **quantity** = sum(lot.quantity) + unattributed.quantity — derived getter
+ * - **averageEntryPrice** = weighted average по лотам — derived getter;
+ *   `undefined`, если часть количества неизвестного происхождения
  * - **openedQuantity** — хранимое поле, не меняется при close() (исходный размер)
  * - **openedAt** — timestamp первого открытия, неизменён
  * - **updatedAt** — обновляется при close() и addLots()
  * - **Мутация**: `close()` → `computeClose()` → `applyClose()` → новый экземпляр
  * - **Рост позиции**: `addLots()` → merge + sort → новый экземпляр с увеличенным openedQuantity
+ * - **Authoritative-количество**: `adoptQuantity()` — принять количество площадки,
+ *   происхождение изменения которого неизвестно
  *
  * ### Инвариант сортировки:
  * `lots` всегда отсортированы по `timestamp` ASC — конструктор гарантирует это
@@ -33,11 +37,19 @@
  * OPEN → PARTIALLY_CLOSED → CLOSED
  * ```
  *
- * ### Определение статуса через lots и openedQuantity:
- * - `lots.length === 0` → CLOSED (нет лотов)
+ * ### Определение статуса через quantity и openedQuantity:
+ * - `quantity === 0` → CLOSED (нет ни лотов, ни неизвестного инвентаря)
  * - `quantity < openedQuantity` → PARTIALLY_CLOSED (были закрытия)
  * - `quantity === openedQuantity` → OPEN (закрытий не было)
  *
+ * ### Известное и неизвестное:
+ * ```
+ * costBasisStatus       COMPLETE | PARTIAL | UNKNOWN — себестоимость ТЕКУЩЕГО количества
+ * realizedPnLComplete   false — часть прошлых закрытий не имеет точного PnL
+ * ```
+ * Неизвестное не подменяется нулём: `averageEntryPrice`, `getUnrealizedPnL()` и
+ * `getTotalPnL()` возвращают `undefined`, а доказуемая часть доступна отдельно
+ * (`attributed*`). Рыночная стоимость (количество × цена) от этого не зависит.
  *
  * @remarks
  * Почему не realizedPnL для PARTIALLY_CLOSED?
@@ -96,8 +108,10 @@ import type { PositionId, AccountId, InstrumentId, AssetId } from '@polymarket/i
 // eslint-disable-next-line @typescript-eslint/no-restricted-imports -- внутренняя Decimal-арифметика/парсинг границы после VO-типизированного публичного API, см. docs/architecture/boundary-contract.md, Решение 1
 import Decimal from 'decimal.js';
 import { PositionLot } from './core/PositionLot.js';
+import type { UnattributedInventory } from './core/UnattributedInventory.js';
 import {
   computeClose,
+  computeMixedClose,
   calculateWeightedAveragePrice,
   type LotCloseComputation,
   type ClosedLotInfo,
@@ -118,9 +132,19 @@ export type PositionSide = 'LONG' | 'SHORT';
  * @remarks
  * - OPEN — позиция открыта полностью (закрытий не было)
  * - PARTIALLY_CLOSED — частично закрыта (quantity < openedQuantity)
- * - CLOSED — полностью закрыта (lots.length === 0)
+ * - CLOSED — полностью закрыта (quantity === 0)
  */
 export type PositionStatus = 'OPEN' | 'PARTIALLY_CLOSED' | 'CLOSED';
+
+/**
+ * Насколько известна себестоимость текущего количества позиции.
+ *
+ * @remarks
+ * - COMPLETE — всё количество описано лотами (или позиция закрыта)
+ * - PARTIAL — часть описана лотами, часть неизвестного происхождения
+ * - UNKNOWN — лотов нет, всё количество неизвестного происхождения
+ */
+export type PositionCostBasisStatus = 'COMPLETE' | 'PARTIAL' | 'UNKNOWN';
 
 /**
  * Результат закрытия позиции
@@ -131,7 +155,15 @@ export type PositionStatus = 'OPEN' | 'PARTIALLY_CLOSED' | 'CLOSED';
  */
 export interface CloseResult {
   readonly position: Position;
-  readonly realizedPnL: SignedQuantity;
+  /**
+   * PnL этого закрытия; `undefined` — неизвестен.
+   *
+   * @remarks
+   * Неизвестен, если закрытие задело инвентарь неизвестного происхождения.
+   * Ноль здесь означал бы «продали по цене входа» — другое утверждение.
+   */
+  readonly realizedPnL: SignedQuantity | undefined;
+  /** Доказуемо закрытые лоты */
   readonly closedLots: readonly ClosedLotInfo[];
 }
 
@@ -145,6 +177,8 @@ export interface CloseResult {
  * - `openedAt` — timestamp первого открытия (неизменён)
  * - `updatedAt` — timestamp последней операции (defaults to openedAt)
  * - `fees` убраны — комиссии принадлежат Fill, не Position
+ * - `unattributed` — количество неизвестного происхождения; нулевое не передаётся
+ * - `realizedPnLComplete` — `false`, если часть закрытий не имеет точного PnL
  */
 export interface PositionParams {
   readonly id: PositionId;
@@ -157,13 +191,15 @@ export interface PositionParams {
   readonly lots: readonly PositionLot[];
   readonly openedQuantity?: Quantity;
   readonly realizedPnL?: SignedQuantity;
+  readonly unattributed?: UnattributedInventory;
+  readonly realizedPnLComplete?: boolean;
 }
 
 /**
  * Класс Position — неизменяемая доменная сущность
  *
  * @remarks
- * - `lots[]` — единственный источник истины
+ * - `lots[]` и `unattributed` — источник истины
  * - `quantity` и `averageEntryPrice` — вычисляемые getters
  * - `openedQuantity` — хранимое поле, не изменяется при close()
  * - `openedAt` — неизменяемый timestamp открытия
@@ -174,6 +210,7 @@ export interface PositionParams {
  * ### Инварианты:
  * - Все лоты в `lots` имеют quantity > 0 (проверяется в create() и addLots())
  * - `lots` всегда отсортированы по timestamp ASC (гарантирует **конструктор**)
+ * - `quantity == Σ lots + unattributed.quantity`; `unattributed.quantity > 0`
  * - `openedQuantity >= quantity` (исходный размер >= текущий)
  * - `updatedAt >= openedAt` (последнее обновление не раньше открытия)
  */
@@ -198,15 +235,27 @@ export class Position {
    * При создании позиции с нуля = текущему quantity.
    */
   public readonly openedQuantity: Quantity;
-  public readonly realizedPnL: SignedQuantity;
-
   /**
-   * Derived getter: суммарный объём позиции из лотов
-   *
-   * @returns Quantity.ZERO если лотов нет
+   * Накопленный realized PnL — его ДОКАЗУЕМАЯ часть.
    *
    * @remarks
-   * Вычисляется как sum(lot.quantity) по всем лотам.
+   * Полон, только если {@link realizedPnLComplete}. Иначе часть количества
+   * закрыта операциями без известной себестоимости, и выдавать это число за
+   * полный PnL позиции нельзя.
+   */
+  public readonly realizedPnL: SignedQuantity;
+  /** `false` — PnL части закрытий неизвестен; обратно в `true` не возвращается */
+  public readonly realizedPnLComplete: boolean;
+  /** Инвентарь неизвестного происхождения; `undefined` — его нет */
+  public readonly unattributed: UnattributedInventory | undefined;
+
+  /**
+   * Derived getter: суммарный объём позиции — лоты и неизвестный инвентарь
+   *
+   * @returns Quantity.ZERO если нет ни того, ни другого
+   *
+   * @remarks
+   * Вычисляется как sum(lot.quantity) + unattributed.quantity.
    * Изменяется автоматически при создании нового экземпляра после close().
    *
    * @example
@@ -215,6 +264,23 @@ export class Position {
    * ```
    */
   public get quantity(): Quantity {
+    if (this.unattributed === undefined) return this.attributedQuantity;
+    return Quantity.of(this.attributedQuantity.value().plus(this.unattributed.quantity.value()));
+  }
+
+  /**
+   * Количество известного происхождения — сумма лотов.
+   *
+   * @returns Quantity.ZERO если лотов нет
+   *
+   * @example
+   * ```typescript
+   * position.quantity;              // 10
+   * position.attributedQuantity;    // 8
+   * position.unattributedQuantity;  // 2
+   * ```
+   */
+  public get attributedQuantity(): Quantity {
     if (this.lots.length === 0) {
       return Quantity.ZERO;
     }
@@ -226,21 +292,85 @@ export class Position {
   }
 
   /**
-   * Derived getter: средневзвешенная цена входа по лотам
+   * Количество неизвестного происхождения.
    *
-   * @returns OutcomePrice.MIN если лотов нет
+   * @returns Quantity.ZERO если всё количество описано лотами
+   *
+   * @example
+   * ```typescript
+   * if (!position.unattributedQuantity.isZero()) {
+   *   // себестоимость позиции известна не полностью
+   * }
+   * ```
+   */
+  public get unattributedQuantity(): Quantity {
+    return this.unattributed?.quantity ?? Quantity.ZERO;
+  }
+
+  /**
+   * Насколько известна себестоимость текущего количества.
+   *
+   * @returns COMPLETE / PARTIAL / UNKNOWN; закрытая позиция — COMPLETE
+   *
+   * @remarks
+   * Говорит о ТЕКУЩЕМ количестве. О прошлых закрытиях — {@link realizedPnLComplete}:
+   * позиция, распродавшая неизвестный инвентарь, снова COMPLETE, но её
+   * накопленный PnL неполон навсегда.
+   *
+   * @example
+   * ```typescript
+   * if (position.costBasisStatus !== 'COMPLETE') {
+   *   // averageEntryPrice и unrealized PnL неизвестны
+   * }
+   * ```
+   */
+  public get costBasisStatus(): PositionCostBasisStatus {
+    if (this.unattributed === undefined) return 'COMPLETE';
+    return this.lots.length === 0 ? 'UNKNOWN' : 'PARTIAL';
+  }
+
+  /**
+   * Derived getter: средневзвешенная цена входа всей позиции
+   *
+   * @returns Цена; `undefined`, если часть количества неизвестного
+   *   происхождения; OutcomePrice.MIN у закрытой позиции
    *
    * @remarks
    * Формула: sum(lot.price * lot.qty) / sum(lot.qty)
    *
+   * Средняя по одним лотам — цена не всей позиции, а её известной части, и
+   * выдавать её за среднюю нельзя: для этого есть
+   * {@link attributedAverageEntryPrice}.
+   *
    * @example
    * ```typescript
    * // Два лота: 50@0.60 + 50@0.70 → average = 0.65
-   * console.log(position.averageEntryPrice.value().toNumber()); // 0.65
+   * console.log(position.averageEntryPrice?.value().toNumber()); // 0.65
    * ```
    */
-  public get averageEntryPrice(): OutcomePrice {
+  public get averageEntryPrice(): OutcomePrice | undefined {
+    if (this.unattributed !== undefined) return undefined;
     return calculateWeightedAveragePrice(this.lots);
+  }
+
+  /**
+   * Средневзвешенная цена входа ИЗВЕСТНОЙ части позиции.
+   *
+   * @returns Цена по лотам; `undefined`, если лотов нет
+   *
+   * @remarks
+   * Это не себестоимость позиции: сколько количества она описывает, говорит
+   * {@link attributedQuantity}.
+   *
+   * @example
+   * ```typescript
+   * // лоты 8 @ 0.50 и ещё 2 неизвестного происхождения
+   * position.averageEntryPrice;           // undefined
+   * position.attributedAverageEntryPrice; // 0.50 — по 8 из 10
+   * ```
+   */
+  public get attributedAverageEntryPrice(): OutcomePrice | undefined {
+    return this.lots.length === 0 ? undefined : calculateWeightedAveragePrice(this.lots);
   }
 
   /**
@@ -274,8 +404,11 @@ export class Position {
     // Конструктор гарантирует ASC-порядок для всех путей создания
     this.lots = [...params.lots].sort((a, b) => a.timestamp.toNumber() - b.timestamp.toNumber());
     this.realizedPnL = params.realizedPnL ?? SignedQuantity.ZERO;
+    this.realizedPnLComplete = params.realizedPnLComplete ?? true;
+    this.unattributed = params.unattributed === undefined ? undefined : Object.freeze({ ...params.unattributed });
     // openedQuantity: если не передан — текущий quantity (первое открытие)
-    // Примечание: this.lots уже присвоен выше, поэтому this.quantity работает корректно
+    // Примечание: this.lots и this.unattributed уже присвоены выше, поэтому
+    // this.quantity работает корректно
     this.openedQuantity = params.openedQuantity ?? this.quantity;
     Object.freeze(this);
   }
@@ -292,7 +425,8 @@ export class Position {
    * - Инварианты лотов: все лоты должны иметь quantity > 0
    *
    * ### Валидируемые инварианты:
-   * - `openedQuantity >= sum(lots)` — если `openedQuantity` передан явно
+   * - `openedQuantity >= sum(lots) + unattributed` — если `openedQuantity` передан явно
+   * - `unattributed.quantity > 0` и `unattributed.observedAt >= openedAt`
    * - `updatedAt >= openedAt` — если `updatedAt` передан явно
    *
    * quantity и averageEntryPrice не требуют валидации — они вычислены из lots.
@@ -379,17 +513,41 @@ export class Position {
       );
     }
 
-    // Инвариант: openedQuantity >= sum(lots)
+    // Неизвестный инвентарь: ноль — это его отсутствие, а не запись о нём.
+    // Наблюдение раньше открытия позиции описывало бы не её.
+    if (params.unattributed !== undefined) {
+      if (params.unattributed.quantity.isZero()) {
+        return Err(
+          new ValidationError('Unattributed inventory must be positive; zero must be absence', {
+            context: { field: 'unattributed', positionId: params.id },
+          })
+        );
+      }
+      if (params.unattributed.observedAt.isBefore(params.openedAt)) {
+        return Err(
+          new ValidationError('unattributed.observedAt must be >= openedAt', {
+            context: {
+              field: 'unattributed',
+              observedAt: params.unattributed.observedAt.toNumber(),
+              openedAt: params.openedAt.toNumber(),
+              positionId: params.id,
+            },
+          })
+        );
+      }
+    }
+
+    // Инвариант: openedQuantity >= sum(lots) + unattributed
     // Если передан явно — проверяем, что он не меньше текущего quantity.
     // (При rehydration из storage openedQuantity всегда >= quantity по природе операций.)
     if (params.openedQuantity !== undefined) {
       const currentQty = params.lots.reduce(
         (sum, lot) => sum.plus(lot.quantity.value()),
-        new Decimal(0)
+        params.unattributed?.quantity.value() ?? new Decimal(0)
       );
       if (params.openedQuantity.value().lt(currentQty)) {
         return Err(
-          new ValidationError('openedQuantity must be >= current quantity (sum of lots)', {
+          new ValidationError('openedQuantity must be >= current quantity (lots and unattributed inventory)', {
             context: {
               field: 'openedQuantity',
               openedQuantity: params.openedQuantity.value().toString(),
@@ -438,6 +596,12 @@ export class Position {
    * 5. `applyClose(computation, closedAt)` — Entity создаёт новый экземпляр
    *    Конструктор нового Position пересортирует remainingLots → инвариант сохранён.
    *
+   * ### Если есть неизвестный инвентарь
+   * Вместо шагов 2–4 — `computeMixedClose`: лоты, порядок которых относительно
+   * неизвестных токенов не доказать, в остаток не переносятся, а PnL закрытия,
+   * задевшего их, — `undefined`. Накопленный `realizedPnL` получает только
+   * доказуемую часть, и `realizedPnLComplete` становится `false`.
+   *
    * @throws Не бросает — возвращает Result
    *
    * @example
@@ -476,6 +640,10 @@ export class Position {
           context: { field: 'closedAt', value: closedAt.toNumber(), positionId: this.id },
         })
       );
+    }
+
+    if (this.unattributed !== undefined) {
+      return this.closeMixed(this.unattributed, closeQuantity, closePrice, strategy, closedAt);
     }
 
     const orderedLots =
@@ -576,8 +744,170 @@ export class Position {
         lots: mergedLots,
         openedQuantity: newOpenedQuantity,
         realizedPnL: this.realizedPnL,
+        realizedPnLComplete: this.realizedPnLComplete,
+        ...(this.unattributed === undefined ? {} : { unattributed: this.unattributed }),
       })
     );
+  }
+
+  /**
+   * Принимает количество площадки, изменение которого исполнениями не объяснено.
+   *
+   * @param quantity - Полное количество, подтверждённое площадкой (может быть нулём)
+   * @param observedAt - Момент наблюдения, к которому это количество относится
+   * @returns Позиция с этим количеством либо отказ
+   * @throws Не бросает — ожидаемые отказы в `Err`
+   *
+   * @remarks
+   * Это НЕ сделка: лот не создаётся, цена не назначается, PnL не считается.
+   *
+   * ```text
+   * больше    лоты сохраняются, разница → неизвестный инвентарь
+   * меньше    лоты НЕ сохраняются: какие токены ушли — неизвестно; весь остаток
+   *           → неизвестный инвентарь, realizedPnLComplete → false
+   * ноль      позиция закрыта, realizedPnLComplete → false
+   * столько же → та же позиция
+   * ```
+   *
+   * Наблюдение старше последней сделки или прошлого принятия — отказ: нынешнюю
+   * позицию оно не описывает.
+   *
+   * ### Почему при уменьшении нельзя снять лоты по FIFO
+   *
+   * FIFO описывает наши ПРОДАЖИ. Здесь продажи нет: токены могли уйти
+   * переводом, redeem-ом, merge-ем или сделкой, которой мы не видели, — и могли
+   * уйти не «минус 3», а «минус 10 плюс 7». Срезать 3 с головы или с хвоста
+   * значило бы объявить себестоимость остатка достоверной без основания.
+   * Накопленный `realizedPnL` не обнуляется — он доказан прошлыми сделками, —
+   * но полным больше не считается.
+   *
+   * При росте свидетельства ухода нет: известные лоты остаются, а место
+   * неизвестных токенов в очереди FIFO не назначается (`computeMixedClose`).
+   *
+   * ### `updatedAt` не меняется
+   *
+   * Это время последней СДЕЛКИ позиции: на него опирается доказательство
+   * порядка FIFO при импорте пропущенных исполнений. Момент наблюдения хранит
+   * `unattributed.observedAt`, а границу, которая переживает закрытие, —
+   * `Portfolio.baseline`.
+   *
+   * @example
+   * ```typescript
+   * const grown = position.adoptQuantity(ten, observedAt);   // лоты 8 → 8 + 2 неизвестных
+   * const shrunk = position.adoptQuantity(seven, observedAt); // лоты 10 → 7 неизвестных
+   * ```
+   */
+  public adoptQuantity(quantity: Quantity, observedAt: Timestamp): Result<Position, ValidationError> {
+    if (observedAt.isBefore(this.updatedAt)) {
+      return Err(
+        new ValidationError('observedAt must be >= updatedAt: an older observation does not describe this position', {
+          context: {
+            field: 'observedAt',
+            observedAt: observedAt.toNumber(),
+            updatedAt: this.updatedAt.toNumber(),
+            positionId: this.id,
+          },
+        })
+      );
+    }
+
+    if (this.unattributed !== undefined && observedAt.isBefore(this.unattributed.observedAt)) {
+      return Err(
+        new ValidationError('observedAt must be >= unattributed.observedAt: a newer observation is already adopted', {
+          context: {
+            field: 'observedAt',
+            observedAt: observedAt.toNumber(),
+            adoptedAt: this.unattributed.observedAt.toNumber(),
+            positionId: this.id,
+          },
+        })
+      );
+    }
+
+    const change = quantity.value().minus(this.quantity.value());
+    if (change.isZero()) return Ok(this);
+
+    const base = {
+      id: this.id,
+      accountId: this.accountId,
+      instrumentId: this.instrumentId,
+      asset: this.asset,
+      side: this.side,
+      openedAt: this.openedAt,
+      updatedAt: this.updatedAt,
+      realizedPnL: this.realizedPnL,
+    };
+
+    if (change.isPositive()) {
+      return Ok(
+        new Position({
+          ...base,
+          lots: this.lots,
+          openedQuantity: Quantity.of(this.openedQuantity.value().plus(change)),
+          realizedPnLComplete: this.realizedPnLComplete,
+          unattributed: { quantity: Quantity.of(this.unattributedQuantity.value().plus(change)), observedAt },
+        })
+      );
+    }
+
+    return Ok(
+      new Position({
+        ...base,
+        lots: [],
+        openedQuantity: this.openedQuantity,
+        realizedPnLComplete: false,
+        ...(quantity.isZero() ? {} : { unattributed: { quantity, observedAt } }),
+      })
+    );
+  }
+
+  /**
+   * Закрытие позиции, в которой есть неизвестный инвентарь.
+   *
+   * @param unattributed - Неизвестный инвентарь позиции
+   * @param closeQuantity - Сколько закрывается
+   * @param closePrice - Цена закрытия
+   * @param strategy - FIFO или LIFO
+   * @param closedAt - Момент закрытия (записывается в `updatedAt`)
+   * @returns Результат закрытия; PnL — `undefined`, если он не доказуем
+   *
+   * @remarks
+   * Правила — в `computeMixedClose`; здесь только сборка нового экземпляра.
+   *
+   * @internal
+   */
+  private closeMixed(
+    unattributed: UnattributedInventory,
+    closeQuantity: Quantity,
+    closePrice: OutcomePrice,
+    strategy: 'FIFO' | 'LIFO',
+    closedAt: Timestamp,
+  ): Result<CloseResult, ValidationError> {
+    const closed = computeMixedClose({ lots: this.lots, unattributed, side: this.side, closeQuantity, closePrice, strategy });
+    if (!closed.ok) return closed;
+
+    const { remainingLots, remainingUnattributed, provenRealizedPnL, pnlUnknown, closedLots } = closed.value;
+    const position = new Position({
+      id: this.id,
+      accountId: this.accountId,
+      instrumentId: this.instrumentId,
+      asset: this.asset,
+      side: this.side,
+      openedAt: this.openedAt,
+      updatedAt: closedAt,
+      lots: remainingLots,
+      openedQuantity: this.openedQuantity,
+      realizedPnL: SignedQuantity.of(this.realizedPnL.value().plus(provenRealizedPnL)),
+      realizedPnLComplete: this.realizedPnLComplete && !pnlUnknown,
+      ...(remainingUnattributed.isZero()
+        ? {}
+        : { unattributed: { quantity: remainingUnattributed, observedAt: unattributed.observedAt } }),
+    });
+    return Ok({
+      position,
+      realizedPnL: pnlUnknown ? undefined : SignedQuantity.of(provenRealizedPnL),
+      closedLots,
+    });
   }
 
   /**
@@ -608,17 +938,18 @@ export class Position {
       lots: computation.remainingLots,
       openedQuantity: this.openedQuantity, // сохраняем исходный размер
       realizedPnL: SignedQuantity.of(newRealizedPnL),
+      realizedPnLComplete: this.realizedPnLComplete,
     });
   }
 
   /**
-   * Возвращает статус позиции на основе lots и openedQuantity
+   * Возвращает статус позиции на основе quantity и openedQuantity
    *
    * @returns PositionStatus
    *
    * @remarks
    * ### Логика:
-   * - `lots.length === 0` → CLOSED (все лоты исчерпаны)
+   * - `quantity === 0` → CLOSED (нет ни лотов, ни неизвестного инвентаря)
    * - `quantity < openedQuantity` → PARTIALLY_CLOSED (были закрытия)
    * - `quantity === openedQuantity` → OPEN (закрытий не было)
    *
@@ -634,7 +965,7 @@ export class Position {
    * ```
    */
   public getStatus(): PositionStatus {
-    if (this.lots.length === 0) {
+    if (this.isClosed()) {
       return 'CLOSED';
     }
     if (this.quantity.value().lt(this.openedQuantity.value())) {
@@ -644,32 +975,35 @@ export class Position {
   }
 
   /**
-   * Проверяет открыта ли позиция (есть активные лоты)
+   * Проверяет открыта ли позиция (есть количество)
    *
-   * @returns true если есть хотя бы один лот
+   * @returns true если есть лоты или инвентарь неизвестного происхождения
    */
   public isOpen(): boolean {
-    return this.lots.length > 0;
+    return !this.isClosed();
   }
 
   /**
-   * Проверяет закрыта ли позиция (нет лотов)
+   * Проверяет закрыта ли позиция (нет количества)
    *
-   * @returns true если lots пустой
+   * @returns true если нет ни лотов, ни инвентаря неизвестного происхождения
    */
   public isClosed(): boolean {
-    return this.lots.length === 0;
+    return this.lots.length === 0 && this.unattributed === undefined;
   }
 
   /**
    * Вычисляет unrealized P&L по текущей рыночной цене
    *
    * @param currentPrice - Текущая рыночная цена
-   * @returns Unrealized P&L как SignedQuantity (ZERO для закрытой позиции)
+   * @returns Unrealized P&L (ZERO для закрытой позиции); `undefined`, если
+   *   себестоимость части количества неизвестна
    *
    * @remarks
    * - LONG: `(currentPrice - averageEntryPrice) * quantity`
    * - SHORT: `-(currentPrice - averageEntryPrice) * quantity`
+   *
+   * Известная часть — {@link getAttributedUnrealizedPnL}.
    *
    * @example
    * ```typescript
@@ -677,13 +1011,34 @@ export class Position {
    * // 100 * (0.75 - 0.65) = 10
    * ```
    */
-  public getUnrealizedPnL(currentPrice: OutcomePrice): SignedQuantity {
-    if (this.quantity.isZero()) {
+  public getUnrealizedPnL(currentPrice: OutcomePrice): SignedQuantity | undefined {
+    return this.unattributed === undefined ? this.getAttributedUnrealizedPnL(currentPrice) : undefined;
+  }
+
+  /**
+   * Unrealized P&L ИЗВЕСТНОЙ части позиции — по лотам.
+   *
+   * @param currentPrice - Текущая рыночная цена
+   * @returns P&L лотов; ZERO, если лотов нет
+   *
+   * @remarks
+   * Это не PnL позиции: он описывает только {@link attributedQuantity}. У
+   * позиции без неизвестного инвентаря совпадает с {@link getUnrealizedPnL}.
+   *
+   * @example
+   * ```typescript
+   * // лоты 8 @ 0.50 и 2 неизвестных, цена 0.60
+   * position.getUnrealizedPnL(price);           // undefined
+   * position.getAttributedUnrealizedPnL(price); // 0.8 — по 8 из 10
+   * ```
+   */
+  public getAttributedUnrealizedPnL(currentPrice: OutcomePrice): SignedQuantity {
+    if (this.lots.length === 0) {
       return SignedQuantity.ZERO;
     }
 
-    const priceDiff = currentPrice.value().minus(this.averageEntryPrice.value());
-    const pnl = priceDiff.times(this.quantity.value());
+    const priceDiff = currentPrice.value().minus(calculateWeightedAveragePrice(this.lots).value());
+    const pnl = priceDiff.times(this.attributedQuantity.value());
 
     return SignedQuantity.of(this.side === 'LONG' ? pnl : pnl.negated());
   }
@@ -692,7 +1047,8 @@ export class Position {
    * Возвращает total P&L (realized + unrealized)
    *
    * @param currentPrice - Текущая рыночная цена
-   * @returns Total P&L как SignedQuantity
+   * @returns Total P&L; `undefined`, если неизвестен unrealized P&L либо
+   *   неполон накопленный realized P&L
    *
    * @example
    * ```typescript
@@ -700,8 +1056,9 @@ export class Position {
    * // 15 realized + 10 unrealized = 25
    * ```
    */
-  public getTotalPnL(currentPrice: OutcomePrice): SignedQuantity {
+  public getTotalPnL(currentPrice: OutcomePrice): SignedQuantity | undefined {
     const unrealized = this.getUnrealizedPnL(currentPrice);
+    if (unrealized === undefined || !this.realizedPnLComplete) return undefined;
     const total = this.realizedPnL.value().plus(unrealized.value());
     return SignedQuantity.of(total);
   }
@@ -714,6 +1071,9 @@ export class Position {
    * @remarks
    * Decimal-поля (quantity, openedQuantity, averageEntryPrice, realizedPnL) → string.
    * openedAt/updatedAt → number (epoch ms).
+   *
+   * Неизвестная средняя цена — `null`, а не `'0'`: ноль прочитали бы как цену.
+   * `realizedPnL` — доказуемая часть; полна ли она, говорит `realizedPnLComplete`.
    *
    * @example
    * ```typescript
@@ -732,11 +1092,16 @@ export class Position {
       side: this.side,
       quantity: this.quantity.value().toString(),
       openedQuantity: this.openedQuantity.value().toString(),
-      averageEntryPrice: this.averageEntryPrice.value().toString(),
+      attributedQuantity: this.attributedQuantity.value().toString(),
+      unattributedQuantity: this.unattributedQuantity.value().toString(),
+      unattributedObservedAt: this.unattributed?.observedAt.toNumber() ?? null,
+      averageEntryPrice: this.averageEntryPrice?.value().toString() ?? null,
+      costBasisStatus: this.costBasisStatus,
       openedAt: this.openedAt.toNumber(),
       updatedAt: this.updatedAt.toNumber(),
       status: this.getStatus(),
       realizedPnL: this.realizedPnL.value().toString(),
+      realizedPnLComplete: this.realizedPnLComplete,
       lotsCount: this.lots.length,
     };
   }
@@ -751,9 +1116,10 @@ export class Position {
    * console.log(position.toString());
    * // "Position[pos-123]: LONG 100/100 @ 0.65 (OPEN)"
    * //                           ↑ qty/openedQty
+   * // неизвестная себестоимость: "... LONG 10/10 @ unknown (OPEN)"
    * ```
    */
   public toString(): string {
-    return `Position[${this.id}]: ${this.side} ${this.quantity.value().toNumber()}/${this.openedQuantity.value().toNumber()} @ ${this.averageEntryPrice.value().toNumber()} (${this.getStatus()})`;
+    return `Position[${this.id}]: ${this.side} ${this.quantity.value().toNumber()}/${this.openedQuantity.value().toNumber()} @ ${this.averageEntryPrice?.value().toString() ?? 'unknown'} (${this.getStatus()})`;
   }
 }

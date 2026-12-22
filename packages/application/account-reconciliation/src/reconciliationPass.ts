@@ -9,7 +9,8 @@
  * NO_OP                проверенные части состояния совпали с площадкой на
  *                      актуальной версии; verified — если покрытие полное
  *                      (нет unverifiedAssets, позиций вне scope и
- *                      неразрешённых заявок)
+ *                      неразрешённых заявок). Прошлое при этом может быть
+ *                      неполным (unresolvedFills)
  * CORRECTION_APPLIED   проектор ЗАПИСАЛ коррекцию (его исход по messageId);
  *                      согласованность ещё НЕ подтверждена — нужен свежий проход
  * PARTIALLY_CORRECTED  коррекция записана, но часть расхождений отложена
@@ -34,6 +35,7 @@ import type { Result } from '@polymarket/result';
 import type { AccountCorrectionPlan } from './accountCorrectionPlan.js';
 import type { AccountVenueStateScope } from './AuthoritativeAccountState.js';
 import type { AccountReconciliationError } from './errors.js';
+import type { UnresolvedFill } from './unresolvedFills.js';
 
 /** Что сделал успешный проход (см. описание модуля). */
 export type AccountReconciliationOutcome = AccountReconciliationPass['outcome'];
@@ -79,6 +81,18 @@ interface AccountReconciliationPassBase {
    * ограниченного scope не выдаётся за проверку всего аккаунта.
    */
   readonly uncoveredPositions?: readonly InstrumentId[];
+  /**
+   * Исполнения площадки, с которыми локальный учёт после прохода не согласован
+   * (целевой путь); нет поля — таких нет.
+   *
+   * @remarks
+   * Не только из ответа этого прохода: сделка, которую площадка показала раньше,
+   * остаётся здесь, пока её не разобрали, — см. {@link UnresolvedFill}. Они НЕ
+   * применены и обработанными НЕ помечены: себестоимость и PnL из них не
+   * восстановлены. Сами по себе `verified` они не снимают: это решают текущие
+   * величины.
+   */
+  readonly unresolvedFills?: readonly UnresolvedFill[];
   /** Коррекции, применённые за цепочку проходов запроса (заполняет координатор) */
   readonly appliedCorrections?: readonly TradingAccountReconciledEvent[];
   /** Отказы соседних обработчиков за цепочку проходов запроса (заполняет координатор) */

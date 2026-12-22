@@ -135,7 +135,7 @@ describe('getTotalValue()', () => {
 describe('getTotalUnrealizedPnL()', () => {
   it('возвращает SignedQuantity(0) для пустого набора позиций', () => {
     const result = getTotalUnrealizedPnL([], NO_PRICE);
-    expect(result.value().toNumber()).toBe(0);
+    expect(result?.value().toNumber()).toBe(0);
   });
 
   it('суммирует PnL нескольких позиций', () => {
@@ -155,7 +155,7 @@ describe('getTotalUnrealizedPnL()', () => {
 
     // (0.75 − 0.60) × 100 = 15.0 ; (0.64 − 0.70) × 50 = −3.0 ; сумма 12.0
     const result = getTotalUnrealizedPnL(positions, getPrice);
-    expect(result.value().toNumber()).toBeCloseTo(12.0, 10);
+    expect(result?.value().toNumber()).toBeCloseTo(12.0, 10);
   });
 
   it('возвращает отрицательный PnL при убыточных позициях', () => {
@@ -165,7 +165,7 @@ describe('getTotalUnrealizedPnL()', () => {
 
     // (0.65 − 0.80) × 100 = −15.0
     const result = getTotalUnrealizedPnL(positions, getPrice);
-    expect(result.value().toNumber()).toBeCloseTo(-15.0, 10);
+    expect(result?.value().toNumber()).toBeCloseTo(-15.0, 10);
   });
 
   it('пропускает позиции без цены', () => {
@@ -180,6 +180,6 @@ describe('getTotalUnrealizedPnL()', () => {
 
     // Только первая позиция: (0.70 − 0.60) × 100 = 10.0
     const result = getTotalUnrealizedPnL(positions, getPrice);
-    expect(result.value().toNumber()).toBeCloseTo(10.0, 10);
+    expect(result?.value().toNumber()).toBeCloseTo(10.0, 10);
   });
 });

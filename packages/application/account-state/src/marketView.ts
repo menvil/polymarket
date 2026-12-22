@@ -86,6 +86,15 @@ export interface MarketAccountOutcomeView {
   readonly outcome: MarketOutcome;
   /** Позиция по инструменту исхода либо `undefined` */
   readonly position: Position | undefined;
+  /**
+   * Полон ли realized PnL инструмента, включая уже закрытые позиции.
+   *
+   * @remarks
+   * `false` и при `position: undefined`: закрытая позиция с неизвестным PnL из
+   * портфеля удалена, а неполнота осталась. Себестоимость открытой позиции —
+   * `position.costBasisStatus`.
+   */
+  readonly realizedPnLComplete: boolean;
   /** Свободные токены исхода; ноль, если токенного баланса нет */
   readonly availableTokens: Quantity;
   /** Зарезервированные под SELL токены исхода; ноль, если баланса нет */
@@ -259,6 +268,7 @@ function outcomeView(account: AccountRuntimeStateView, outcome: MarketOutcome): 
   return {
     outcome,
     position: account.getPosition(instrumentId),
+    realizedPnLComplete: account.portfolio.isRealizedPnLComplete(instrumentId),
     availableTokens: account.portfolio.availableTokens(instrumentId),
     reservedTokens: account.portfolio.reservedTokens(instrumentId),
     orders,

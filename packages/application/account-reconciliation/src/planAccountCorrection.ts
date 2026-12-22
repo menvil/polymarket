@@ -16,13 +16,17 @@
  * Чистая синхронная функция: ни сети, ни часов, ни ссылок на живое
  * состояние — только снимок, факты площадки и сравнение.
  *
- * ### Три группы изменений
+ * ### Группы изменений
  *
  * ```text
  * записи без денег       APPLIED → CONFIRMED; PENDING → OPEN; живая → CANCELED /
  *                        EXPIRED (резерв не трогается)
  * экономика исполнений   импорт подтверждённого исполнения, откат FAILED,
  *                        заполнение заявок этими исполнениями — ВСЁ ИЛИ НИЧЕГО
+ * принятые величины      необъяснённая разница полного collateral или
+ *                        количества актива, подтверждённая несколькими
+ *                        независимыми проходами, — остаток ПОСЛЕ известных
+ *                        исполнений (см. «Принятие»)
  * резервы                резерв стороны = выведенный из openOrders, если matcher
  *                        его подтвердил и заявки кандидата совпали с площадкой;
  *                        иначе — локальная бухгалтерия (исполнение заявки
@@ -31,7 +35,7 @@
  *
  * ### Экономика — доменными операциями, затем проверка
  *
- * Разница баланса никогда не «применяется» сама. Применяются только
+ * Разница баланса одного прохода никогда не «применяется» сама. Применяются
  * исполнения — `Portfolio.applyFill` / `Portfolio.revertFill`, — и кандидат
  * ПОСЛЕ них обязан совпасть с площадкой:
  *
@@ -45,6 +49,25 @@
  * Поэтому эффект исполнения не применяется дважды: если разница баланса уже
  * отражена локально, импорт исполнения сдвинет кандидата ОТ площадки, и
  * проверка его отвергнет.
+ *
+ * ### Принятие необъяснённой величины — согласованным срезом
+ *
+ * Свидетельства повторных проходов приходят во входе (`persistence`); план
+ * чистый и сам их не копит. Величины площадки принимаются все вместе и только
+ * если в этом проходе не осталось ничего другого неразрешённого:
+ *
+ * ```text
+ * все необъяснённые разницы прохода подтверждены политикой
+ * нет причины, при которой повторение не доказательство (observeDiscrepancies)
+ * известные исполнения применены доменными операциями — у них приоритет
+ * кандидат: collateral и КАЖДЫЙ актив scope == площадка; резервы подтверждены
+ *           и помещаются
+ * отложены только исполнения раньше прежней границы (FILL_PRECEDES_BASELINE)
+ * ```
+ *
+ * Иначе ничего не принимается, а необъяснённая разница получает причину,
+ * которая этому помешала: `FIFO_NOT_PROVABLE`, `ORDER_PROGRESS_UNEXPLAINED` и
+ * прочие отказы повторением не обходятся.
  *
  * ### Зависимости — консервативно
  *
@@ -63,8 +86,9 @@ import {
   type SupportedCurrency,
 } from '@polymarket/ids';
 import { OPEN_ORDER_STATUSES, Order, TERMINAL_STATUSES, type OrderState } from '@polymarket/order';
-import { samePortfolioState, type Portfolio } from '@polymarket/portfolio';
+import { samePortfolioState, type BeyondBaselineProof, type Portfolio } from '@polymarket/portfolio';
 import { Err, Ok, type Result } from '@polymarket/result';
+import type { Timestamp } from '@polymarket/timestamp';
 import { MoneyService, Quantity, QuantityService, type Money, type OutcomePrice } from '@polymarket/value-objects';
 import type {
   AccountCorrection,
@@ -86,6 +110,28 @@ import type { AuthoritativeOrderState, AuthoritativeOrderStatus } from './Author
 import { AccountStateMatchError } from './errors.js';
 import { matchAccountState, type AccountStateMatchInput } from './matchAccountState.js';
 import { orderProgressEvidence, progressExplained, unattributedProgress, type VenueFillState } from './orderProgress.js';
+import {
+  authoritativeBoundary,
+  isDiscrepancyConfirmed,
+  isUnexplained,
+  observeDiscrepancies,
+  unreportedFills,
+  type DiscrepancyPersistence,
+  type PersistenceBlocker,
+  type UnexplainedMismatch,
+} from './persistentDiscrepancy.js';
+
+/**
+ * Вход планирования: вход matcher-а и свидетельства повторных проходов.
+ *
+ * @remarks
+ * Без `persistence` необъяснённая разница всегда откладывается
+ * (`NOT_CONFIRMED`): один проход её не подтверждает.
+ */
+export interface AccountCorrectionPlanInput extends AccountStateMatchInput {
+  /** Свидетельства необъяснённых расхождений, включая этот проход */
+  readonly persistence?: DiscrepancyPersistence;
+}
 
 /** Исход планирования. */
 export type AccountCorrectionPlanResult = Result<AccountCorrectionPlan, AccountStateMatchError>;
@@ -96,8 +142,9 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
 /**
  * Строит план коррекции аккаунта.
  *
- * @param input - Тот же вход, что у {@link matchAccountState}: снимок,
- *   состояние площадки, scope, ответы `getOrderState`, точность collateral
+ * @param input - Вход {@link matchAccountState} (снимок, состояние площадки,
+ *   scope, ответы `getOrderState`, точность collateral) и, если они есть,
+ *   свидетельства повторных проходов
  * @returns План (`NO_OP` / `CORRECTION` / `DEFERRED`) либо отказ входа или
  *   арифметики — тот же {@link AccountStateMatchError}, что у matcher-а
  * @throws Не бросает: отказ входа и арифметики возвращается как `Err`, а
@@ -109,7 +156,9 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  * ```text
  * 1. matchAccountState(input); расхождений нет → NO_OP
  * 2. расхождение не CONFIRMED → отложено NOT_CONFIRMED (класс — решение
- *    matcher-а, план его не пересматривает)
+ *    matcher-а, план его не пересматривает); необъяснённая разница
+ *    величины — принимается, если подтверждена повторными проходами, иначе
+ *    отложена с причиной (AWAITING_CONFIRMATION и другие)
  * 3. экономика исполнений (всё или ничего):
  *    допуск (collateral и активы подтверждены, заявка исполнения не
  *    конфликтна и известна) → резервы портфеля сняты → откаты (revertFill,
@@ -127,6 +176,10 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  * 7. ничего не изменилось → DEFERRED; иначе CORRECTION
  * ```
  *
+ * Если с принятой величиной план не сошёлся или в нём осталось что-то
+ * неразрешённое, он строится заново БЕЗ принятия — ровно как для одного
+ * прохода.
+ *
  * Если собрать итоговый портфель не удалось (резерв не помещается в деньги
  * кандидата), план строится заново без экономики и без изменения резервов:
  * изменения без денег безопасны всегда.
@@ -135,7 +188,11 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  *
  * - не выдумывает исполнения, лоты, цены входа, `strategyId`, причины;
  * - не уменьшает и не увеличивает позицию без исполнения, которое это
- *   объясняет (неизвестный провенанс — следующий этап);
+ *   объясняет, по ОДНОМУ проходу; подтверждённое несколькими — принимает как
+ *   инвентарь неизвестного происхождения, без лота и цены;
+ * - не применяет и не откатывает исполнение раньше authoritative-границы, пока
+ *   факт, не зависящий от разницы с площадкой, не доказал, что в принятую
+ *   величину оно не вошло;
  * - не отменяет заявку, которой нет среди открытых (`NEEDS_ORDER_LOOKUP`);
  * - не откатывает `CONFIRMED` и не переписывает конфликтующие факты;
  * - не меняет заявку, идентичность которой конфликтует с площадкой;
@@ -158,7 +215,7 @@ const VENUE_FAILED_REASON = 'venue reported the trade FAILED';
  * }
  * ```
  */
-export function planAccountCorrection(input: AccountStateMatchInput): AccountCorrectionPlanResult {
+export function planAccountCorrection(input: AccountCorrectionPlanInput): AccountCorrectionPlanResult {
   const matched = matchAccountState(input);
   if (!matched.ok) return matched;
   const comparison = matched.value;
@@ -171,13 +228,22 @@ export function planAccountCorrection(input: AccountStateMatchInput): AccountCor
   if (comparison.mismatches.length === 0) return Ok({ ...header, kind: 'NO_OP', deferred: [] });
 
   const ctx = planContext(input, comparison);
-  const full = draftPlan(ctx, {});
+  let adoption = adoptionVerdict(input, comparison);
+  let full = draftPlan(ctx, { adoption });
   if (!full.ok) return full;
+  if (adoption.kind === 'ADMITTED') {
+    const obstacle = adoptionObstacle(full.value, comparison);
+    if (obstacle !== undefined) {
+      adoption = withholdAdoption(adoption.mismatches, obstacle);
+      full = draftPlan(ctx, { adoption });
+      if (!full.ok) return full;
+    }
+  }
   let draft = full.value;
   if (draft.kind === 'UNBUILDABLE') {
     // Изменения без денег от экономики и резервов не зависят: план без них
     // собирается всегда (снять и вернуть те же резервы — тождество).
-    const safe = draftPlan(ctx, { frozen: draft.detail });
+    const safe = draftPlan(ctx, { frozen: draft.detail, adoption });
     if (!safe.ok) return safe;
     if (safe.value.kind === 'UNBUILDABLE') {
       return Err(new AccountStateMatchError('ARITHMETIC_FAILED', ctx.local.venueId, ctx.local.accountId, safe.value.detail));
@@ -187,7 +253,115 @@ export function planAccountCorrection(input: AccountStateMatchInput): AccountCor
 
   const deferred = draft.decisions.deferrals(comparison.mismatches);
   if (!draft.changed) return Ok({ ...header, kind: 'DEFERRED', deferred });
-  return Ok({ ...header, kind: 'CORRECTION', correction: draft.correction, deferred });
+  const adopted = adoption.kind === 'ADMITTED' ? adoption.mismatches : [];
+  return Ok({ ...header, kind: 'CORRECTION', correction: draft.correction, adopted, deferred });
+}
+
+// ────────────────────────────────────────────────────────────
+// Принятие необъяснённой величины
+// ────────────────────────────────────────────────────────────
+
+/** Можно ли принять необъяснённые величины этого прохода. */
+type Adoption =
+  /** Необъяснённых разниц нет либо свидетельств во входе нет */
+  | { readonly kind: 'NONE' }
+  /** Принять все разом */
+  | {
+      readonly kind: 'ADMITTED';
+      readonly mismatches: readonly UnexplainedMismatch[];
+      /** Граница: исполненное позже неё в эти величины войти не могло */
+      readonly observedAt: Timestamp;
+      /** Когда площадка впервые показала эти величины: раньше границы */
+      readonly firstObservedAt: Timestamp;
+    }
+  /** Не принимать; у каждой разницы — своя причина */
+  | { readonly kind: 'WITHHELD'; readonly reasons: ReadonlyMap<AccountMismatch, PersistenceBlocker> };
+
+/**
+ * Решает, подтверждены ли необъяснённые разницы прохода.
+ *
+ * @param input - Вход планирования
+ * @param comparison - Результат matcher-а
+ * @returns Решение
+ *
+ * @remarks
+ * Идентичность пересчитывается по входу ЭТОГО плана: свидетельство другого
+ * расхождения или других условий её не найдёт. Разницы принимаются вместе:
+ * подтверждённые деньги рядом с только что появившейся разницей токенов —
+ * возможно, половина одной операции.
+ */
+function adoptionVerdict(input: AccountCorrectionPlanInput, comparison: AccountStateComparison): Adoption {
+  const { persistence } = input;
+  if (persistence === undefined) return { kind: 'NONE' };
+  const { candidates, blocker } = observeDiscrepancies(input, comparison);
+  if (candidates.length === 0) return { kind: 'NONE' };
+  const mismatches = candidates.map(({ mismatch }) => mismatch);
+  if (blocker !== undefined) return withholdAdoption(mismatches, blocker);
+
+  const { evidence, policy, completedAt } = persistence;
+  // Первое наблюдение — самой поздней из величин: остальные к этому моменту уже
+  // были такими же.
+  const firstObservedAt = latest(candidates.map(({ identity }) => evidence.get(identity)?.firstObservedAt));
+  if (firstObservedAt !== undefined && candidates.every(({ identity }) => isDiscrepancyConfirmed(evidence, identity, policy))) {
+    return { kind: 'ADMITTED', mismatches, observedAt: authoritativeBoundary(completedAt, policy), firstObservedAt };
+  }
+  return {
+    kind: 'WITHHELD',
+    reasons: new Map(
+      candidates.map(({ mismatch, identity }) => [
+        mismatch,
+        {
+          reason: 'AWAITING_CONFIRMATION' as const,
+          detail:
+            `observed ${evidence.get(identity)?.observations ?? 0} of ${policy.minObservations} times, ` +
+            `at least ${policy.minIntervalMs} ms apart; every unexplained difference of the pass has to be confirmed`,
+        },
+      ]),
+    ),
+  };
+}
+
+/**
+ * Самый поздний момент.
+ *
+ * @param moments - Моменты; `undefined` пропускаются
+ * @returns Последний из них либо `undefined`, если их нет
+ */
+function latest(moments: readonly (Timestamp | undefined)[]): Timestamp | undefined {
+  return moments.reduce<Timestamp | undefined>(
+    (last, moment) => (moment !== undefined && (last === undefined || moment.isAfter(last)) ? moment : last),
+    undefined,
+  );
+}
+
+/**
+ * Не принимать ни одну из разниц — по общей причине.
+ *
+ * @param mismatches - Необъяснённые разницы прохода
+ * @param reason - Причина
+ * @returns Решение `WITHHELD`
+ */
+function withholdAdoption(mismatches: readonly UnexplainedMismatch[], reason: PersistenceBlocker): Adoption {
+  return { kind: 'WITHHELD', reasons: new Map(mismatches.map((mismatch) => [mismatch, reason])) };
+}
+
+/**
+ * Что в черновике мешает принять величины площадки.
+ *
+ * @param draft - Черновик с принятием
+ * @param comparison - Результат matcher-а
+ * @returns Причина либо `undefined`, если принятие безопасно
+ *
+ * @remarks
+ * Рядом с принятой величиной допускается только одно отложенное — исполнение
+ * раньше прежней границы: его эффект учтён или нет, но итоговые величины от
+ * этого не зависят. Любое другое (прогресс заявки без исполнений, отказ FIFO,
+ * незавершённый импорт) могло само дать эту разницу.
+ */
+function adoptionObstacle(draft: Draft, comparison: AccountStateComparison): PersistenceBlocker | undefined {
+  if (draft.kind === 'UNBUILDABLE') return { reason: 'RESERVE_NOT_CONFIRMED', detail: draft.detail };
+  const other = draft.decisions.deferrals(comparison.mismatches).find(({ reason }) => reason !== 'FILL_PRECEDES_BASELINE');
+  return other === undefined ? undefined : { reason: other.reason, detail: other.detail };
 }
 
 // ────────────────────────────────────────────────────────────
@@ -367,6 +541,8 @@ interface DraftMode {
    * портфель, и это — её причина.
    */
   readonly frozen?: string;
+  /** Решение о необъяснённых величинах */
+  readonly adoption: Adoption;
 }
 
 /** Собранный черновик. */
@@ -389,10 +565,25 @@ type Draft =
  */
 function draftPlan(ctx: PlanContext, mode: DraftMode): Result<Draft, AccountStateMatchError> {
   const decisions = new Decisions();
+  const { adoption } = mode;
   for (const mismatch of ctx.comparison.mismatches) {
-    if (mismatch.classification !== 'CONFIRMED') {
-      decisions.defer(mismatch, 'NOT_CONFIRMED', `matcher classified it ${mismatch.classification}`);
-    }
+    if (mismatch.classification === 'CONFIRMED') continue;
+    if (adoption.kind === 'ADMITTED' && isUnexplained(mismatch)) continue; // решит экономика
+    const withheld = adoption.kind === 'WITHHELD' ? adoption.reasons.get(mismatch) : undefined;
+    decisions.defer(
+      mismatch,
+      withheld?.reason ?? 'NOT_CONFIRMED',
+      withheld?.detail ?? `matcher classified it ${mismatch.classification}`,
+    );
+  }
+  for (const mismatch of ctx.fillMismatches) {
+    if (mismatch.classification !== 'CONFIRMED' || baselineVerdict(mismatch) !== 'REFUSED') continue;
+    decisions.defer(
+      mismatch,
+      'FILL_PRECEDES_BASELINE',
+      `fill ${mismatch.fillId} is not later than the authoritative ${mismatch.precedesBaseline ?? ''} baseline ` +
+        'and the venue does not prove its effect is missing from it',
+    );
   }
 
   const released = releaseReservations(ctx.local.portfolio);
@@ -400,7 +591,7 @@ function draftPlan(ctx: PlanContext, mode: DraftMode): Result<Draft, AccountStat
 
   // 1. Экономика исполнений — всё или ничего.
   const economics = mode.frozen === undefined
-    ? planEconomics(ctx, released.value)
+    ? planEconomics(ctx, released.value, adoption.kind === 'ADMITTED' ? adoption : undefined)
     : Ok<Economics>(blockedEconomics(ctx, 'CANDIDATE_DIVERGES', mode.frozen));
   if (!economics.ok) return economics;
   const applied = economics.value.kind === 'APPLIED' ? economics.value : undefined;
@@ -491,10 +682,62 @@ type Economics =
       readonly mismatches: readonly AccountMismatch[];
     };
 
+/**
+ * Что делать с исполнением относительно authoritative-границы.
+ *
+ * @remarks
+ * ```text
+ * ORDINARY        позже всех границ — обычный путь
+ * PROVEN          раньше границы, но доказано, что в принятой величине его нет
+ * MONEY_ABSORBED  принят был только collateral, и деньги исполнения уже в нём,
+ *                 а токены — нет: их и лот меняет исполнение, деньги остаются
+ * REFUSED         эффект может быть уже учтён — не трогать
+ * ```
+ */
+type BaselineVerdict = 'ORDINARY' | 'PROVEN' | 'MONEY_ABSORBED' | 'REFUSED';
+
+/**
+ * Решение matcher-а об исполнении относительно authoritative-границы.
+ *
+ * @param mismatch - Расхождение `DISCOVERED` или `VENUE_FAILED`
+ * @returns Решение
+ *
+ * @remarks
+ * План его только читает: доказательство — в прогрессе заявок и в том, что
+ * именно у площадки принимали, и всё это уже сопоставил matcher
+ * (`baselineEffect`). «Сделка настоящая» само по себе не значит «её ещё не
+ * посчитали», и точное совпадение разницы с её эффектом — тоже.
+ *
+ * @example
+ * ```typescript
+ * // локально 8 → принято 10 → дошла покупка 2, у площадки по-прежнему 10
+ * baselineVerdict(mismatch); // 'REFUSED'
+ * ```
+ */
+function baselineVerdict(mismatch: FillMismatch): BaselineVerdict {
+  if (mismatch.precedesBaseline === undefined) return 'ORDINARY';
+  if (mismatch.baselineEffect === undefined) return 'REFUSED';
+  return mismatch.baselineEffect === 'MISSING' ? 'PROVEN' : 'MONEY_ABSORBED';
+}
+
+/** Импортируемое исполнение пакета. */
+interface PackageImport {
+  readonly mismatch: FillMismatch;
+  readonly fill: Fill;
+  readonly verdict: Exclude<BaselineVerdict, 'REFUSED'>;
+}
+
+/** Откатываемое исполнение пакета. */
+interface PackageRevert {
+  readonly mismatch: FillMismatch;
+  readonly record: AccountFillRecord;
+  readonly verdict: Exclude<BaselineVerdict, 'REFUSED'>;
+}
+
 /** Состав пакета экономики. */
 interface EconomicsPackage {
-  readonly imports: readonly { readonly mismatch: FillMismatch; readonly fill: Fill }[];
-  readonly reverts: readonly { readonly mismatch: FillMismatch; readonly record: AccountFillRecord }[];
+  readonly imports: readonly PackageImport[];
+  readonly reverts: readonly PackageRevert[];
   /** Все расхождения, которые пакет исправляет или откладывает вместе */
   readonly mismatches: readonly AccountMismatch[];
   /** Активы исполнений пакета, по строке актива */
@@ -521,19 +764,24 @@ interface EconomicsPackage {
  * приводит к площадке: локальных живых заявок импортируемых исполнений,
  * заявок, в прогрессе которых есть откатываемое, и заявок, прогресс которых площадка сняла
  * (`settles`).
+ *
+ * Исполнение раньше authoritative-границы входит, только если доказано, что в
+ * принятой величине его нет ({@link baselineVerdict}).
  */
 function economicsPackage(ctx: PlanContext): EconomicsPackage {
-  const imports: { mismatch: FillMismatch; fill: Fill }[] = [];
-  const reverts: { mismatch: FillMismatch; record: AccountFillRecord }[] = [];
+  const imports: PackageImport[] = [];
+  const reverts: PackageRevert[] = [];
   for (const mismatch of ctx.fillMismatches) {
     if (mismatch.classification !== 'CONFIRMED') continue;
+    const verdict = baselineVerdict(mismatch);
+    if (verdict === 'REFUSED') continue; // отложено FILL_PRECEDES_BASELINE
     const key = String(mismatch.fillId);
     if (mismatch.kind === 'DISCOVERED') {
       const fill = ctx.venueFills.get(key);
-      if (fill !== undefined) imports.push({ mismatch, fill });
+      if (fill !== undefined) imports.push({ mismatch, fill, verdict });
     } else if (mismatch.kind === 'VENUE_FAILED') {
       const record = ctx.localFills.get(key);
-      if (record !== undefined) reverts.push({ mismatch, record });
+      if (record !== undefined) reverts.push({ mismatch, record, verdict });
     }
   }
 
@@ -599,14 +847,15 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  *
  * @param ctx - Контекст планирования
  * @param released - Снимок портфеля со снятыми резервами
+ * @param adoption - Принимаемые величины площадки, если они подтверждены
  * @returns Применённая экономика, отложенный пакет, `NONE` либо отказ арифметики
  *
  * @remarks
  * ### Допуск
  *
  * ```text
- * полный collateral       нет расхождения или CONFIRMED
- * актив каждого           в scope; нет расхождения количества или CONFIRMED
+ * полный collateral       нет расхождения, CONFIRMED или принимается этим планом
+ * актив каждого           в scope; количество — так же
  * исполнения
  * заявка исполнения      matcher не назвал её идентичность конфликтной
  *                         (IDENTITY_CONFLICT): такую заявку план не меняет и
@@ -685,11 +934,32 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  * 0.20 раньше   $99, 10 токенов, PnL +7, остаток 10 @ 0.80
  * ```
  *
+ * ### Принимаемые величины: остаток, а не вся разница
+ *
+ * Известные исполнения имеют приоритет: принимается только то, что осталось
+ * после них. Порядок неизвестного изменения относительно сделок этого же
+ * пакета фактами не задан, поэтому:
+ *
+ * ```text
+ * количество, у актива есть импортная ПРОДАЖА   остаток принимается ДО неё: лоты,
+ *                                               которые она закрыла бы, не доказать —
+ *                                               её PnL неизвестен, а не «по FIFO»
+ * количество, продаж нет                        после исполнений: лоты импортных
+ *                                               покупок остаются известными
+ * деньги                                        приход — до исполнений, уход — после:
+ *                                               на итог порядок не влияет, а
+ *                                               промежуточный баланс не уходит в минус
+ * ```
+ *
+ * Граница ставится всему срезу, а не только изменившимся величинам
+ * ({@link AdoptedResidual.afterFills}).
+ *
  * ### Проверка кандидата
  *
  * ```text
  * total                       == collateralBalance площадки
- * количество актива пакета    == assetBalances площадки
+ * количество актива пакета    == assetBalances площадки (с принятием — каждого
+ *                                актива scope)
  * заполнение заявки пакета    == filledSize площадки; статус — тот же или
  *                                достижим cancel/expire
  * локальный резерв стороны    ≥ потреблённого исполнениями её заявок
@@ -698,21 +968,30 @@ function blockedEconomics(ctx: PlanContext, reason: AccountCorrectionDeferralRea
  * Любое несовпадение — пакет откладывается целиком: частично применённая
  * экономика оставила бы общий collateral неподтверждённым.
  */
-function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics, AccountStateMatchError> {
+function planEconomics(
+  ctx: PlanContext,
+  released: Portfolio,
+  adoption: Extract<Adoption, { kind: 'ADMITTED' }> | undefined,
+): Result<Economics, AccountStateMatchError> {
   const pkg = economicsPackage(ctx);
-  if (pkg.imports.length === 0 && pkg.reverts.length === 0 && pkg.settles.size === 0) return Ok({ kind: 'NONE' });
+  if (adoption === undefined && pkg.imports.length === 0 && pkg.reverts.length === 0 && pkg.settles.size === 0) {
+    return Ok({ kind: 'NONE' });
+  }
+  const mismatches: readonly AccountMismatch[] = [...pkg.mismatches, ...(adoption?.mismatches ?? [])];
   const block = (reason: AccountCorrectionDeferralReason, detail: string): Result<Economics, AccountStateMatchError> =>
-    Ok({ kind: 'BLOCKED', reason, detail, mismatches: pkg.mismatches });
+    Ok({ kind: 'BLOCKED', reason, detail, mismatches });
+  const settled = (mismatch: CollateralTotalMismatch | AssetQuantityMismatch): boolean =>
+    mismatch.classification === 'CONFIRMED' || (adoption !== undefined && isUnexplained(mismatch));
 
   // Допуск.
   const total = ctx.collateralTotal;
-  if (total !== undefined && total.classification !== 'CONFIRMED') {
+  if (total !== undefined && !settled(total)) {
     return block('COLLATERAL_NOT_CONFIRMED', `collateral total is ${total.classification}`);
   }
   for (const key of [...pkg.assets].sort()) {
     if (!ctx.scopeAssets.has(key)) return block('ASSET_NOT_CONFIRMED', `fill asset ${key} is outside scope`);
     const quantity = ctx.assetQuantity.get(key);
-    if (quantity !== undefined && quantity.classification !== 'CONFIRMED') {
+    if (quantity !== undefined && !settled(quantity)) {
       return block('ASSET_NOT_CONFIRMED', `quantity of ${key} is ${quantity.classification}`);
     }
   }
@@ -751,9 +1030,16 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
     const followed = appliedAfter(ctx, record, reverting);
     if (followed !== undefined) return block('REVERT_NOT_PROVABLE', followed);
   }
-  for (const { record } of reverts) {
-    const reverted = portfolio.revertFill(record.fill, record.positionBefore);
-    if (!reverted.ok) return block('REVERT_NOT_PROVABLE', reverted.error.message);
+  for (const { record, verdict } of reverts) {
+    const { fill, positionBefore } = record;
+    const revert = (target: Portfolio, proof: ReturnType<typeof beyondBaseline>): Result<Portfolio, string> => {
+      const result = target.revertFill(fill, positionBefore, proof);
+      return result.ok ? result : Err(result.error.message);
+    };
+    const reverted = verdict === 'MONEY_ABSORBED'
+      ? withMoneyAbsorbed(ctx, portfolio, fill, fill.getNetCashFlow().amount.value().negated(), revert)
+      : revert(portfolio, beyondBaseline(verdict));
+    if (!reverted.ok) return block('REVERT_NOT_PROVABLE', reverted.error);
     portfolio = reverted.value;
   }
 
@@ -766,9 +1052,17 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
       byString(String(left.fill.id), String(right.fill.id)),
   );
 
+  // Остаток, который нельзя принять после продажи этого же пакета.
+  const residual = adoption === undefined ? undefined : new AdoptedResidual(ctx, adoption, imports.map(({ fill }) => fill));
+  const adoptedFirst = residual?.beforeFills(portfolio);
+  if (adoptedFirst !== undefined) {
+    if (!adoptedFirst.ok) return block(adoptedFirst.error.reason, adoptedFirst.error.detail);
+    portfolio = adoptedFirst.value;
+  }
+
   // Импорт: деньги и позиция. Заявки — ниже, целиком.
   const checkedMoments = new Set<string>();
-  for (const { fill } of imports) {
+  for (const { fill, verdict } of imports) {
     const preceded = laterHistory(ctx, portfolio, fill, reverting);
     if (preceded !== undefined) return block('FIFO_NOT_PROVABLE', preceded);
     // Момент проверяется один раз, перед первым его импортом: портфель ещё
@@ -776,24 +1070,36 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
     const moment = `${assetIdToString(fill.tokenId)}@${fill.timestamp.toNumber()}`;
     if (!checkedMoments.has(moment)) {
       checkedMoments.add(moment);
-      const unordered = momentOrderMatters(ctx, portfolio, fill, imports, reverting);
+      const unordered = momentOrderMatters(ctx, portfolio, fill, imports, reverting, residual?.opened(fill) ?? false);
       if (unordered !== undefined) return block('FIFO_NOT_PROVABLE', unordered);
     }
-    const applied = applyImportedFill(ctx, portfolio, fill);
+    // Принятый до импорта остаток сдвинул границу за эти исполнения: их
+    // эффекта в нём нет по построению, а итог сверит проверка кандидата.
+    const proof = beyondBaseline(residual?.movesBaselineFirst === true ? 'PROVEN' : verdict);
+    const applied = verdict === 'MONEY_ABSORBED'
+      ? withMoneyAbsorbed(ctx, portfolio, fill, fill.getNetCashFlow().amount.value(), (target, proven) =>
+          applyImportedFill(ctx, target, fill, proven),
+        )
+      : applyImportedFill(ctx, portfolio, fill, proof);
     if (!applied.ok) return block('DOMAIN_REJECTED', applied.error);
     portfolio = applied.value;
   }
+  const adoptedLast = residual?.afterFills(portfolio);
+  if (adoptedLast !== undefined) {
+    if (!adoptedLast.ok) return block(adoptedLast.error.reason, adoptedLast.error.detail);
+    portfolio = adoptedLast.value;
+  }
 
   // Заявки пакета — к прогрессу площадки; резерв — на разницу прогресса.
-  const settled = settleOrders(ctx, pkg, imports);
-  if (!settled.ok) return block(settled.error.reason, settled.error.detail);
+  const progress = settleOrders(ctx, pkg, imports);
+  if (!progress.ok) return block(progress.error.reason, progress.error.detail);
   const orders = new Map<string, Order>();
   let collateralConsumed = MoneyService.create(0, ctx.currency);
   if (!collateralConsumed.ok) return arithmetic(ctx, 'zero collateral', collateralConsumed.error);
   let collateralRestored = collateralConsumed;
   const tokensConsumed = new Map<InstrumentId, Quantity>();
   const tokensRestored = new Map<InstrumentId, Quantity>();
-  for (const { key, before, order, change, venueLive } of settled.value) {
+  for (const { key, before, order, change, venueLive } of progress.value) {
     orders.set(key, order);
     const grew = change.isPositive();
     if (grew ? !OPEN_ORDER_STATUSES.has(before.status) : !venueLive || change.isZero()) continue;
@@ -825,7 +1131,7 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
       `collateral after fills is ${candidateTotal.value().toString()}, venue reports ${venueTotal.value().toString()}`,
     );
   }
-  for (const key of [...pkg.assets].sort()) {
+  for (const key of [...(adoption === undefined ? pkg.assets : ctx.scopeAssets.keys())].sort()) {
     const scoped = ctx.scopeAssets.get(key);
     if (scoped === undefined) continue;
     const quantity = portfolio.getPosition(scoped.instrumentId)?.quantity ?? Quantity.ZERO;
@@ -880,8 +1186,282 @@ function planEconomics(ctx: PlanContext, released: Portfolio): Result<Economics,
     tokensConsumed,
     collateralRestored: collateralRestored.value,
     tokensRestored,
-    mismatches: pkg.mismatches,
+    mismatches,
   });
+}
+
+/** Отказ шага экономики с причиной. */
+interface EconomicsRefusal {
+  readonly reason: AccountCorrectionDeferralReason;
+  readonly detail: string;
+}
+
+/**
+ * Принимаемый остаток: что и когда относительно исполнений пакета.
+ *
+ * @remarks
+ * Порядок объяснён в {@link planEconomics}. Остаток считается от портфеля
+ * кандидата, поэтому эффект известных исполнений в него не входит и дважды не
+ * учитывается.
+ */
+class AdoptedResidual {
+  private readonly _quantities: readonly { readonly mismatch: AssetQuantityMismatch; readonly first: boolean }[];
+  private _moneyDone: boolean;
+  private _movesBaselineFirst = false;
+  /** Активы, позицию которых открыл сам остаток */
+  private readonly _opened = new Set<string>();
+
+  /**
+   * @param _ctx - Контекст планирования
+   * @param _adoption - Принимаемые величины
+   * @param _imports - Импортируемые исполнения пакета
+   */
+  constructor(
+    private readonly _ctx: PlanContext,
+    private readonly _adoption: Extract<Adoption, { kind: 'ADMITTED' }>,
+    private readonly _imports: readonly Fill[],
+  ) {
+    const quantities: { mismatch: AssetQuantityMismatch; first: boolean }[] = [];
+    for (const mismatch of _adoption.mismatches) {
+      if (mismatch.subject !== 'ASSET_QUANTITY') continue;
+      const key = assetIdToString(mismatch.asset);
+      quantities.push({
+        mismatch,
+        first: _imports.some((fill) => fill.side === 'SELL' && assetIdToString(fill.tokenId) === key),
+      });
+    }
+    this._quantities = quantities;
+    this._moneyDone = !_adoption.mismatches.some(({ subject }) => subject === 'COLLATERAL_TOTAL');
+  }
+
+  /**
+   * Позицию актива этого исполнения открыл сам остаток, а не прежняя история.
+   *
+   * @param fill - Исполнение пакета
+   * @returns `true`, если до пакета позиции не было
+   */
+  public opened(fill: Fill): boolean {
+    return this._opened.has(assetIdToString(fill.tokenId));
+  }
+
+  /** Граница сдвинута до импорта: исполнениям пакета нужно доказательство. */
+  public get movesBaselineFirst(): boolean {
+    return this._movesBaselineFirst;
+  }
+
+  /**
+   * Принимает то, что должно быть учтено до исполнений.
+   *
+   * @param portfolio - Портфель после откатов
+   * @returns Портфель либо отказ с причиной
+   */
+  public beforeFills(portfolio: Portfolio): Result<Portfolio, EconomicsRefusal> {
+    let current = portfolio;
+    for (const { mismatch, first } of this._quantities) {
+      if (!first) continue;
+      const key = assetIdToString(mismatch.asset);
+      const before = this._imports
+        .filter((fill) => assetIdToString(fill.tokenId) === key)
+        .reduce((left, fill) => left.minus(fill.getSignedQuantity().amount.value()), mismatch.expected.value());
+      if (before.isNegative()) {
+        return Err({
+          reason: 'FIFO_NOT_PROVABLE',
+          detail:
+            `an unexplained change of ${key} cannot precede every fill of the package: ` +
+            'which inventory its sales closed cannot be proven',
+        });
+      }
+      // Продажи пакета доказывают, что токены были уже тогда: позиция
+      // открывается не позже первого исполнения.
+      const heldSince = this._imports.find((fill) => assetIdToString(fill.tokenId) === key)?.timestamp;
+      const instrumentId = this._ctx.scopeAssets.get(key)?.instrumentId;
+      if (instrumentId !== undefined && current.getPosition(instrumentId) === undefined) this._opened.add(key);
+      const adopted = this._adoptQuantity(current, mismatch.asset, Quantity.of(before), heldSince);
+      if (!adopted.ok) return adopted;
+      current = adopted.value;
+      this._movesBaselineFirst = true;
+    }
+
+    if (this._moneyDone) return Ok(current);
+    const total = current.balance.total().value();
+    const effects = this._imports.reduce(
+      (sum, fill) => sum.plus(fill.getNetCashFlow().amount.value()),
+      total.minus(total),
+    );
+    const income = this._ctx.input.venue.collateralBalance.value().minus(total).minus(effects);
+    if (!income.isPositive() || income.isZero()) return Ok(current);
+    this._moneyDone = true;
+    this._movesBaselineFirst = true;
+    return this._adoptMoney(current, total.plus(income));
+  }
+
+  /**
+   * Принимает остальное: величины площадки как они есть, и ставит границу всему
+   * срезу.
+   *
+   * @param portfolio - Портфель после импорта
+   * @returns Портфель либо отказ с причиной
+   *
+   * @remarks
+   * Границу получают деньги и КАЖДЫЙ актив scope, в том числе совпавшие.
+   * Необъяснённое изменение одной величины — признак, что в этом интервале мы
+   * чего-то не видели, а совпадение другой могло сложиться из двух таких
+   * операций:
+   *
+   * ```text
+   * пропущены: покупка 2 UP за 1 и продажа 2 токенов рынка вне scope за 1
+   * видно      UP +2, деньги те же → приняты токены UP
+   * потом      доходит продажа: без границы денег она прибавила бы 1 к уже
+   *            сверенной сумме — и баланс был бы неверен до следующей сверки
+   * ```
+   *
+   * Совпавшая величина при этом НЕ меняется: берётся количество самого
+   * кандидата, а не площадки, и расхождение, которое внесли бы сделки пакета,
+   * по-прежнему поймает проверка кандидата.
+   *
+   * Исключение — актив, у которого есть учтённая сделка без ответа площадки: её
+   * судьба не решена, а откат за границей инструмента невозможен.
+   */
+  public afterFills(portfolio: Portfolio): Result<Portfolio, EconomicsRefusal> {
+    let current = portfolio;
+    for (const { mismatch, first } of this._quantities) {
+      if (first) continue;
+      const adopted = this._adoptQuantity(current, mismatch.asset, mismatch.expected);
+      if (!adopted.ok) return adopted;
+      current = adopted.value;
+    }
+
+    const changed = new Set(this._quantities.map(({ mismatch }) => assetIdToString(mismatch.asset)));
+    const undecided = new Set(unreportedFills(this._ctx.input).map(({ tokenId }) => assetIdToString(tokenId)));
+    for (const asset of this._ctx.input.scope.assets) {
+      const key = assetIdToString(asset);
+      const instrumentId = assetIdToInstrumentId(asset);
+      if (instrumentId === undefined || changed.has(key) || undecided.has(key)) continue;
+      const matched = this._adoptQuantity(current, asset, current.getPosition(instrumentId)?.quantity ?? Quantity.ZERO);
+      if (!matched.ok) return matched;
+      current = matched.value;
+    }
+    return this._adoptMoney(
+      current,
+      this._moneyDone ? current.balance.total().value() : this._ctx.input.venue.collateralBalance.value(),
+    );
+  }
+
+  /**
+   * Принимает количество одного актива.
+   *
+   * @param portfolio - Портфель кандидата
+   * @param asset - Актив
+   * @param quantity - Принимаемое количество
+   * @param soldAt - Первая сделка пакета по этому активу, если она доказывает,
+   *   что токены были уже тогда
+   * @returns Портфель либо `DOMAIN_REJECTED`
+   *
+   * @remarks
+   * Идентификатор новой позиции выводится из инструмента и момента границы:
+   * открывшего её факта нет, и подделывать его нельзя.
+   *
+   * Открыта она не границей, а первым наблюдением (или более ранней сделкой):
+   * тогда токены уже были. Датировать её границей значило бы объявить историей
+   * позиции момент, в который ничего не произошло, — и настоящая сделка между
+   * наблюдением и границей не легла бы в неё как «слишком ранняя».
+   */
+  private _adoptQuantity(
+    portfolio: Portfolio,
+    asset: AssetQuantityMismatch['asset'],
+    quantity: Quantity,
+    soldAt?: Timestamp,
+  ): Result<Portfolio, EconomicsRefusal> {
+    const { observedAt, firstObservedAt } = this._adoption;
+    const key = assetIdToString(asset);
+    const positionId = asPositionId(`position:unattributed:${key}@${observedAt.toNumber()}`);
+    if (positionId === undefined) return Err({ reason: 'DOMAIN_REJECTED', detail: `cannot derive a position id for ${key}` });
+    const adopted = portfolio.adoptInstrumentQuantity({
+      asset,
+      quantity,
+      observedAt,
+      positionId,
+      heldSince: soldAt?.isBefore(firstObservedAt) === true ? soldAt : firstObservedAt,
+    });
+    return adopted.ok ? adopted : Err({ reason: 'DOMAIN_REJECTED', detail: adopted.error.message });
+  }
+
+  /**
+   * Принимает полный collateral.
+   *
+   * @param portfolio - Портфель кандидата
+   * @param total - Принимаемая сумма
+   * @returns Портфель либо `DOMAIN_REJECTED`
+   */
+  private _adoptMoney(portfolio: Portfolio, total: Amount): Result<Portfolio, EconomicsRefusal> {
+    const money = MoneyService.create(total, this._ctx.currency);
+    if (!money.ok) return Err({ reason: 'DOMAIN_REJECTED', detail: money.error.message });
+    const adopted = portfolio.adoptCollateralTotal(money.value, this._adoption.observedAt);
+    return adopted.ok ? adopted : Err({ reason: 'DOMAIN_REJECTED', detail: adopted.error.message });
+  }
+}
+
+/**
+ * Параметр доменной операции для исполнения раньше authoritative-границы.
+ *
+ * @param verdict - Решение {@link baselineVerdict}
+ * @returns `beyondBaseline`, если доказано, что эффекта в принятой величине нет;
+ *   пусто для обычного исполнения
+ */
+function beyondBaseline(verdict: BaselineVerdict): { readonly beyondBaseline?: BeyondBaselineProof } {
+  return verdict === 'PROVEN' ? { beyondBaseline: 'PROVEN_BY_VENUE' } : {};
+}
+
+/**
+ * Применяет или откатывает исполнение, деньги которого уже внутри принятого
+ * collateral.
+ *
+ * @param ctx - Контекст планирования
+ * @param portfolio - Портфель кандидата
+ * @param fill - Сделка раньше границы collateral
+ * @param effect - Как операция меняет деньги: `getNetCashFlow()` у импорта, со
+ *   знаком минус — у отката
+ * @param operation - Доменная операция; второй аргумент — доказательство для неё
+ * @returns Портфель с новыми токенами и лотами и ПРЕЖНИМ collateral либо текст
+ *   отказа
+ *
+ * @remarks
+ * Так бывает, когда сделка прошла на рынке вне scope: её деньги сверка увидела
+ * и приняла как необъяснённые, а токены — нет. Теперь сделка известна:
+ *
+ * ```text
+ * токены, лот, цена   меняет она — выдумывать «неизвестный инвентарь» незачем
+ * деньги              уже учтены; полный collateral до и после одинаков
+ * граница collateral  не двигается: тот же принятый факт, того же момента
+ * ```
+ *
+ * С откатом `FAILED` то же: возврат денег уже принят, и точный `revertFill`
+ * сохраняет прежние лоты. Принятое вместо него количество их стёрло бы.
+ *
+ * Операции, которая деньги списывает, они возвращаются ДО неё (на счёте их уже
+ * нет); полученное убирается после.
+ */
+function withMoneyAbsorbed(
+  ctx: PlanContext,
+  portfolio: Portfolio,
+  fill: Fill,
+  effect: Amount,
+  operation: (target: Portfolio, proof: { readonly beyondBaseline: BeyondBaselineProof }) => Result<Portfolio, string>,
+): Result<Portfolio, string> {
+  const observedAt = portfolio.baseline.collateralObservedAt;
+  if (observedAt === undefined) return Err(`fill ${fill.id}: collateral was never adopted`);
+  const total = portfolio.balance.total();
+  const adoptTotal = (target: Portfolio, amount: Amount): Result<Portfolio, string> => {
+    const money = MoneyService.create(amount, ctx.currency);
+    if (!money.ok) return Err(`fill ${fill.id}: ${money.error.message}`);
+    const adopted = target.adoptCollateralTotal(money.value, observedAt);
+    return adopted.ok ? adopted : Err(adopted.error.message);
+  };
+
+  const funded = effect.isNegative() ? adoptTotal(portfolio, total.value().minus(effect)) : Ok(portfolio);
+  if (!funded.ok) return funded;
+  const applied = operation(funded.value, { beyondBaseline: 'PROVEN_BY_VENUE' });
+  return applied.ok ? adoptTotal(applied.value, total.value()) : applied;
 }
 
 /**
@@ -1072,6 +1652,7 @@ const MAX_MOMENT_SUMS = 4096;
  * @param fill - Первый импорт момента (актив и время задают момент)
  * @param imports - Все импорты пакета
  * @param reverting - `FillId` исполнений, которые этот пакет откатывает
+ * @param openedByResidual - Позицию открыл принимаемый остаток этого же пакета
  * @returns Пояснение, почему порядок момента не доказать, либо `undefined`,
  *   если любой допустимый порядок даёт тот же учёт
  * @throws Не бросает
@@ -1140,7 +1721,7 @@ const MAX_MOMENT_SUMS = 4096;
  *
  * @example
  * ```typescript
- * const unordered = momentOrderMatters(ctx, portfolio, fill, imports, reverting);
+ * const unordered = momentOrderMatters(ctx, portfolio, fill, imports, reverting, false);
  * if (unordered !== undefined) return block('FIFO_NOT_PROVABLE', unordered);
  * ```
  */
@@ -1150,6 +1731,7 @@ function momentOrderMatters(
   fill: Fill,
   imports: readonly { readonly fill: Fill }[],
   reverting: ReadonlySet<string>,
+  openedByResidual: boolean,
 ): string | undefined {
   const asset = assetIdToString(fill.tokenId);
   const sameMoment = (other: Fill): boolean => assetIdToString(other.tokenId) === asset && other.timestamp.equals(fill.timestamp);
@@ -1164,8 +1746,9 @@ function momentOrderMatters(
   const position = instrumentId === undefined ? undefined : portfolio.getPosition(instrumentId);
   // Позиция менялась в этот же момент, а записи момента нет (портфель
   // инициализации или прежней коррекции): участник без факта, которого не
-  // переставить и не проверить.
-  if (position !== undefined && applied.length === 0 && position.updatedAt.equals(fill.timestamp)) {
+  // переставить и не проверить. Позиция, открытая принимаемым остатком, —
+  // не участник: остаток принят ДО всех исполнений пакета.
+  if (!openedByResidual && position !== undefined && applied.length === 0 && position.updatedAt.equals(fill.timestamp)) {
     return (
       `fill ${fill.id} shares moment ${at} with an unrecorded change of position ${position.id}: ` +
       `the order of the moment is unknown`
@@ -1259,6 +1842,7 @@ function subsetSums(fills: readonly Fill[]): ReadonlyMap<string, Amount> | undef
  * @param ctx - Контекст планирования
  * @param portfolio - Портфель кандидата
  * @param fill - Подтверждённое исполнение площадки
+ * @param proof - Доказательство для исполнения раньше authoritative-границы
  * @returns Портфель после исполнения либо текст отказа домена
  *
  * @remarks
@@ -1269,7 +1853,12 @@ function subsetSums(fills: readonly Fill[]): ReadonlyMap<string, Amount> | undef
  * первая в порядке импорта (наименьший `FillId`): ключ не зависит от порядка
  * входа, а учёт не зависит от ключа вовсе.
  */
-function applyImportedFill(ctx: PlanContext, portfolio: Portfolio, fill: Fill): Result<Portfolio, string> {
+function applyImportedFill(
+  ctx: PlanContext,
+  portfolio: Portfolio,
+  fill: Fill,
+  proof: { readonly beyondBaseline?: BeyondBaselineProof },
+): Result<Portfolio, string> {
   const instrumentId = assetIdToInstrumentId(fill.tokenId);
   if (instrumentId === undefined) return Err(`fill ${fill.id}: token has no instrument`);
   const positionId = portfolio.getPosition(instrumentId)?.id ?? asPositionId(`position:${String(fill.id)}`);
@@ -1280,13 +1869,13 @@ function applyImportedFill(ctx: PlanContext, portfolio: Portfolio, fill: Fill): 
     if (!notional.ok) return Err(`fill ${fill.id}: ${notional.error.message}`);
     const reserved = portfolio.reserveForOrder(notional.value);
     if (!reserved.ok) return Err(`fill ${fill.id}: ${reserved.error.message}`);
-    const applied = reserved.value.applyFill(fill, { positionId, reservedNotional: notional.value });
+    const applied = reserved.value.applyFill(fill, { positionId, reservedNotional: notional.value, ...proof });
     return applied.ok ? applied : Err(applied.error.message);
   }
 
   const reserved = portfolio.reserveTokens(instrumentId, fill.size);
   if (!reserved.ok) return Err(`fill ${fill.id}: ${reserved.error.message}`);
-  const applied = reserved.value.applyFill(fill, { positionId });
+  const applied = reserved.value.applyFill(fill, { positionId, ...proof });
   return applied.ok ? applied : Err(applied.error.message);
 }
 

@@ -14,7 +14,13 @@
 // Main Entity
 export { Position } from './Position.js';
 /** Реэкспорт типов Position entity (см. `Position.ts`). */
-export type { PositionParams, PositionSide, PositionStatus, CloseResult } from './Position.js';
+export type {
+  PositionParams,
+  PositionSide,
+  PositionStatus,
+  PositionCostBasisStatus,
+  CloseResult,
+} from './Position.js';
 
 // Сравнение состояния (для сверки и no-op детекции)
 export { samePositionState } from './positionState.js';
@@ -23,6 +29,8 @@ export { samePositionState } from './positionState.js';
 export { PositionLot } from './core/PositionLot.js';
 /** Реэкспорт параметров создания лота (см. `core/PositionLot.ts`). */
 export type { PositionLotParams } from './core/PositionLot.js';
+/** Инвентарь неизвестного происхождения (см. `core/UnattributedInventory.ts`). */
+export type { UnattributedInventory } from './core/UnattributedInventory.js';
 
 // FIFO/LIFO Algorithms
 export {

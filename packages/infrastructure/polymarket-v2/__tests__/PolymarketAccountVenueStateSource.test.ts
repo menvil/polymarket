@@ -266,6 +266,31 @@ describe('getAccountState: отказ до любых запросов', () => {
   });
 });
 
+describe('getAccountState: порядок чтения', () => {
+  it.each(['getCollateralBalance', 'getOutcomeAssetBalance'] as const)(
+    'заявки запрашиваются только после балансов (%s): прогресс заявки доказывает, чего в балансе не было',
+    async (method) => {
+      const { source, client, reader } = buildSource();
+      let release = (): void => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const read = reader[method].bind(reader) as (...args: readonly unknown[]) => Promise<never>;
+      reader[method] = async (...args: readonly unknown[]): Promise<never> => {
+        await gate;
+        return read(...args);
+      };
+
+      const passing = source.getAccountState(VENUE, ACCOUNT, SCOPE);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(client.openOrderRequests).toHaveLength(0);
+      release();
+      unwrap(await passing);
+      expect(client.openOrderRequests).toHaveLength(1);
+    },
+  );
+});
+
 describe('getAccountState: открытые заявки всего аккаунта', () => {
   it('все страницы без фильтра; ручная заявка без стратегии — валидна', async () => {
     const { source, client } = buildSource();

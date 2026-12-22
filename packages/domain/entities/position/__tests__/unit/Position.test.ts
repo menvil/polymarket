@@ -66,7 +66,7 @@ describe('Position Entity', () => {
         expect(position.side).toBe('LONG');
         // quantity и averageEntryPrice — derived из DEFAULT_LOT
         expect(position.quantity.value().toNumber()).toBe(100);
-        expect(position.averageEntryPrice.value().toNumber()).toBe(0.65);
+        expect(position.averageEntryPrice?.value().toNumber()).toBe(0.65);
       }
     });
 
@@ -381,7 +381,7 @@ describe('Position Entity', () => {
       expect(result.ok).toBe(true);
       if (result.ok) {
         // (0.60*50 + 0.70*50) / 100 = 0.65
-        expect(result.value.averageEntryPrice.value().toNumber()).toBe(0.65);
+        expect(result.value.averageEntryPrice?.value().toNumber()).toBe(0.65);
       }
     });
 
@@ -797,7 +797,7 @@ describe('Position Entity', () => {
         const unrealizedPnL = position.getUnrealizedPnL(currentPrice);
 
         // (0.75 - 0.65) * 100 = 10
-        expect(unrealizedPnL.value().toNumber()).toBe(10);
+        expect(unrealizedPnL?.value().toNumber()).toBe(10);
       }
     });
 
@@ -811,7 +811,7 @@ describe('Position Entity', () => {
         const unrealizedPnL = position.getUnrealizedPnL(currentPrice);
 
         // (0.55 - 0.65) * 100 = -10
-        expect(unrealizedPnL.value().toNumber()).toBe(-10);
+        expect(unrealizedPnL?.value().toNumber()).toBe(-10);
       }
     });
 
@@ -825,7 +825,7 @@ describe('Position Entity', () => {
         const unrealizedPnL = position.getUnrealizedPnL(currentPrice);
 
         // -(0.55 - 0.65) * 100 = 10
-        expect(unrealizedPnL.value().toNumber()).toBe(10);
+        expect(unrealizedPnL?.value().toNumber()).toBe(10);
       }
     });
 
@@ -839,7 +839,7 @@ describe('Position Entity', () => {
         const unrealizedPnL = position.getUnrealizedPnL(currentPrice);
 
         // -(0.75 - 0.65) * 100 = -10
-        expect(unrealizedPnL.value().toNumber()).toBe(-10);
+        expect(unrealizedPnL?.value().toNumber()).toBe(-10);
       }
     });
 
@@ -852,7 +852,7 @@ describe('Position Entity', () => {
         const currentPrice = OutcomePrice.of(new Decimal(0.75));
         const unrealizedPnL = position.getUnrealizedPnL(currentPrice);
 
-        expect(unrealizedPnL.isZero()).toBe(true);
+        expect(unrealizedPnL?.isZero()).toBe(true);
       }
     });
 
@@ -869,7 +869,7 @@ describe('Position Entity', () => {
         const totalPnL = position.getTotalPnL(currentPrice);
 
         // 15 (realized) + 10 (unrealized) = 25
-        expect(totalPnL.value().toNumber()).toBe(25);
+        expect(totalPnL?.value().toNumber()).toBe(25);
       }
     });
 
@@ -886,7 +886,7 @@ describe('Position Entity', () => {
         const totalPnL = position.getTotalPnL(currentPrice);
 
         // -5 (realized) + 10 (unrealized) = 5
-        expect(totalPnL.value().toNumber()).toBe(5);
+        expect(totalPnL?.value().toNumber()).toBe(5);
       }
     });
   });
@@ -974,7 +974,7 @@ describe('Position Entity', () => {
         expect(position.quantity.value().toNumber()).toBe(50);
         expect(position.lots.length).toBe(1);
         // (0.75 - 0.60) * 50 = 7.5
-        expect(realizedPnL.value().toNumber()).toBe(7.5);
+        expect(realizedPnL?.value().toNumber()).toBe(7.5);
       }
     });
 
@@ -1007,7 +1007,7 @@ describe('Position Entity', () => {
         // LIFO закрыл lot2 (50), остался lot1 (50)
         expect(position.quantity.value().toNumber()).toBe(50);
         // (0.75 - 0.70) * 50 = 2.5
-        expect(realizedPnL.value().toNumber()).toBe(2.5);
+        expect(realizedPnL?.value().toNumber()).toBe(2.5);
       }
     });
 
@@ -1380,7 +1380,7 @@ describe('Position Entity', () => {
       expect(result.ok).toBe(true);
       if (result.ok) {
         const position = result.value;
-        expect(position.averageEntryPrice.value().toNumber()).toBe(0.01);
+        expect(position.averageEntryPrice?.value().toNumber()).toBe(0.01);
       }
     });
 
@@ -1395,7 +1395,7 @@ describe('Position Entity', () => {
       expect(result.ok).toBe(true);
       if (result.ok) {
         const position = result.value;
-        expect(position.averageEntryPrice.value().toNumber()).toBe(0.99);
+        expect(position.averageEntryPrice?.value().toNumber()).toBe(0.99);
       }
     });
   });
