@@ -242,7 +242,7 @@ describe('R4. ограниченный scope — не проверка всег�
     // Необъяснённая разница количества: инвентарь известен, лоты — нет.
     expect(summary(wide)).toEqual({ outcome: 'DEFERRED', verified: false, applied: 0 });
     expect(wide.ok && wide.value.plan?.deferred.map((item) => [item.mismatch.subject, item.reason])).toEqual([
-      ['ASSET_QUANTITY', 'NOT_CONFIRMED'],
+      ['ASSET_QUANTITY', 'AWAITING_CONFIRMATION'],
     ]);
     expect(runtime.coordinator.health().get(VENUE, ACCOUNT)).toMatchObject({ status: 'DEGRADED', incompleteReason: 'DEFERRED' });
   });

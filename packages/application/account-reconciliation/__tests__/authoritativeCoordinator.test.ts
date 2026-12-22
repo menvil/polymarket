@@ -154,7 +154,7 @@ describe('сквозные сценарии', () => {
     expect(runtime.source.calls.getAccountState).toBe(1);
     expect(runtime.reconciledEvents).toHaveLength(0);
     expect(runtime.view.getAccount(VENUE, ACCOUNT)?.version).toBe(version);
-    expect(healthOf(runtime)).toMatchObject({ status: 'DEGRADED', incompleteReason: 'DEFERRED', deferralReasons: ['NOT_CONFIRMED'] });
+    expect(healthOf(runtime)).toMatchObject({ status: 'DEGRADED', incompleteReason: 'DEFERRED', deferralReasons: ['AWAITING_CONFIRMATION'] });
 
     await runtime.coordinator.request(VENUE, ACCOUNT, 'PERIODIC', SCOPE);
     expect(runtime.source.calls.getAccountState).toBe(2);

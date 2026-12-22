@@ -318,6 +318,16 @@ export interface FillMismatch {
   readonly localStatus?: AccountFillStatus;
   /** Первое расхождение факта (только для `FACT_CONFLICT`) */
   readonly difference?: FillFactDifference;
+  /**
+   * Исполнение не позже authoritative-границы (`Portfolio.baseline`) — только
+   * для `DISCOVERED` и `VENUE_FAILED`.
+   *
+   * @remarks
+   * Факт подтверждён, но его эффект может быть уже внутри величины, которую
+   * сверка приняла у площадки. Применить или откатить его план вправе, только
+   * если разница с площадкой РАВНА его эффекту.
+   */
+  readonly precedesBaseline?: 'INSTRUMENT' | 'COLLATERAL';
 }
 
 /** Одно расхождение — размеченное объединение по `subject`. */

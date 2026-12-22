@@ -20,6 +20,7 @@
 import type { TradingAccountReconciledEvent } from '@polymarket/application-events';
 import type { AccountId, VenueId } from '@polymarket/ids';
 import type { AccountMismatch, AccountStateComparison } from './accountStateComparison.js';
+import type { UnexplainedMismatch } from './persistentDiscrepancy.js';
 
 /**
  * Почему расхождение не исправлено этим планом.
@@ -68,7 +69,24 @@ import type { AccountMismatch, AccountStateComparison } from './accountStateComp
  * ORDER_TRANSITION_UNSUPPORTED  переход заявки потребовал бы неизвестного
  *                               локального атрибута (причины REJECTED)
  * DEPENDS_ON_DEFERRED           исправление зависит от отложенного изменения
+ * AWAITING_CONFIRMATION         необъяснённая разница текущей величины: одного
+ *                               прохода мало, независимых наблюдений пока
+ *                               меньше, чем требует политика
+ * FILL_PRECEDES_BASELINE        исполнение не позже величины, которую сверка
+ *                               уже приняла у площадки, и её разница с
+ *                               площадкой не равна его эффекту: он может быть
+ *                               уже учтён — не применяется, не откатывается и
+ *                               обработанным не считается
+ * FILL_IN_FLIGHT                необъяснённая разница рядом с нефинальной
+ *                               сделкой: баланс ещё изменится, повторение
+ *                               ничего не доказывает
+ * FILL_CONFLICT                 необъяснённая разница рядом с противоречием
+ *                               фактов или финальности исполнения
  * ```
+ *
+ * Необъяснённая разница получает и причины заявок с резервами
+ * (`ORDER_*`, `RESERVE_NOT_CONFIRMED`, `ASSET_OUT_OF_SCOPE`), если именно они
+ * не дают ей подтвердиться повторением.
  */
 export type AccountCorrectionDeferralReason =
   | 'NOT_CONFIRMED'
@@ -84,7 +102,11 @@ export type AccountCorrectionDeferralReason =
   | 'RESERVE_NOT_CONFIRMED'
   | 'ASSET_OUT_OF_SCOPE'
   | 'ORDER_TRANSITION_UNSUPPORTED'
-  | 'DEPENDS_ON_DEFERRED';
+  | 'DEPENDS_ON_DEFERRED'
+  | 'AWAITING_CONFIRMATION'
+  | 'FILL_PRECEDES_BASELINE'
+  | 'FILL_IN_FLIGHT'
+  | 'FILL_CONFLICT';
 
 /**
  * Отложенное расхождение и причина.
@@ -151,5 +173,17 @@ interface AccountCorrectionPlanBase {
  */
 export type AccountCorrectionPlan =
   | (AccountCorrectionPlanBase & { readonly kind: 'NO_OP' })
-  | (AccountCorrectionPlanBase & { readonly kind: 'CORRECTION'; readonly correction: AccountCorrection })
+  | (AccountCorrectionPlanBase & {
+      readonly kind: 'CORRECTION';
+      readonly correction: AccountCorrection;
+      /**
+       * Величины, принятые у площадки без объяснения исполнениями.
+       *
+       * @remarks
+       * Подтверждены несколькими независимыми проходами. Происхождение
+       * изменения неизвестно: сделкой, доходом или депозитом его никто не
+       * называл. Пусто — коррекция целиком состоит из известных фактов.
+       */
+      readonly adopted: readonly UnexplainedMismatch[];
+    })
   | (AccountCorrectionPlanBase & { readonly kind: 'DEFERRED' });

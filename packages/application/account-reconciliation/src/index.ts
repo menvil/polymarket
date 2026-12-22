@@ -13,6 +13,7 @@
  *   IAccountVenueStateSource        getAccountState(scope)
  *   matchAccountState               → ordersToLookUp
  *   getOrderState × N               только ordersToLookUp
+ *   accumulateEvidence              необъяснённые разницы: этот проход + прошлые
  *   planAccountCorrection           NO_OP / CORRECTION / DEFERRED
  *         ↓ CORRECTION
  * TRADING_ACCOUNT_RECONCILED → IEventBus.publishConfirmed
@@ -40,6 +41,8 @@
  * - {@link planAccountCorrection} — чистый план: что из найденного matcher-ом
  *   безопасно применить одной мутацией (payload `TRADING_ACCOUNT_RECONCILED`)
  *   и что отложить с причиной;
+ * - {@link observeDiscrepancies} / {@link accumulateEvidence} — чистые правила
+ *   подтверждения необъяснённой разницы несколькими независимыми проходами;
  * - типизированные ошибки с `failureCode`.
  *
  * ### Transitional — DELETE AFTER MIGRATION
@@ -68,6 +71,7 @@
  *   corrections: projector,       // исходы коррекций самого проектора
  *   metadata,
  *   collateralDecimals: 6,        // pUSD: on-chain decimals() = 6
+ *   clock,                        // интервал между наблюдениями, момент границы
  * });
  * const coordinator = AccountReconciliationCoordinator.create({
  *   reconciler,
@@ -152,8 +156,26 @@ export type {
 } from './accountStateComparison.js';
 export {
   planAccountCorrection,
+  type AccountCorrectionPlanInput,
   type AccountCorrectionPlanResult,
 } from './planAccountCorrection.js';
+export {
+  accumulateEvidence,
+  DEFAULT_PERSISTENT_DISCREPANCY_POLICY,
+  isDiscrepancyConfirmed,
+  isUnexplained,
+  NO_DISCREPANCY_EVIDENCE,
+  observeDiscrepancies,
+  type DiscrepancyCandidate,
+  type DiscrepancyEvidence,
+  type DiscrepancyEvidenceEntry,
+  type DiscrepancyObservation,
+  type DiscrepancyPersistence,
+  type PersistenceBlocker,
+  type PersistentDiscrepancyPolicy,
+  type UnexplainedMismatch,
+  type VenueObservationWindow,
+} from './persistentDiscrepancy.js';
 export type {
   AccountCorrection,
   AccountCorrectionDeferral,

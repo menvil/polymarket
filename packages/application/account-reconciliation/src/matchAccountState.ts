@@ -41,6 +41,7 @@ import {
   type OrderId,
   type SupportedCurrency,
 } from '@polymarket/ids';
+import { fillPrecedesBaseline } from '@polymarket/portfolio';
 import { Err, Ok, type Result } from '@polymarket/result';
 import {
   MoneyService,
@@ -598,7 +599,7 @@ function compareFills(ctx: MatchContext): FillMismatch[] {
   for (const key of [...ctx.venueFills.keys()].sort()) {
     const venue = ctx.venueFills.get(key);
     if (venue === undefined) continue;
-    const mismatch = compareFill(ctx.localFills.get(key), venue);
+    const mismatch = compareFill(ctx.localFills.get(key), venue, baselineOf(ctx, venue.fill));
     if (mismatch !== undefined) mismatches.push(mismatch);
   }
   return mismatches;
@@ -609,6 +610,7 @@ function compareFills(ctx: MatchContext): FillMismatch[] {
  *
  * @param local - Локальная запись (если есть)
  * @param venue - Исполнение площадки со статусом сделки
+ * @param boundary - Authoritative-граница не раньше исполнения (если есть)
  * @returns Расхождение либо `undefined`
  *
  * @remarks
@@ -630,13 +632,19 @@ function compareFills(ctx: MatchContext): FillMismatch[] {
  *                   любой другой              FINALITY_CONFLICT  CONFLICT
  * ```
  */
-function compareFill(local: AccountFillRecord | undefined, venue: VenueFill): FillMismatch | undefined {
+function compareFill(
+  local: AccountFillRecord | undefined,
+  venue: VenueFill,
+  boundary: BaselineBoundary | undefined,
+): FillMismatch | undefined {
   const { fill, tradeStatus } = venue;
   const base = { subject: 'FILL' as const, fillId: fill.id, tradeStatus };
+  // Граница меняет не класс факта, а то, можно ли применить его эффект.
+  const early = boundary === undefined ? {} : { precedesBaseline: boundary };
 
   if (local === undefined) {
     if (tradeStatus === 'FAILED') return undefined;
-    return { ...base, kind: 'DISCOVERED', classification: tradeStatus === 'CONFIRMED' ? 'CONFIRMED' : 'IN_FLIGHT' };
+    return { ...base, ...early, kind: 'DISCOVERED', classification: tradeStatus === 'CONFIRMED' ? 'CONFIRMED' : 'IN_FLIGHT' };
   }
 
   const withLocal = { ...base, localStatus: local.status };
@@ -649,8 +657,30 @@ function compareFill(local: AccountFillRecord | undefined, venue: VenueFill): Fi
   }
   if (local.status !== 'APPLIED') return undefined;
   if (tradeStatus === 'CONFIRMED') return { ...withLocal, kind: 'VENUE_CONFIRMED', classification: 'CONFIRMED' };
-  if (tradeStatus === 'FAILED') return { ...withLocal, kind: 'VENUE_FAILED', classification: 'CONFIRMED' };
+  if (tradeStatus === 'FAILED') return { ...withLocal, ...early, kind: 'VENUE_FAILED', classification: 'CONFIRMED' };
   return undefined;
+}
+
+/** Чья authoritative-граница не раньше исполнения. */
+type BaselineBoundary = NonNullable<ReturnType<typeof fillPrecedesBaseline>>;
+
+/**
+ * Authoritative-граница, не раньше которой лежит исполнение.
+ *
+ * @param ctx - Контекст сравнения
+ * @param fill - Исполнение
+ * @returns Граница локального портфеля либо `undefined`, если исполнение позже
+ *
+ * @example
+ * ```typescript
+ * baselineOf(ctx, venue.fill); // 'INSTRUMENT' — количество принято позже этой сделки
+ * ```
+ */
+function baselineOf(ctx: MatchContext, fill: Fill): BaselineBoundary | undefined {
+  const instrumentId = assetIdToInstrumentId(fill.tokenId);
+  return instrumentId === undefined
+    ? undefined
+    : fillPrecedesBaseline(ctx.local.portfolio.baseline, instrumentId, fill.timestamp);
 }
 
 /**
@@ -831,7 +861,7 @@ function compareCollateralTotal(ctx: MatchContext): Result<TotalComparison, Acco
 
   const difference = signedDifference(ctx, expected, observed);
   if (!difference.ok) return difference;
-  const explanation = explainDifference(ctx, difference.value, (fill) => fill.getNetCashFlow().amount);
+  const explanation = explainDifference(ctx, difference.value, 'COLLATERAL', (fill) => fill.getNetCashFlow().amount);
   if (!explanation.ok) return explanation;
 
   return Ok({
@@ -932,7 +962,7 @@ function compareAssets(
     if (!venueQuantity.equals(observedQuantity)) {
       const difference = signedDifference(ctx, venueQuantity, observedQuantity);
       if (!difference.ok) return difference;
-      const explanation = explainDifference(ctx, difference.value, (fill) =>
+      const explanation = explainDifference(ctx, difference.value, 'QUANTITY', (fill) =>
         assetIdToString(fill.tokenId) === key ? fill.getSignedQuantity().amount : undefined,
       );
       if (!explanation.ok) return explanation;
@@ -1010,8 +1040,24 @@ type VenueReflection = 'REFLECTED' | 'NOT_REFLECTED' | UnknownReflection;
 /** Неизвестное отражение — группа гипотезы. */
 type UnknownReflection = 'MATCHED' | 'MINED' | 'RETRYING' | 'UNSEEN';
 
-/** Порядок групп при переборе гипотез. */
-const UNKNOWN_GROUPS: readonly UnknownReflection[] = ['MATCHED', 'MINED', 'RETRYING', 'UNSEEN'];
+/**
+ * Группа гипотезы: неизвестное отражение либо `BASELINE` — эффект исполнений не
+ * позже authoritative-границы в принятую величину НЕ вошёл.
+ */
+type HypothesisGroup = UnknownReflection | 'BASELINE';
+
+/**
+ * Порядок групп при переборе гипотез.
+ *
+ * @remarks
+ * `BASELINE` — старший разряд: сначала проверяются все гипотезы, в которых
+ * эффект ранних исполнений уже учтён, и только потом — что его в принятой
+ * величине не было.
+ */
+const UNKNOWN_GROUPS: readonly HypothesisGroup[] = ['MATCHED', 'MINED', 'RETRYING', 'UNSEEN', 'BASELINE'];
+
+/** Величина, разницу которой объясняют исполнения. */
+type ExplainedDimension = 'COLLATERAL' | 'QUANTITY';
 
 /** Куда попадает ненулевой вклад исполнения в объяснении. */
 type ExplanationCategory = 'inFlight' | 'confirmed' | 'conflicting';
@@ -1026,6 +1072,8 @@ interface EffectTerm {
   readonly venue: SignedQuantity;
   readonly reflection: VenueReflection;
   readonly category: ExplanationCategory;
+  /** Эффект может быть уже внутри принятой у площадки величины (группа `BASELINE`) */
+  readonly absorbable: boolean;
 }
 
 /**
@@ -1033,6 +1081,7 @@ interface EffectTerm {
  *
  * @param ctx - Контекст сравнения
  * @param difference - Наблюдаемая разница `venue − local`
+ * @param dimension - Какую величину объясняем: деньги или количество актива
  * @param effectOf - Эффект исполнения на сравниваемую величину; `undefined` — не влияет
  * @returns Объяснение, `undefined` (не найдено) либо отказ арифметики
  *
@@ -1050,18 +1099,34 @@ interface EffectTerm {
  * ```
  *
  * Неизвестные группы перебираются как гипотезы «группа отражена / нет» —
- * не больше 2⁴ вариантов, от «ничего не отражено» к большему. Первая
+ * не больше 2⁵ вариантов, от «ничего не отражено» к большему. Первая
  * гипотеза, чья сумма вкладов РАВНА наблюдаемой разнице, — объяснение. Любая
  * разница на этот перебор не списывается: нет точного совпадения — нет
  * объяснения, и решать будет свежий проход.
+ *
+ * ### Исполнения не позже authoritative-границы
+ *
+ * ```text
+ * учтено локально, количество инструмента принято позже   вклада нет: принятая
+ *                                                         величина заменила его эффект
+ * остальные                                               гипотеза BASELINE: эффект уже
+ *                                                         внутри принятой величины (вклад 0)
+ *                                                         либо его там не было (обычный вклад)
+ * ```
+ *
+ * Граница количества относится и к деньгам, граница денег к количеству — нет:
+ * принятый collateral ничего не говорит о токенах.
  */
 function explainDifference(
   ctx: MatchContext,
   difference: SignedQuantity,
+  dimension: ExplainedDimension,
   effectOf: (fill: Fill) => SignedQuantity | undefined,
 ): Result<AccountFillExplanation | undefined, AccountStateMatchError> {
-  const terms = effectTerms(ctx, effectOf);
-  const groups = UNKNOWN_GROUPS.filter((group) => terms.some((term) => term.reflection === group));
+  const terms = effectTerms(ctx, dimension, effectOf);
+  const groups = UNKNOWN_GROUPS.filter((group) =>
+    terms.some((term) => (group === 'BASELINE' ? term.absorbable : term.reflection === group)),
+  );
 
   for (let mask = 0; mask < 2 ** groups.length; mask += 1) {
     const reflected = new Set(groups.filter((_, index) => (mask & (1 << index)) !== 0));
@@ -1086,10 +1151,15 @@ function explainDifference(
  * Вклады исполнений в сравниваемую величину, в порядке строки `FillId`.
  *
  * @param ctx - Контекст сравнения
+ * @param dimension - Деньги или количество актива
  * @param effectOf - Эффект исполнения на величину
  * @returns Вклады исполнений, влияющих на величину хотя бы на одной стороне
  */
-function effectTerms(ctx: MatchContext, effectOf: (fill: Fill) => SignedQuantity | undefined): EffectTerm[] {
+function effectTerms(
+  ctx: MatchContext,
+  dimension: ExplainedDimension,
+  effectOf: (fill: Fill) => SignedQuantity | undefined,
+): EffectTerm[] {
   const keys = new Set<string>([...ctx.localFills.keys(), ...ctx.venueFills.keys()]);
   const terms: EffectTerm[] = [];
   for (const key of [...keys].sort()) {
@@ -1102,16 +1172,21 @@ function effectTerms(ctx: MatchContext, effectOf: (fill: Fill) => SignedQuantity
 
     const reflection = reflectionOf(local, venue);
     const conflicting = local !== undefined && venue !== undefined && findFillFactDifference(local.fill, venue.fill) !== undefined;
-    const fillId = (venue?.fill ?? local?.fill)?.id;
-    if (fillId === undefined) continue;
+    const fact = venue?.fill ?? local?.fill;
+    if (fact === undefined) continue;
+    const boundary = baselineOf(ctx, fact);
+    // Количество принято после этого исполнения: что бы с ним ни стало, его
+    // прежний эффект в локальной величине больше не лежит.
+    if (counted && boundary === 'INSTRUMENT') continue;
 
     terms.push({
       key,
-      fillId,
+      fillId: fact.id,
       ...(localEffect === undefined ? {} : { local: localEffect }),
       venue: venueEffect ?? SignedQuantity.ZERO,
       reflection,
       category: categoryOf(local, venue, reflection, conflicting),
+      absorbable: boundary !== undefined && (dimension === 'COLLATERAL' || boundary === 'INSTRUMENT'),
     });
   }
   return terms;
@@ -1181,8 +1256,9 @@ function categoryOf(
 function contribution(
   ctx: MatchContext,
   term: EffectTerm,
-  reflected: ReadonlySet<UnknownReflection>,
+  reflected: ReadonlySet<HypothesisGroup>,
 ): Result<SignedQuantity, AccountStateMatchError> {
+  if (term.absorbable && !reflected.has('BASELINE')) return Ok(SignedQuantity.ZERO);
   const isReflected =
     term.reflection === 'REFLECTED' || (term.reflection !== 'NOT_REFLECTED' && reflected.has(term.reflection));
   const venuePart = isReflected ? term.venue : SignedQuantity.ZERO;

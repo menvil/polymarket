@@ -265,7 +265,10 @@ Production-реализация порта — `PolymarketAccountVenueStateSourc
               AccountReconciliationCoordinator; исход коррекции — по
               AccountStateProjector, а не по шине; health READY / DEGRADED /
               UNHEALTHY; старый путь — TransitionalAccountReconciler
-затем         multi-pass confirmation устойчивых расхождений; runtime wiring
+сделано       устойчивые расхождения: подтверждение несколькими
+              независимыми проходами, инвентарь неизвестного происхождения,
+              граница принятых величин
+затем         runtime wiring
               STARTUP / PERIODIC / RECONNECT; источник приватных событий
               (ACC-05: старый OPEN после CANCELED); удаление transitional
               TransitionalAccountReconciler / IAccountReconciliationSource
@@ -452,8 +455,9 @@ UNKNOWN INITIATOR IS VALID
 
 **`collateralBalance` — на весь аккаунт.** Депозит, вывод, claim/redeem,
 продажа вне нашего рантайма — следующий проход видит новое значение.
-Необъяснённую разницу matcher называет `NEEDS_FRESH_PASS`, и план её не
-применяет: подтверждать её несколькими проходами — следующий этап.
+Необъяснённую разницу matcher называет `NEEDS_FRESH_PASS`; план принимает её,
+только когда её подтвердили несколько независимых проходов (см. [Устойчивые
+расхождения](#устойчивые-расхождения)).
 
 **`openOrders` — текущее состояние, не история заявок.** Небольшой набор
 живых заявок всего аккаунта: collateral общий, и любая живая BUY резервирует
@@ -589,8 +593,9 @@ venue asset balance = 10
 → текущий инвентарь всё равно 10
 ```
 
-Provenance двух единиц требует отдельного представления/статуса. Его форма —
-задача будущего рефакторинга `Position`/учёта, не этой границы. Требование к нему:
+Provenance двух единиц хранится отдельно: `Position.quantity` складывается из
+лотов и `UnattributedInventory` — количества без цены и источника. Требование,
+которое эта форма выполняет:
 
 ```text
 lack of complete FIFO provenance
@@ -713,8 +718,9 @@ FIFO-provenance известна для 8
 → venue sync может быть READY, а cost basis/PnL provenance — PARTIAL
 ```
 
-Конкретную модель (`unattributedQuantity`, accounting health и т. п.) эта
-граница не проектирует.
+Полноту учёта потребитель читает из самой позиции и портфеля, а не из health:
+`Position.costBasisStatus` (`COMPLETE` / `PARTIAL` / `UNKNOWN`),
+`Position.realizedPnLComplete`, `Portfolio.isRealizedPnLComplete(instrumentId)`.
 
 ### Примеры
 
@@ -751,7 +757,8 @@ WS:              MATCHED BUY 10 → local Position → 10
 ```text
 local:   Position = 10
 venue:   asset balance = 7, recentFills без SELL −3
-будущая сверка: текущий инвентарь → 7; provenance −3 неизвестна (PARTIAL)
+сверка:  после двух независимых проходов инвентарь → 7; какие 3 токена ушли,
+         неизвестно → себестоимость остатка UNKNOWN
 ```
 
 ## Сравнение: `matchAccountState`
@@ -1109,8 +1116,24 @@ READY → расхождение → коррекция записана → DEG
 `DEFAULT_MAX_VERIFICATION_PASSES = 3`). Исчерпан — ожидающие получают исход
 последнего прохода, health остаётся `DEGRADED` (`VERIFICATION_PENDING`). `DEFERRED`
 повторного прохода НЕ запускает: устойчивое расхождение ждёт следующего
-триггера, без busy loop. Повтор того же неподтверждённого расхождения не
-делает его подтверждённым — это multi-pass confirmation, следующий этап.
+триггера, без busy loop.
+
+### Устойчивые расхождения
+
+Необъяснённую разницу полного collateral или количества актива `AccountReconciler`
+подтверждает накоплением между независимыми запросами: та же разница при тех
+же условиях, не меньше `minObservations` раз (по умолчанию 2) и не чаще
+`minIntervalMs` (по умолчанию 60 секунд). Это отдельный механизм: ни
+проверочный проход, ни повтор после конфликта версий наблюдением не
+становятся.
+
+```text
+запрос 1 (t = 0)      100 против 150 → DEFERRED, AWAITING_CONFIRMATION → DEGRADED
+запрос 2 (t = 2 мин)  то же самое    → коррекция → проверочный проход → READY
+```
+
+Правила, причины сброса, модель инвентаря и защита от опоздавших сделок —
+`docs/guides/account-persistent-discrepancies.md`.
 
 Итог `request()` — исход ПОСЛЕДНЕГО прохода цепочки; `appliedCorrections` —
 все коррекции, записанные за цепочку, `handlerFailures` — отказы соседних
@@ -1202,7 +1225,9 @@ const reconciler = AccountReconciler.create({
   accountState: projector.state(), // AccountHotStateView — только чтение
   corrections: projector,          // исходы коррекций самого проектора
   metadata,                        // MessageMetadataGenerator рантайма
+  clock,                           // интервал между наблюдениями и момент границы
   collateralDecimals: 6,           // pUSD: on-chain decimals() = 6
+  // persistence: { minObservations: 2, minIntervalMs: 60_000 } — по умолчанию
 });
 // Один координатор на аккаунт — гарантия composition root.
 const coordinator = AccountReconciliationCoordinator.create({
@@ -1225,9 +1250,13 @@ coordinator.health().get(venueId, accountId).status; // 'READY' | 'DEGRADED' | '
 
 ## Известные ограничения
 
-- **Устойчивое расхождение остаётся `DEFERRED`.** Повторение того же
-  неподтверждённого расхождения не делает его подтверждённым; когда его
-  можно считать authoritative — multi-pass confirmation, следующий этап.
+- **Не всякое устойчивое расхождение подтверждается.** Рядом с заявкой без
+  ответа площадки, сделкой в полёте, конфликтом фактов или неподтверждённым
+  резервом повторение ничего не доказывает, и разница остаётся `DEFERRED`
+  сколько угодно проходов.
+- **Опоздавшая сделка, эффект которой мог уже войти в принятую величину, не
+  применяется** и держит `DEGRADED` (`FILL_PRECEDES_BASELINE`), пока видна в
+  `recentFills`.
 - **ACC-05 (старый `OPEN` после `CANCELED`)** — на этапе подключения
   источника приватных событий.
 - **Защитная проверка `unresolvedOrders` в `verified`.** План при
@@ -1282,6 +1311,10 @@ coordinator.health().get(venueId, accountId).status; // 'READY' | 'DEGRADED' | '
 | `venueState.types.test.ts` | compile-time контракт target-границы: состояние — ровно `collateralBalance`/`assetBalances`/`openOrders`/`recentFills` (`positions`, `fills`, `available` не компилируются), `Portfolio` — не состояние площадки; scope — ровно `marketIds`/`assets`, лимита исполнений нет, `CURRENCY` запрещён, `getAccountState` принимает scope; fake-источник: `scope [YES, NO]` → `[{ YES, 5 }, { NO, 0 }]` — ноль явно, актив вне scope не возвращается, collateral и `openOrders` от scope не зависят, `recentFills` только на рынках scope; SELL вне scope видна в `openOrders` без баланса своего актива, пока вызывающий не расширит scope; баланс — ровно `asset`/`quantity`, без `lots`; outcome-актив — `OUTCOME_TOKEN`/`POLYMARKET_CTF_TOKEN` (состав закреплён); в `openOrders` только `OPEN`/`PARTIALLY_FILLED`, а `getOrderState` отдаёт полный статус; фикстура заявки согласована с инвариантами; `PENDING` не authoritative; заявка валидна без локальных полей; без `tradeStatus`, голый `Fill` и `Fill[]` не компилируются; нет оси происхождения, заявка и исполнение неизвестного инициатора валидны; у порта ровно `getAccountState`/`getOrderState`, операции ошибки = методы порта |
 | `matchAccountState.test.ts` | правила сравнения collateral, резервов, активов, заявок и исполнений; сделки в полёте (объяснимые и нет, с комиссией); `provenance: UNKNOWN`; округление → `UNDETERMINED`; отказы входа; детерминизм при повторе и перестановке; вход не мутируется — см. `docs/guides/account-state-matcher.md` |
 | `planAccountCorrection.test.ts` | что безопасно применить: no-op, пропущенные BUY/SELL, исполнение без заявки, подтверждение без повторной экономики, откат BUY с комиссией и SELL по FIFO, отказ при последующих исполнениях, полёт, конфликты, внешние заявки, отмена в два прохода, частичное исполнение, scope, округление, равные резервы, неизвестный провенанс, двойной эффект, зависимости, детерминизм — см. `docs/guides/account-correction-plan.md` |
+| `persistentDiscrepancy.test.ts` | подтверждение разницы: накопление и интервал, идентичность и перестановка входа, сбросы, случаи, где повторение ничего не доказывает |
+| `matchBaseline.test.ts` | matcher и исполнения раньше принятой величины |
+| `adoptionPlan.test.ts` | план принятия величин: деньги, активы, резервы, остаток рядом с известными сделками, опоздавшие сделки и откаты |
+| `persistentReconciliation.test.ts` | сквозной путь двух проходов через настоящие шину и проектор: `DEGRADED` → коррекция → проверка → `READY`; сбросы, CAS, повторная доставка, живые сделки после коррекции |
 | `correctionIntegration.test.ts` | сквозной путь через настоящие шину и проектор: пропущенный `FILL_APPLIED` → план → коррекция → повторный matcher чист; откат SELL после живого `FILL_APPLIED`; атомарность, CAS, одна версия, повтор, изоляция аккаунтов |
 | `boundary.test.ts` | нет зависимостей на infrastructure; закрытый список импортов; контракт состояния площадки зависит только от ids/value-objects/timestamp/order/fill/result; нет `@polymarket/client`/`@polymarket/bindings`/`@polymarket/clob-client`/`@polymarket/order-utils`, HTTP-библиотек, путей `infrastructure`/`apps/pnl`/`legacy-bot`; нет часов, таймеров, `JSON.stringify`, HTTP |
 

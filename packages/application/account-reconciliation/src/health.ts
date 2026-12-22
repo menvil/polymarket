@@ -41,6 +41,11 @@
  * нет. `DEGRADED` — не отказ: `lastSuccessAt` он не обновляет, а причину
  * хранит в `incompleteReason` и `deferralReasons`.
  *
+ * `READY` — про ТЕКУЩИЕ величины, а не про историю: принятое у площадки
+ * количество неизвестного происхождения его не отменяет. Полноту
+ * себестоимости и PnL потребитель читает из позиции и портфеля
+ * (`Position.costBasisStatus`, `Portfolio.isRealizedPnLComplete`).
+ *
  * ### Какую версию подтвердили
  *
  * `READY` привязан к версии: `verifiedAccountVersion` и `verifiedScope`
